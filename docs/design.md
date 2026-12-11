@@ -375,6 +375,76 @@ Gains compare against the previous outputs in `output_root`, read before they ar
 `new_rounds` counts observed member rounds (by player, event and round) that `rounds.json` did not
 have as observed. A rerun on the same responses gains nothing and duplicates nothing.
 
+## Circuit transfer (`fantasygolf.circuit_transfer`)
+
+A 70 on the Korn Ferry Tour and a 70 on the PGA TOUR are different evidence. The module puts
+rounds from every circuit on one scale with a per-circuit stroke adjustment, states how certain
+each adjustment is, and refuses to invent one where no player links a circuit to the rest. It
+also measures what a new source adds per player and cohort, so a gain in forecasts can be told
+apart from a gain in input volume. It changes no incumbent prior and selects no model.
+
+### Public interface
+
+| function | does |
+|---|---|
+| `fit_transfer(rounds, *, fit_before: str, held_out_cohorts=()) -> TransferModel` | Fits one partially pooled adjustment per circuit from the training rows below. `TransferModel.circuits` lists every circuit seen in the fit with `offset`, `adjustment_sd`, `overlap_status` and `shared_players`; `anchor`, `covariance` (of the offsets) and `round_sd` (the residual sd of a round) complete it. |
+| `transform(rounds, model) -> DataFrame` | The input rows, in input order, every one of them, with `adjusted_score`, `adjustment_sd` and `overlap_status` added. |
+| `audit_added_inputs(base_rounds, new_rounds, *, fit_before, held_out_cohorts=()) -> InputAudit` | Fits and transforms the base-input variant (`base_rounds`) and the added-input variant (`base_rounds` plus `new_rounds`) each on its own, with the same `fit_before` and `held_out_cohorts`, and compares them in `.players` and `.cohorts`. |
+
+Input rows have `player_id`, `resolved`, `circuit`, `event_id`, `round`, `round_date`, `score`,
+`state` and `cohort` (the International rounds schema plus `state` and `cohort`, as in the
+Complete cohorts `rounds.json` once linked). A frame with the shared schema's `circuits` list and
+no `circuit` column is accepted: a co-sanctioned event becomes its own circuit, its circuits
+sorted and joined with `+` (`DPWT+SUN`), never one round counted on both. A missing `state` is
+`observed` and a missing `cohort` is null.
+
+### Frozen training rules
+
+- Only rows that are `resolved` with a `player_id`, `state` `observed` with a score, dated
+  strictly before `fit_before` (`YYYY-MM-DD`; a round with no date is not before anything), and
+  whose `cohort` is not in `held_out_cohorts` take part. An unresolved row or a candidate link
+  never fits an offset; an `unavailable` row is never a zero.
+- Holding out a cohort removes all of its rows from the fit, so an entire graduating cohort can be
+  scored by a model that never saw it. Nothing filters on later outcomes: `transform` returns
+  every row, whatever its cohort, resolution or career afterwards.
+- The model is additive: `score = player effect + circuit offset + noise`. Player effects are
+  absorbed by demeaning within player, so only shared players (seen on more than one circuit in
+  the training rows) identify offsets; single-circuit players identify nothing and do not take
+  part. Raw circuit means, which mix skill with difficulty, are never compared.
+- Offsets are ridge estimates with prior sd `PRIOR_SD` (3 strokes) around the anchor: the ridge
+  weight is the residual variance over `PRIOR_SD`², the residual variance coming from the
+  unpooled least-squares fit (`DEFAULT_ROUND_SD`, 3 strokes, when it leaves no degrees of
+  freedom).
+
+### Overlap rules
+
+- The graph links each shared player to the circuits they played. The anchor is the circuit with
+  the most shared players (ties by name); its offset is 0 and its `adjustment_sd` 0.
+- `overlap_status` is `connected` for a circuit in the anchor's component with at least
+  `MIN_SHARED_PLAYERS` (10, the international manifest's `min_shared_players`) shared players;
+  `weak` for one in the component with fewer; `disconnected` for one with no shared-player path
+  to the anchor, or never seen in the fit.
+- `adjustment_sd` is the square root of the offset's posterior variance,
+  `round_sd² · (XᵀX + ridge·I)⁻¹`: it grows as overlap shrinks and never exceeds `PRIOR_SD`.
+- A disconnected circuit gets the pooled fallback: offset 0 (the anchor's scale) and
+  `adjustment_sd` `PRIOR_SD`, not an offset estimated from its own scores.
+- `adjusted_score` is `score − offset`: a circuit that plays `d` strokes harder than the anchor
+  has its scores lowered by `d`, so a player's expected adjusted score is equal on every circuit.
+  It is null for an `unavailable` row.
+
+### Added-input audit
+
+`.players` has one row per (`cohort`, `player_id`) among the resolved rows of either variant:
+`base_observed`, `added_observed`, `gained_observed` (observed rounds and their difference),
+`base_score`, `added_score` (mean `adjusted_score` over the player's observed rounds, null with
+none), `score_change` and `base_sd`, `added_sd`. The sd of a mean of `n` rounds is
+`sqrt(round_sd² / n + wᵀ Σ w)`, `w` the player's share of rounds per circuit and `Σ` the offsets'
+covariance (a disconnected circuit adds `(w · PRIOR_SD)²`); it is null with no observed round, so
+a listed-but-missing round is never a zero or a precise score. `.cohorts` has one row per cohort:
+`players`, `base_observed`, `added_observed`, `gained_observed`, `players_gaining`,
+`mean_abs_score_change`, `mean_base_sd` and `mean_added_sd`. The audit is a local report for the
+paired evaluation; examples use synthetic ids.
+
 ## Event scoring (`fantasygolf.event_scoring`)
 
 One pure kernel settles every event the same way. It is meant to be the single place where
