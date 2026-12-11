@@ -445,6 +445,107 @@ a listed-but-missing round is never a zero or a precise score. `.cohorts` has on
 `mean_abs_score_change`, `mean_base_sd` and `mean_added_sd`. The audit is a local report for the
 paired evaluation; examples use synthetic ids.
 
+## Round skill (`fantasygolf.round_skill`)
+
+A player's skill drifts, a course can play two strokes harder than another, and a player seen
+once says little. The module fits one skill path per player through time on the circuit
+transfer's common scale, adjusts for the course, pools sparse histories toward a population prior
+fitted from the same rows, and carries the transfer's uncertainty into every skill. It exposes the
+posterior and seeded forward draws for the joint simulator. It uses numpy and pandas only and
+makes no accuracy claim: held-out accuracy is measured separately.
+
+### Public interface
+
+| function | does |
+|---|---|
+| `fit_round_skill(rounds, transfer, *, fit_before: str, config: dict) -> SkillFit` | Fits the model below on the training rows. `config={}` takes the defaults; an unknown key raises `ValueError`, as does a `transfer` whose `fit_before` is later than `fit_before` (it would carry later rounds into the fit). |
+| `draw_skill_paths(fit, calendar, *, seed: int, draws: int) -> DataFrame` | For a calendar with `player_id` and `date` (other columns kept), returns every calendar row once per draw with `draw_id` (0 to `draws − 1`) and `skill`. Same seed, same frame. Raises `ValueError` on an `empty` fit, which has no population prior. |
+
+`SkillFit` holds `fit_before`, `skills` (`player_id`, `date`, `mean`, `sd`: one row per player
+per date with an observed training round, `mean` the posterior skill on that date given every
+training row, in strokes on the common scale on an average course, lower is better),
+`course_effects` (indexed by `course`: `effect`, strokes the course plays harder than the
+average course, its `sd`, and `rounds`), `hyperparameters` (`population_mean`,
+`population_sd`, `drift_sd`, `round_sd`) and `diagnostics` (below).
+
+Input rows use the Circuit transfer schema (`player_id`, `resolved`, `circuit` or `circuits`,
+`event_id`, `round`, `round_date`, `score`, `state`, `cohort`) plus `course`.
+
+### Model
+
+- The adjusted score `y = score − offset(circuit)` of a round of player `j` on date `t` is
+  `y = s_j(t) + β_course + δ_j,circuit + ε`, `ε ~ N(0, round_sd²)`.
+- Skill is a random walk from a population prior: `s_j ~ N(population_mean, population_sd²)` on
+  the player's first training date, then `s_j(t') − s_j(t) ~ N(0, drift_sd² · (t' − t))`, `t` in
+  years. Every player shares the three hyperparameters, so a sparse history is pulled toward the
+  population and keeps its width; a long one is believed.
+- `δ_j,c` is the circuit transfer's error, drawn once per player and circuit and persistent
+  across that player's rounds there: prior covariance from `transfer.covariance` between linked
+  circuits, `adjustment_sd²` otherwise (a disconnected or unknown circuit gets the pooled fallback,
+  `PRIOR_SD` 3), none on the anchor. It is per player, never per round, so more rounds on a
+  disconnected circuit cannot shrink it away, and no player's level is learned from the rest of a
+  disconnected circuit. A KFT round with `adjustment_sd` 0.6 widens the skill; an ASIA history
+  stays wide however long.
+- Course effects are fixed effects identified by players who play several courses; the strength
+  of each round's field enters through the jointly fitted skills of the players in it. A round
+  without a `course` gets effect 0 (the average course). Per-round conditions are not modelled.
+- Centering: the course effects average to zero over the training rounds (round-weighted), so the
+  level lives in `population_mean` alone: a constant added to every score moves every skill and
+  no course effect.
+
+### Fit and cutoff
+
+- Training rows are those of the Circuit transfer's frozen rules: `resolved` with a `player_id`,
+  `state` `observed` with a score, `round_date` strictly before `fit_before`. An `unavailable` row
+  is a missing observation, never a zero. Players, courses, the centering weights, start values and
+  every hyperparameter come from these rows only, so a row on or after the cutoff changes nothing.
+- Estimation is expectation conditional maximization. The E-step is a Kalman filter and
+  Rauch-Tung-Striebel smoother per player (state: skill plus the player's circuit errors),
+  vectorized across players. The M-step sets the centered course effects (mean residual per course),
+  `population_mean` and `population_sd` (moments of the smoothed first-date skills), `round_sd`
+  (residual moments) and `drift_sd` (smoothed squared steps per year). Start: `population_mean` the
+  mean adjusted score, effects 0, sds from `config`. It stops when no parameter moves by `tol`.
+- A final smoother pass adds each course effect's variance to its rounds' noise (treated as
+  independent per round, so a player returning to one poorly linked course is slightly
+  understated) and yields `skills`. Course `sd` is the posterior sd of the centered effects with
+  each player's skill and circuit error as one random effect (`population_sd²` plus the player's
+  mean `adjustment_sd²`), ignoring drift: a course linked to the others by no shared player is as
+  uncertain as the population prior makes it, never precise.
+
+### Diagnostics
+
+`diagnostics` has `model_version`, `status`, `observed_rounds` (training rounds used), `players`
+(players with at least one), `courses`, `iterations` and `log_likelihood` (of the training rows
+at the last E-step). `status` is `ok` when the rows are enough to choose the hyperparameters
+(`min_rounds` rounds and `min_players` players seen on two or more dates) and the fit converged
+within `max_iter`; `not_converged` when they are enough but it did not (the last iterate is
+returned); `sparse` when they are not (the three sds stay at their `config` values, the mean and
+course effects are still fitted); `empty` with no training row (empty tables, zero counts,
+`population_mean` null). No status raises or yields NaN skills.
+
+### Skill paths
+
+`draw_skill_paths` gives each calendar player one path per draw, independent across players:
+the first calendar date draws from the player's last fitted state (`mean`, `sd` at the last
+training date) widened by the drift since, each later date adds an independent drift step, so the
+skill, circuit error included, persists along the path and its sd never shrinks with the horizon.
+A player with no training round starts from `N(population_mean, population_sd²)` on its first
+calendar date. A calendar date before the player's last fitted date adds no drift.
+
+### Defaults (`round-skill-1`)
+
+Reversible rulings, recorded with the model version `round-skill-1`:
+
+| key | default | role |
+|---|---|---|
+| `round_sd` | 3.0 strokes | sparse-fit value and start (as `DEFAULT_ROUND_SD`) |
+| `drift_sd` | 1.0 stroke per √year | sparse-fit value and start |
+| `population_sd` | 3.0 strokes | sparse-fit value and start (as `PRIOR_SD`), wide on purpose |
+| `min_rounds` | 200 | rounds needed to estimate the sds |
+| `min_players` | 10 | players seen on two or more dates needed to estimate them |
+| `max_iter` | 1000 | iterations before `not_converged` |
+| `tol` | 1e-6 strokes | largest parameter change counted as converged |
+
 ## Event scoring (`fantasygolf.event_scoring`)
 
 One pure kernel settles every event the same way. It is meant to be the single place where
