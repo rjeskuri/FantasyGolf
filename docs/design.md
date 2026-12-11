@@ -720,3 +720,132 @@ it can mean, in this order:
 
 The contemporary overrides the reference reader kept in code live in `identity_overrides.csv`, so
 they need dated evidence and cannot reach a historical namesake.
+
+## Baseline features (`fantasygolf.baseline_features`)
+
+A better model is measured against the incumbent, so the incumbent's preseason rows must rebuild
+from a clean checkout. `build_features` rebuilds the reference checkout's panel
+(`analytics.make_panel`, `annual_outcomes`, `schedules`, `payout_audit`) and pathway design
+(`pathways.pathway_features`, `design`) from the portable inputs as of a decision date, and keeps
+what was observed apart from what the incumbent imputed. The module imports nothing local beyond
+`fantasygolf.research_inputs`: the standard library, pandas and numpy.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1") -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name (schedules, payouts, skill, graduates) through the decision season. `mode` is `incumbent-v1` or `strict-as-of`; any other mode, or a `decision_at` that is not an ISO date, raises `ValueError`. |
+| `FeatureBundle` | Frozen dataclass of three DataFrames with the same rows in the same order, keyed by `year` (int, the season forecast) and `player_id`: `features`, `labels`, `evidence`. |
+
+- `features`: what is known before the season (below). No outcome is a feature, and no column is
+  in both `features` and `labels`.
+- `labels`: `exposure`, `share_bps`, `starts`, `major_starts`, `points`, `conditional_bps` and
+  `target_sg` (the season's strokes-gained total).
+- `evidence`: one boolean column per feature, named like it. True where the value rests on
+  observed inputs (a documented zero included), False where it was imputed or its input is
+  unavailable. It is the same in both modes and True exactly where `strict-as-of` has a value.
+
+### Seasons, cutoffs and cohorts
+
+- The decision season is the first season starting after `decision_at` (its year plus one) and
+  the last row built.
+- Row `Y` reads dated inputs known by min(1 January `Y`, `decision_at`): graduates (`known_on`
+  up to it), status changes (`known_on` up to it and `effective_on` by 1 January `Y`; the latest
+  by `effective_on`, then `known_on`, wins) and Korn Ferry results (`known_on` before 1 January
+  `Y` and up to it). This parameter replaces the reference's `DECISION_YEAR`, `AS_OF` and
+  `2026-12-02`. Payouts and strokes-gained seasons carry no publication date; row `Y` reads only
+  seasons before `Y`.
+- The cohort of `Y` is chosen before its outcomes: players with a start at a counted event or a
+  strokes-gained season in `Y-3..Y-1`, graduates of `Y` known by the cutoff, and in the decision
+  season only the entry-form candidates with a `player_id`. Nothing from season `Y` or later
+  reaches row `Y`'s features, evidence or cohort, so appending seasons changes no earlier row.
+
+### Counted events and labels
+
+- An event counts when it is `COMPLETED`, starts in its season's calendar year, has published
+  FedEx points (series 027, 028 and 060 need none, nor a 2027 `Additional Event`) and starts
+  before the season's first series-027 (playoff) event.
+- Weight 0.75 for a major (series 014, 026, 033, 100; the 2020-21 second-staging ids map to their
+  series), 0.6 for THE PLAYERS (011), the 2023 designated events and from 2024 a `700 pts` event,
+  1.0 otherwise.
+- It counts only when reconciled (paid total within 97-103% of the purse, a reviewed board, which
+  `load_inputs` reconciled to the cent, or any 2026 event, the reference's exemption) with no paid
+  row lacking a `player_id`, no missing money, no player listed twice and a positive purse.
+- A missed cut (`CUT`, `MC`, `MISSED CUT`) earns 0 KFGL money and a `DNS` row is no start.
+  `points` = money x weight; the budget is the sum of purse x weight over the season's counted
+  events; `exposure` = entered weighted purse / budget, `share_bps` = 1e4 x points / budget,
+  `conditional_bps` = 1e4 x points / entered weighted purse.
+- A season's outcomes are known when it has at least one counted event. In a known past season a
+  cohort member who did not start has 0 for every label but `conditional_bps` (missing); a season
+  with no counted event has unknown labels. `target_sg` is the published total, else missing.
+
+### Features: `incumbent-v1`
+
+| columns | formula |
+|---|---|
+| `lag{1,2}_{exposure,share_bps,starts,major_starts,unweighted_money}` | the outcome of `Y-1`, `Y-2` (`unweighted_money` is KFGL money before weights) |
+| `rolling_share_bps` | (4 x lag1 + 2 x lag2 + lag3) / 7 of `share_bps` |
+| `prior_{ott,approach,around_green,putting,total}` | sum(value x n) / (sum n + 25) over the seasons in `Y-3..Y-1` publishing the component, n = rounds x 0.5^(Y-1-season) |
+| `evidence_rounds`, `last_sg`, `sg_observed` | sum n; the `Y-1` total; whether it exists |
+| `ranked_seasons`, `ranked_seasons_capped`, `established` | seasons before `Y` with a total; capped at 8; at least 2 |
+| `prior_activity`, `known_graduate` | a start or skill season in `Y-3..Y-1`; a graduate of `Y` |
+| `age`, `age_missing`, `age_centered`, `age_after_36` | years of 365.2425 days on 1 January `Y`; whether missing; age - 32; max(age - 36, 0) |
+| `last_status`, `restricted` | the latest status change; whether it is a departure (suspended, resigned, removed, other tour, retired, left full-time touring, deceased) |
+| `kft_starts`, `kft_rounds`, `kft_top10s`, `kft_schedule_fraction` | Korn Ferry results in `Y-1`: starts, rounds, top tens, starts / events held |
+| `kft_scoring`, `kft_top10`, `kft_finish` | relative strokes / (rounds + 20); top tens / (starts + 3); mean of 1 - (finish - 1) / (field - 1), 0 without a numeric finish |
+| `previous_kft_scoring` | the same scoring over `Y-2` |
+| `kft_qschool`, `pga_qschool`, `q_finish`, `q_card` | the route and finish of the latest Q-school in `Y-1`; a PGA TOUR card below 5th, or at 5th (in 2026 only `pgatour:54783`, the playoff winner) |
+| `graduate_strength`, `college_strength` | clip((31 - class rank) / 30, 0, 1); no input, so 0 |
+| `recent_feeder`, `cohort` | a Korn Ferry result in `Y-1` or a graduate; `established`, else `limited with feeder`, else `limited other` |
+| `recent_share`, `older_share`, `recent_rounds`, `kft_starts_log` | log1p of lag1 and lag2 `share_bps`, `evidence_rounds`, `kft_starts` |
+| `limited_<column>` | column x (1 - established) for the nine interaction columns of the reference |
+
+Missing values follow the reference: lags and lag3 are 0, the age terms take a missing age as 32,
+and the reference's core and feeder model columns are 0 where missing. `kft_starts`, `kft_rounds`,
+`kft_top10s`, `evidence_rounds`, `last_sg`, `age`, `last_status` and the component priors other
+than `prior_total` stay missing, as they did.
+
+### Features: `strict-as-of`
+
+The same rows, columns, cutoffs and formulas, with nothing filled: a value whose input season or
+source is unavailable is missing, and so is anything derived from it (`rolling_share_bps` with one
+unknown season is missing, never reweighted). A documented zero stays 0: the lag of a season with
+counted events in which the player did not start, a count or flag over a register
+(`ranked_seasons`, `known_graduate`, `restricted`) and the indicators (`sg_observed`,
+`age_missing`, `prior_activity`, `recent_feeder`, `established`, `cohort`). Missing: priors
+without a published season, the age terms without a birth date, the Korn Ferry columns without a
+result, `previous_kft_scoring` without a `Y-2` result, the Q-school columns without a Q-school,
+`graduate_strength` without a class rank, and for everyone the unsourced `college_strength`,
+`pga_qschool` and `q_card`.
+
+### Compatibility assumptions
+
+- Inputs are task 2's normalized tables. Payouts are what `load_inputs` keeps (audited archive,
+  reviewed boards, `main.results`) with its identity resolution; the reference's unreviewed
+  payout backfill is not in the bundle, and `fields` is not read.
+- The bundle has no college classes, no PGA TOUR Q-school route (`load_inputs` labels every
+  Q-school `kft_qschool`), no historical tour-card list and no entry-form ages. So
+  `college_strength`, `pga_qschool` and `q_card` come out 0, pre-ranking card holders are not
+  graduates, and every age comes from `birth_date`.
+- The cohort is `make_panel`'s as `analytics.run` called it; the career analysis also added every
+  player with a Korn Ferry result in `Y-1`. Here such a player joins once he graduates or starts.
+- The year-specific rules (2023 designated events, `700 pts` from 2024, the 2026 audit exemption,
+  the 2026 fifth card, the 2027 additional events) are part of `incumbent-v1`; changing one makes
+  a new version.
+- Rows begin at the earliest season the inputs name rather than the reference's fixed 2014;
+  seasons with an empty cohort have no rows. `recent_feeder` is 0 rather than missing for a
+  non-feeder (no model column reads it and `cohort` is unchanged). The descriptive `q_event`,
+  `q_position`, `q_completed`, `college_rank` and `college_class` are not carried. Two graduate
+  rows for one player and season known by the cutoff keep the later; the reference raised.
+- A `decision_at` inside a season reads that season's payouts and skill in full, since neither is
+  dated. The reference decided in December, after every counted event.
+
+### Rulings
+
+- `strict-as-of` uses `incumbent-v1`'s per-season cutoff, min(1 January `Y`, `decision_at`), for
+  past seasons; a decision-date offset for training rows would be a later mode.
+- The decision season's labels follow the reference: taken from the bundle where an outcome
+  exists, never zero-filled, since an in-progress season is no evidence of no starts. Its events
+  must be completed like any other season's; the reference left the season out of its audit.
+- A season with no series-027 event counts no event, as in the reference: without the playoff cut
+  the counted events are unknown, so its outcomes are unknown rather than guessed.
