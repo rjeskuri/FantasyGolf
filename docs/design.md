@@ -1130,6 +1130,7 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 | `register_run(spec: dict, root: Path) -> Path` | Registers a spec (its `input_root` absolute) without forecasting: `root/<run_id>/manifest.json` with empty `outputs`, which the first `run` fills. Returns the directory. |
 | `reproduce(manifest, output_dir, reference, ledger, *, offline) -> dict` | Runs every spec in `manifest` (one spec or a list) as `run` does and compares each run with the frozen reports in `reference` (below). |
 | `evaluate_runs(manifest, output_dir, report, *, offline) -> dict` | Runs every spec in `manifest` as `run` does and scores the runs against their seasons' outcomes with `research_evaluation.evaluate` (Backtest evaluation). |
+| `register_draws(draws, root, name) -> Path` | Registers season-simulation draws as `root/<name>/` (Season simulation, Registration). |
 
 ### Run spec (`run.json`)
 
@@ -1691,3 +1692,175 @@ Running it again reproduces the report byte for byte.
 - The backtest replays each run under its own season's payouts only; an event of another season
   in a rule calendar has no outcome rows and is unavailable.
 - Groups the registered run did not pick are left out of `fixed_team.csv`.
+
+## Season simulation (`fantasygolf.season_simulation`)
+
+A season draw plays every sampled start once: one joint field per draw
+(`weekly_choice.sample_fields`), one persistent skill trajectory per player and draw
+(`round_skill.draw_skill_paths`) and one coherent result per event and draw, settled through the
+shared payout kernel (`event_scoring.settle_event`). The module allocates no fields and fits no
+skill; it takes both as inputs. The calendar, field capacities (already applied in the fields),
+purses and payout rules are explicit inputs, never inferred from outcomes. The functions are pure:
+no I/O. `EventDraws` is the shared draws schema: the Plackett-Luce challenger (#46) names the same
+type, and whichever ticket lands second conforms to the other.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `Cut(after_round, top)` | A "top N and ties" cut: after `after_round` rounds, the `top` lowest totals over those rounds and every entrant tied with the `top`-th make it. ValueError when either is below 1. |
+| `EventSpec(...)` | One calendar event's explicit inputs, keyword only (below). ValueError on `rounds` below 1, a cut at or after the last round, a `withdrawal_rate` outside [0, 1] or a negative sd. |
+| `finish_event(scores, event) -> DataFrame` | The event kernel on exact round scores: `scores` has `player_id`, `round` (1..`rounds`), `strokes`, and `team_id` at a team event. One row per entrant with the kernel columns (Draw schemas). ValueError on two scores for one player and round, or a round outside 1..`rounds`. |
+| `simulate_season(fields, skill_paths, event_rules, *, seed: int, mode="preseason") -> EventDraws` | Plays and settles every start of every draw. `fields`: `sample_fields`' starts (`draw_id`, `week`, `event_id`, `player_id`), plus `team_id` on a team event's rows. `skill_paths`: `draw_skill_paths`' frame (`draw_id`, `player_id`, `date`, `skill`; other columns ignored). `event_rules`: `EventSpec`s in any order. |
+| `EventDraws(results, coverage, mode, seed)` | The draws: the two frames below, the mode label and the seed. |
+| `research.register_draws(draws, root, name) -> Path` | Registers draws under their identity (Registration). |
+
+`simulate_season` raises ValueError on a start at an event without a spec, two specs for one
+event, a start without a skill-path value at its event's date in its draw (unsupported formats
+included), a player starting two events of one week in one draw, a team-event start without a
+`team_id`, or a `mode` other than `preseason` and `actual_field`.
+
+### Event inputs: `EventSpec`
+
+| field | holds |
+|---|---|
+| `event_id`, `date` | the calendar event and the date (`YYYY-MM-DD`) whose skill-path value its entrants play at |
+| `rules` | an `EventRules`: rule version, event class, weights, `format`, missed-cut rule |
+| `paid_schedule` | the documented paid schedule in `settle_event`'s form; a team event's amounts are per partner |
+| `purse_usd` | the advertised purse: reported, never used to scale a payment |
+| `rounds`, `cut` | the number of rounds, and a `Cut` or None (no cut: every entrant who completes the rounds finishes) |
+| `course_effect`, `course_sd`, `event_sd`, `round_sd` | strokes: the course's mean effect and the sds of the course, form and round shocks |
+| `withdrawal_rate` | the probability that an entrant withdraws before completing the event |
+| `format_version` | the competition format's version, copied onto every result row |
+
+### Strokes and shared randomness
+
+A round's strokes are whole: x rounded half up, where x is the sum of
+
+- the skill: the player's skill-path value in the draw at the event's `date`, one trajectory per
+  player and draw shared by every event he starts;
+- `course_effect`;
+- a course shock N(0, `course_sd`²), drawn once per draw and event and shared by every entrant
+  and round;
+- a form shock N(0, `event_sd`²), drawn once per draw, event and player and shared by his rounds;
+- round noise N(0, `round_sd`²), one per round.
+
+Withdrawal: one uniform per draw, event and player decides whether he withdraws (below
+`withdrawal_rate`), a second how many rounds he completes, uniform on 0 .. `rounds` - 1; the
+rounds after are never played.
+
+Every number is drawn from a generator keyed by identity, never by row order: the seed and the
+BLAKE2b hashes of (`course`, `draw_id`, `event_id`) or (`player`, `draw_id`, `event_id`,
+`player_id`). The same seed returns the same frames; reordering `fields`, `skill_paths` or the
+specs changes nothing; extra paths (a roster alternative's candidates who do not start) change
+nothing; an entrant added to one event leaves every other player's strokes unchanged (the finishes
+and money at that event may move, as its field changed). A player's scenario in a draw is
+therefore the same in every request with the same seed, inputs and start, so picks, uncertainty
+and policy comparisons join draws on (`seed`, `draw_id`, `event_id`, `player_id`).
+
+### Cuts, ties and withdrawals: `finish_event`
+
+- A player's rounds count from round 1 up to the first round without strokes.
+- Cut: only entrants who completed `after_round` rounds are counted and ranked; the line is the
+  `top`-th lowest of their totals through that round, and every entrant at or under it makes the
+  cut. `cut_strokes` is that total for every entrant who completed the cut round (NaN otherwise,
+  and at a no-cut event).
+- `status`: `cut` (completed the cut round outside the line: his later rounds are never played,
+  even when supplied, so a cut entrant who later withdraws is `cut`), `withdrawn` (stopped before
+  the cut round, or made the cut and did not complete the rounds) or `finished`. A no-cut event
+  keeps every entrant: those who complete the rounds finish.
+- `position`: finishers only, 1 + the finishers with strictly fewer strokes, so ties share the
+  best position; NaN otherwise. A withdrawn entrant never occupies a position.
+- `rounds_played` and `strokes` (over the rounds played, NaN for none).
+
+### Teams
+
+At a `team` event the unit is the team (`team_id`): its round score is the best ball, the lowest
+of its partners' strokes in the round, each partner's strokes drawn under his own identity. The
+team completes the rounds every partner completed, so a partner's withdrawal withdraws the team.
+Partners share one score, status and position; the cut and ties count teams, and `settle_event`
+pays each partner the documented per-partner amount once.
+
+### Money
+
+`finish_event` settles each event and draw with `settle_event`, passing `position` and `status`
+(withdrawn entrants as unplaced finishers):
+
+- a tie of n at position p pools the documented amounts of p .. p+n-1 and splits them evenly, and
+  positions past the schedule pay 0;
+- a cut entrant gets the missed-cut payment under the rule's eligibility; a withdrawn entrant is
+  paid nothing, no missed-cut payment either;
+- `official_usd` is purse money only (position or missed cut); a documented bonus is paid to an
+  entrant, whatever his status, in `bonus_usd`, and never in `official_usd`, `eligible_usd` or
+  `points`;
+- `points` = `eligible_usd` x `weights[event_class]`; `available` and `reason` are
+  `settle_event`'s (a paid missed cut without a documented rule is unavailable, say).
+
+The paid total of an event and draw is therefore the documented amounts of the positions its
+finishers occupy, plus a missed-cut payment per cut entrant, plus its entrants' bonuses, to the
+cent; it may exceed `purse_usd` when the schedule pays more, as documented.
+
+### Draw schemas
+
+`results`: one row per start of `fields`, none added or dropped, in `fields`' order.
+
+| column | holds |
+|---|---|
+| `draw_id`, `week`, `event_id`, `player_id`, `team_id` | the start (`team_id` NaN when `fields` has none) |
+| `skill` | the skill-path value the start played at |
+| `status`, `position`, `rounds_played`, `strokes`, `cut_strokes` | the finish (`finish_event`); `rounds_played` is a float, NaN where nothing was simulated |
+| `official_usd`, `bonus_usd`, `eligible_usd`, `points`, `available`, `reason` | the settlement (Money) |
+| `rule_version`, `format_version` | the event's rule version and competition-format version |
+
+`finish_event` returns the kernel columns: `player_id` and the finish and settlement columns.
+
+`coverage`: one row per spec, sorted by `event_id`: `event_id`, `format`, `disposition`
+(`simulated` or `unsupported_format`) and `reason` (empty when simulated). An
+`unsupported_format` event (any `format` but `individual` and `team`: match play, say) keeps
+every start with `available` False, `status` None, NaN `position`, `rounds_played`, `strokes`,
+`cut_strokes`, money and points, and a `reason` naming the format: no fabricated result and no
+silent deletion.
+
+### Modes
+
+`mode` labels the fields' provenance and changes no number: `preseason` for sampled fields known
+at the decision, `actual_field` for diagnostics on a realized field, which must never be read as
+a preseason forecast. Anything else raises ValueError.
+
+### Registration (`research.register_draws`)
+
+`register_draws(draws, root, name)` writes `root/<name>/` (`name` as a `run_id`): `draws.csv`, the
+results with a leading `seed` column sorted by the identity `DRAW_KEY` (`seed`, `draw_id`,
+`event_id`, `player_id`); `coverage.csv`; and `manifest.json` with `name`, `mode`, `seed`, `key`,
+the `rule_versions` and `format_versions` present and `outputs` (file name -> sha256 of its bytes).
+Registering the same draws again rewrites nothing; other draws under a registered name raise
+ValueError. It wires no research method or pipeline.
+
+### Simulator limits
+
+- Fields: positions rank the starts in `fields` only. A field of league candidates ranks them
+  among themselves; real positions need every entrant of the event in `fields`.
+- No team pairing for preseason fields: `sample_fields` writes no `team_id`, and the simulator never
+  invents pairs, so a team event needs the caller to pair partners. Team rounds are best ball
+  throughout; alternate-shot (foursomes) rounds are not modeled separately.
+- Withdrawal timing: uniform over the rounds completed, independent of score, skill and the cut;
+  a withdrawal before round 1 keeps its start (unpaid, unranked) rather than handing the spot to
+  an alternate. There are no disqualifications.
+- One cut per event: no second cut (made cut, did not finish) and no playoff, so a tie for first
+  shares position 1 and pools the first two amounts instead of paying a playoff winner.
+- Unsupported formats (match play and any other non-stroke format) carry the
+  `unsupported_format` disposition instead of a result.
+- Skill is constant within an event (the form shock is the event-level deviation) and the course
+  effect is the same for every player: no per-player course fit.
+- Cost: `settle_event` runs once per draw and event (about 2 ms), so a run costs about 2 ms x
+  draws x events on top of the draws themselves.
+
+### Rulings
+
+- Team score: best ball, each partner's rounds drawn under his own identity, the team withdrawn
+  with its first partner to withdraw.
+- Withdrawal timing is uniform on 0 .. `rounds` - 1 completed rounds.
+- Strokes round half up (`floor(x + 0.5)`).
+- A documented bonus is paid to an entrant whatever his status, withdrawn included.
+- A team-event start without a `team_id` raises ValueError rather than being paired or dropped.
+- `results.rounds_played` is a float so that unsupported events (NaN) keep one dtype.

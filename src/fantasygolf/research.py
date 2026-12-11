@@ -5,8 +5,9 @@ writes `forecasts.csv`, `picks.csv` and `manifest.json` there. A registered run 
 again, it replays and must reproduce its outputs byte for byte; a changed spec, input file or
 model needs a new `run_id`. `reproduce` checks registered runs against frozen reference reports
 and writes a discrepancy ledger; `evaluate_runs` scores registered runs against their seasons'
-outcomes with `research_evaluation.evaluate`. docs/design.md (Research runs, Backtest evaluation)
-documents the spec, the outputs, the hashes, the labels and the exploratory and prospective status.
+outcomes with `research_evaluation.evaluate`; `register_draws` registers season-simulation draws
+under their identity. docs/design.md (Research runs, Backtest evaluation) documents the spec, the
+outputs, the hashes, the labels and the exploratory and prospective status.
 """
 
 from __future__ import annotations
@@ -30,10 +31,14 @@ from fantasygolf.entry_form import GROUPS
 from fantasygolf.picks import rank_tiers
 from fantasygolf.research_evaluation import evaluate
 from fantasygolf.research_inputs import InputBundle, load_inputs
+from fantasygolf.season_simulation import EventDraws
 
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.csv"
 PICKS = "picks.csv"
+DRAWS = "draws.csv"
+COVERAGE = "coverage.csv"
+DRAW_KEY = ("seed", "draw_id", "event_id", "player_id")  # what picks and policies join draws on
 STATUSES = ("exploratory", "prospective")
 REQUIRED = ("run_id", "input_root", "method", "cutoff", "seed", "scope")
 # Optional labels and their values, the first the default: a run forecasts from its cutoff, and
@@ -79,6 +84,39 @@ def register_run(spec: dict, root: Path) -> Path:
         record["status"] = _status(record, bundle, root)
         _write(root / record["run_id"], {MANIFEST: _json({**record, "outputs": {}})})
     return root / record["run_id"]
+
+
+def register_draws(draws: EventDraws, root: Path, name: str) -> Path:
+    """Register season-simulation draws as `root/<name>/`: `draws.csv` (the results, sorted by
+    their identity `DRAW_KEY`), `coverage.csv` and `manifest.json` (mode, seed, key, rule and
+    format versions, file name -> sha256). The same draws again rewrite nothing; other draws
+    under a registered name raise ValueError."""
+    if not RUN_ID.fullmatch(name):
+        raise ValueError(f"name must match {RUN_ID.pattern}, got {name!r}")
+    results = draws.results.assign(seed=int(draws.seed))
+    results = results[[*DRAW_KEY, *(c for c in draws.results.columns if c not in DRAW_KEY)]]
+    files = {
+        DRAWS: _csv(results.sort_values(list(DRAW_KEY), kind="stable")),
+        COVERAGE: _csv(draws.coverage.sort_values("event_id", kind="stable")),
+    }
+    manifest = {
+        "name": name,
+        "mode": draws.mode,
+        "seed": int(draws.seed),
+        "key": list(DRAW_KEY),
+        "rule_versions": sorted(results["rule_version"].dropna().unique().tolist()),
+        "format_versions": sorted(results["format_version"].dropna().unique().tolist()),
+        "outputs": {file: _sha(data) for file, data in files.items()},
+    }
+    directory = Path(root) / name
+    if (directory / MANIFEST).is_file():
+        if json.loads((directory / MANIFEST).read_text(encoding="utf-8")) != manifest:
+            raise ValueError(f"draws {name} are registered with other content: use a new name")
+        return directory
+    if directory.exists():
+        raise ValueError(f"{directory} exists but holds no registered draws")
+    _write(directory, {**files, MANIFEST: _json(manifest)})
+    return directory
 
 
 def run(manifest: Path, output_dir: Path, *, offline: bool) -> dict:
