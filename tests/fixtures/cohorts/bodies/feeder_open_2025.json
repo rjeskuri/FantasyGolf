@@ -1,0 +1,23 @@
+{
+  "event": {"id": "fd-2025-a", "name": "Synthetic Feeder Open", "course": "Mesa Verde CC"},
+  "players": [
+    {
+      "id": "kft:3001",
+      "name": "Indigo Park",
+      "rounds": [
+        {"round": 1, "date": "2025-06-27", "score": 68},
+        {"round": 2, "date": "2025-06-28", "score": 67},
+        {"round": 3, "date": "2025-06-29", "score": 70},
+        {"round": 4, "date": "2025-06-30", "score": 69}
+      ]
+    },
+    {
+      "id": "kft:3002",
+      "name": "Jules Rennick",
+      "rounds": [
+        {"round": 1, "date": "2025-06-27", "score": 74},
+        {"round": 2, "date": "2025-06-28", "score": 75}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "event": {"id": "fd-2025-c", "name": "Synthetic Feeder Summer Classic", "course": "Copper Ridge"},
+  "players": [
+    {
+      "id": "kft:3001",
+      "name": "Indigo Park",
+      "rounds": [
+        {"round": 1, "date": "2025-07-01", "score": 66},
+        {"round": 2, "date": "2025-07-02", "score": 71}
+      ]
+    },
+    {
+      "id": "kft:3002",
+      "name": "Jules Rennick",
+      "rounds": [
+        {"round": 1, "date": "2025-07-01", "score": 70},
+        {"round": 2, "date": "2025-07-02", "score": 72}
+      ]
+    }
+  ]
+}

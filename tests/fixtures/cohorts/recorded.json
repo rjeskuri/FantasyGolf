@@ -1,0 +1,17 @@
+{
+  "https://records.example.test/college/rosters/class-2024": {"status": 200, "file": "bodies/college_class_2024.json"},
+  "https://records.example.test/college/rosters/class-2024-addendum": {"status": 200, "file": "bodies/college_class_2024_addendum.json"},
+  "https://records.example.test/college/rosters/class-2024-late": {"status": 200, "file": "bodies/college_class_2024_late.json"},
+  "https://records.example.test/college/results/cr-2024": {"status": 200, "file": "bodies/college_regional_2024.json"},
+  "https://records.example.test/college/results/cr-2024-b": {"status": 404},
+  "https://records.example.test/amateur/entries/2024": {"status": 200, "file": "bodies/amateur_entries_2024.json"},
+  "https://records.example.test/amateur/results/am-2024": {"status": 200, "file": "bodies/amateur_championship_2024.json"},
+  "https://records.example.test/amateur/results/aq-2024": {"status": 503},
+  "https://records.example.test/feeder/entries/2025": {"status": 200, "file": "bodies/feeder_entries_2025.json"},
+  "https://records.example.test/feeder/results/fd-2025-a": {"status": 200, "file": "bodies/feeder_open_2025.json"},
+  "https://records.example.test/feeder/results/fd-2025-b": {"status": 200, "file": "bodies/feeder_classic_2025_malformed.json"},
+  "https://records.example.test/feeder/results/fd-2025-c": {"status": 200, "file": "bodies/feeder_tour_2025_late.json"},
+  "https://records.example.test/identity/links": {"status": 200, "file": "bodies/identity_links.json"},
+  "https://records.example.test/identity/links-late": {"status": 200, "file": "bodies/identity_links_late.json"},
+  "https://records.example.test/pga/earnings/2026": {"status": 200, "file": "bodies/pga_earnings_2026.json"}
+}
