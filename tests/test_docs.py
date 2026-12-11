@@ -17,3 +17,14 @@ def test_readme_has_commands_table():
     text = readme.read_text()
     assert re.search(r"^\|.*\|\s*$\n^\|\s*:?-{3,}", text, re.MULTILINE), "no markdown table"
     assert "fantasygolf" in text
+
+
+def test_design_documents_roster_contract():
+    text = (ROOT / "docs" / "design.md").read_text()
+    match = re.search(
+        r"^## [^\n]*`fantasygolf\.roster`[^\n]*\n(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL
+    )
+    assert match, "docs/design.md has no section for fantasygolf.roster"
+    section = match.group(1)
+    for name in ("apply_action", "begin_playoffs", "RosterState", "Action", "UnresolvedRule"):
+        assert name in section, f"roster section does not document {name}"

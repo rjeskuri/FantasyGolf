@@ -456,3 +456,70 @@ first that applies:
 
 An event that changed class (a regular event promoted to Signature) does not reuse its own prior
 purse; it takes the class mean.
+
+## Roster transitions (`fantasygolf.roster`)
+
+A pure state machine for one season's roster: the regular contest, then the separate playoff
+contest. No I/O, no network, no analytics imports; player and event ids are opaque strings. Every
+call returns a new `RosterState` and never mutates its inputs, so a rejected action leaves the
+caller's state exactly as it was.
+
+### Rules
+
+`RosterRules(version, groups, duplicates)` is the versioned rule input. `groups` maps entry-form
+group 1..20 to its eligible player_ids; slot N holds the group-N golfer. The allowances the
+supplied rules settle are the defaults: two regular same-group swaps; three playoff same-group
+swaps plus one playoff wildcard (any player, on or off the entry form) whose outgoing slot is not
+19. Unused regular swaps do not carry into the playoffs.
+
+### State
+
+`RosterState` has:
+
+| field | meaning |
+|---|---|
+| `phase` | `regular` or `playoff` |
+| `roster` | slot -> player_id, the latest holder, including a change that takes effect later |
+| `remaining` | `{"swap": n, "wildcard": n}` left in the phase |
+| `earned` | locked points, `Earned(slot, player_id, event_id, points)` |
+| `actions` | applied actions, `Applied(action, decision_at)` |
+| `regular` | None in the regular phase; the final regular state in the playoffs |
+
+It also keeps each slot's tenure (who held it from when), so points go to whoever held a slot
+when an event started.
+
+### Actions: `apply_action(state, action, *, rules, decision_at)`
+
+`Action(kind, effective_at, slot, incoming, event_id, points)`, where `effective_at` is an ISO
+8601 timestamp with an offset and is required (None or a naive time is rejected), and
+`decision_at`, recorded with the action, is when it was decided.
+
+- `swap`: `incoming` must be eligible in `slot`'s group; it uses one swap.
+- `wildcard`: playoffs only, any incoming player, never out of slot 19; it uses the wildcard. The
+  restriction is on the outgoing slot: a Group 19 player may come in to another slot.
+- `score`: a completed event `event_id` starting at `effective_at`, `points` by player_id. Each
+  slot locks the points of the player holding it at `effective_at`; other players' points are
+  ignored, and an event is scored once per phase.
+
+Points are never transferred: a swap or wildcard changes who holds the slot from `effective_at`
+on, so the outgoing player keeps what he earned and the replacement earns only later events. A
+change must take effect strictly after every already-scored event (in the playoffs, the regular
+season's too) and strictly after the slot's previous change, so it can never rewrite a locked
+interval. A scored event that starts before a pending change still credits the incumbent; one
+starting exactly when a change takes effect credits the replacement. An invalid action raises
+`RosterError`.
+
+### Playoffs: `begin_playoffs(state, rules)`
+
+Only from the regular phase. The playoff state starts from the final regular roster (the latest
+holders, pending changes included) with fresh playoff allowances, no earned points and no
+actions; the regular state is kept unchanged as `.regular`, so its result stays as scored.
+
+### Unresolved rules
+
+A rule the supplied league rules do not settle is an explicit, versioned input, never a guessed
+default. `duplicates` says whether an action may bring in a player already rostered in another
+slot: `allowed`, `rejected`, or None when undocumented. With None, such an action raises
+`UnresolvedRule` (a `RosterError`), raised only when that undocumented rule is the sole blocker:
+every other check runs first. Answering it means publishing a new rule version, not changing the
+code.
