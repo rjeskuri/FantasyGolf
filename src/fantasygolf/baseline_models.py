@@ -1,0 +1,389 @@
+"""Frozen benchmark forecasts: the incumbent season models, the base event model and simple
+earnings benchmarks behind one forecast interface.
+
+`forecast` fits one benchmark on the seasons before a cutoff and forecasts the next season for
+the supplied candidates and events: `incumbent-v1` (the reference `pathways.compare` season
+models with the `career_analysis` selection), `event-base-v1` (the reference
+`event_forecast.run_events`), `opportunity-capped-v1` (its probabilities through the reference
+`opportunity.simultaneous_events` cap), `earnings-lag1` and `earnings-rolling`. docs/design.md
+(Baseline models) documents the models, the fit cutoffs and the input and output contracts.
+
+This module imports nothing local beyond `fantasygolf.baseline_features` and
+`fantasygolf.research_inputs`: the standard library, numpy, pandas and scikit-learn.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression, TweedieRegressor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+from fantasygolf.baseline_features import (
+    CORE,
+    FEEDER,
+    HISTORICAL_SERIES,
+    KEY,
+    MAJORS,
+    MISSED_CUT,
+    SIGNATURE_WEIGHT,
+    VARY,
+    FeatureBundle,
+    _counted_events,
+)
+from fantasygolf.research_inputs import InputBundle
+
+INCUMBENT = "incumbent-v1"
+EVENT_BASE = "event-base-v1"
+CAPPED = "opportunity-capped-v1"
+EARNINGS = {"earnings-lag1": "lag1_share_bps", "earnings-rolling": "rolling_share_bps"}
+METHODS = (INCUMBENT, EVENT_BASE, *EARNINGS, CAPPED)
+SEASONAL = (INCUMBENT, *EARNINGS)
+
+# incumbent-v1, frozen from the reference `pathways.compare` and `career_analysis.run`.
+SUBMODELS = ("shared_core", "shared_pathways", "interactions", "separate")
+FIRST_FOLD = 2018
+SELECTION_COHORTS = ("established", "limited with feeder")
+
+# event-base-v1, frozen from the reference `event_forecast.event_frames` and `run_events`.
+EVENT_FEATURES = [
+    "previous_class_rate",
+    "previous_field_size",
+    "previous_event",
+    "event_history_available",
+    "major",
+    "signature",
+    "additional",
+    "access_evidence",
+    "restricted_major",
+    "graduate_regular",
+    "experienced_signature",
+]
+START_COLUMNS = [*CORE, *FEEDER, *EVENT_FEATURES]
+# Once in the field, the payout model reads the historical access proxy, not listed access.
+PAYOUT_COLUMNS = [c for c in START_COLUMNS if c != "access_evidence"] + ["history_access_proxy"]
+HISTORY = 3  # seasons of entries every event feature reads
+TYPICAL_FIELD = 120  # field size of a class never seen
+TOP_FINISH = 5
+WINS = {"1", "T1"}
+
+PLAYER_VALUES = ["expected_points", "expected_starts"]
+EVENT_VALUES = ["p_start", "conditional_share", "points_if_started", "expected_points"]
+
+
+@dataclass(frozen=True)
+class ForecastScope:
+    """What every method shares: `candidates` (player ids, the rows of every output) and
+    `events`, the forecast season's events with `event_id`, `start_date`, `purse` (the purse
+    assumption) and `weight`."""
+
+    candidates: tuple[str, ...]
+    events: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class ForecastBundle:
+    """One method's forecast of `season`. `players` has one row per candidate (`player_id`,
+    `expected_points`, `expected_starts`, `reason`), `events` one per candidate and scope event
+    (`player_id`, `event_id`, `purse`, `weight`, `p_start`, `conditional_share`,
+    `points_if_started`, `expected_points`, `reason`). `unavailable` maps `<table>.<column>` for
+    every value column the method never fills, and `draws`, to why; a row's `reason` explains its
+    other missing values. `selected` is incumbent-v1's season model, None for other methods."""
+
+    method: str
+    season: int
+    selected: str | None
+    players: pd.DataFrame
+    events: pd.DataFrame
+    unavailable: dict[str, str]
+
+
+def event_points(p_start, conditional_share, purse, weight):
+    """Expected KFGL points at an event: the start probability times the points if started,
+    conditional share x purse x weight. Scalars or aligned Series."""
+    return p_start * (conditional_share * purse * weight)
+
+
+def cap_week(rows: pd.DataFrame) -> pd.Series:
+    """`p_start` with each player's probabilities in one Monday-Sunday week divided by
+    max(1, their sum), aligned to `rows.index`. The results stay marginal probabilities."""
+    week = pd.to_datetime(rows["start_date"]).dt.to_period("W-SUN")
+    total = rows["p_start"].groupby([rows["player_id"], week]).transform("sum")
+    return rows["p_start"] / total.clip(lower=1)
+
+
+def forecast(
+    features: FeatureBundle,
+    *,
+    method: str,
+    fit_before: str,
+    seed: int,
+    inputs: InputBundle,
+    scope: ForecastScope,
+) -> ForecastBundle:
+    """Forecast the first season starting on or after `fit_before` (an ISO date) with `method`,
+    fitted only on earlier seasons. `features` is `build_features(inputs, ...)`'s bundle; `seed`
+    is accepted for the common interface, and no benchmark samples."""
+    if method not in METHODS:
+        raise ValueError(f"method must be one of {METHODS}, got {method!r}")
+    cutoff = date.fromisoformat(fit_before)
+    season = cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
+    data = features.features.merge(features.labels[[*KEY, "share_bps"]], on=KEY, validate="1:1")
+    data = data.loc[data["year"].le(season)].reset_index(drop=True)
+    current = data.loc[data["year"].eq(season)].set_index("player_id")
+    scope_events = scope.events[["event_id", "start_date", "purse", "weight"]].assign(
+        start_date=lambda e: pd.to_datetime(e["start_date"])
+    )
+    players = pd.DataFrame({"player_id": list(scope.candidates)})
+    events = players.merge(scope_events, how="cross")
+    known = players["player_id"].isin(current.index)
+    absent = f"no season-{season} feature row: not in that season's cohort"
+    players["reason"] = np.where(known, "", absent)
+    events["reason"] = np.where(events["player_id"].isin(current.index), "", absent)
+    budget = float((scope_events["purse"] * scope_events["weight"]).sum())
+    selected = None
+    if method in SEASONAL:
+        if method == INCUMBENT:
+            selected = _select(data, season)
+            share = _season_shares(data, season, selected)
+        else:
+            column = EARNINGS[method]
+            share = current[column].mask(current["last_status"].eq("deceased"), 0.0)
+            gap = players["player_id"].map(share).isna() & known
+            players.loc[gap, "reason"] = f"no {column}"
+        players["expected_points"] = players["player_id"].map(share) * budget / 1e4
+        players["expected_starts"] = np.nan
+        events[EVENT_VALUES] = np.nan
+        unavailable = dict.fromkeys(
+            (f"events.{c}" for c in EVENT_VALUES),
+            f"{method} is a season model: it forecasts no event values",
+        )
+        unavailable["players.expected_starts"] = f"{method} forecasts no starts"
+    else:
+        pool = current.loc[current.index.intersection(players["player_id"])].reset_index()
+        rates = _event_model(data, inputs, season, pool, scope_events)
+        events = events.merge(rates, on=["player_id", "event_id"], how="left", validate="1:1")
+        if method == CAPPED:
+            capped = cap_week(events.loc[events["p_start"].notna()])
+            events["p_start"] = capped.reindex(events.index)
+        events["points_if_started"] = (
+            events["conditional_share"] * events["purse"] * events["weight"]
+        )
+        events["expected_points"] = event_points(
+            events["p_start"], events["conditional_share"], events["purse"], events["weight"]
+        )
+        totals = events.groupby("player_id")[["expected_points", "p_start"]].sum(min_count=1)
+        players["expected_points"] = players["player_id"].map(totals["expected_points"])
+        players["expected_starts"] = players["player_id"].map(totals["p_start"])
+        unavailable = {}
+    unavailable["draws"] = (
+        "no benchmark draws joint outcomes: its event probabilities are marginal, "
+        "and the capped benchmark only caps them per week"
+    )
+    return ForecastBundle(
+        method=method,
+        season=season,
+        selected=selected,
+        players=players[["player_id", *PLAYER_VALUES, "reason"]],
+        events=events[["player_id", "event_id", "purse", "weight", *EVENT_VALUES, "reason"]],
+        unavailable=unavailable,
+    )
+
+
+# --- incumbent-v1 -------------------------------------------------------------------------------
+
+
+def _columns(submodel: str) -> list[str]:
+    if submodel == "shared_core":
+        return list(CORE)
+    columns = [*CORE, *FEEDER]
+    return [*columns, *(f"limited_{c}" for c in VARY)] if submodel == "interactions" else columns
+
+
+def _fit_season(train: pd.DataFrame, test: pd.DataFrame, submodel: str) -> pd.Series:
+    """Share forecasts (bps) of one season model for `test`, fitted on `train` as the reference
+    `pathways.compare` fits it; `separate` fits established and limited players apart."""
+    out = pd.Series(np.nan, index=test.index)
+    columns = _columns(submodel)
+    for subset in (1, 0) if submodel == "separate" else (None,):
+        tr = train if subset is None else train.loc[train["established"].eq(subset)]
+        te = test if subset is None else test.loc[test["established"].eq(subset)]
+        if te.empty:
+            continue
+        model = make_pipeline(StandardScaler(), TweedieRegressor(power=1, alpha=0.35, max_iter=400))
+        model.fit(tr[columns], tr["share_bps"])
+        out.loc[te.index] = model.predict(te[columns])
+    return out.mask(test["last_status"].eq("deceased"), 0.0)
+
+
+def _select(data: pd.DataFrame, season: int) -> str:
+    """The season model with the lowest mean MAE (bps) over the folds 2018 to `season - 2` and
+    the selection cohorts, each fold fitted on every earlier season with known labels."""
+    known = data.loc[data["share_bps"].notna()]
+    errors = {submodel: [] for submodel in SUBMODELS}
+    for fold in range(FIRST_FOLD, season - 1):
+        train = known.loc[known["year"].lt(fold)]
+        test = known.loc[known["year"].eq(fold) & known["cohort"].isin(SELECTION_COHORTS)]
+        if train.empty or test.empty:
+            continue
+        for submodel in SUBMODELS:
+            predicted = _fit_season(train, test, submodel)
+            for _, rows in test.groupby("cohort"):
+                error = (predicted.loc[rows.index] - rows["share_bps"]).abs().mean()
+                errors[submodel].append(float(error))
+    if not errors[SUBMODELS[0]]:
+        raise ValueError(
+            f"{INCUMBENT} selects its season model over the folds {FIRST_FOLD} to {season - 2}: "
+            f"no fold before season {season} has labels and training rows"
+        )
+    means = {submodel: np.mean(scores) for submodel, scores in errors.items()}
+    return min(SUBMODELS, key=means.__getitem__)
+
+
+def _season_shares(data: pd.DataFrame, season: int, submodel: str) -> pd.Series:
+    """`submodel`'s share forecasts (bps) of `season`'s rows, by `player_id`."""
+    train = data.loc[data["year"].lt(season) & data["share_bps"].notna()]
+    test = data.loc[data["year"].eq(season)]
+    shares = _fit_season(train, test, submodel)
+    return pd.Series(shares.to_numpy(), index=test["player_id"])
+
+
+# --- event-base-v1 ------------------------------------------------------------------------------
+
+
+def _kinds(series: pd.Series, weight: pd.Series, fedex: pd.Series, name: pd.Series) -> np.ndarray:
+    """The reference event class: a major by series, a signature event (THE PLAYERS included) by
+    its KFGL weight, an additional event by its 300 points or its name, else regular."""
+    additional = fedex.fillna("").astype(str).eq("300 pts") | name.fillna("").astype(
+        str
+    ).str.contains("Additional Event", regex=False)
+    return np.select(
+        [series.isin(MAJORS), weight.eq(SIGNATURE_WEIGHT), additional],
+        ["major", "signature_or_players", "additional"],
+        default="regular",
+    )
+
+
+def _describe(events: pd.DataFrame, schedules: pd.DataFrame) -> pd.DataFrame:
+    """`events` (with `event_id` and `weight`) with their `series` and `kind`."""
+    listed = schedules.drop_duplicates("event_id").set_index("event_id")
+    ids = events["event_id"].astype(str)
+    series = ids.map(lambda e: HISTORICAL_SERIES.get(e, e[-3:]))
+    kind = _kinds(
+        series,
+        events["weight"],
+        events["event_id"].map(listed["fedex_points"]),
+        events["event_id"].map(listed["name"]),
+    )
+    return events.assign(series=series, kind=kind)
+
+
+def _history(inputs: InputBundle, season: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The counted events of the seasons before `season` whose entrants are all identified
+    (`year`, `event_id`, `purse`, `weight`, `series`, `kind`), and their entries (`event_id`,
+    `player_id`, `pos`, `money` in KFGL dollars: a missed cut earns 0, a `DNS` is no entry)."""
+    schedules = inputs.features["schedules"]
+    schedules = schedules.loc[schedules["year"].lt(season)]
+    payouts = inputs.labels["payouts"]
+    payouts = payouts.loc[payouts["year"].lt(season)]
+    counted = _counted_events(schedules, payouts)
+    entries = payouts.loc[payouts["event_id"].isin(counted["event_id"]) & payouts["pos"].ne("DNS")]
+    unidentified = entries.loc[entries["player_id"].isna(), "event_id"]
+    entries = entries.loc[~entries["event_id"].isin(unidentified)]
+    missed = entries["pos"].astype(str).str.strip().str.upper().isin(MISSED_CUT)
+    entries = entries.assign(money=entries["money"].mask(missed, 0.0))
+    events = counted.loc[counted["event_id"].isin(entries["event_id"])]
+    events = events.assign(purse=events["weighted_purse"] / events["weight"])
+    events = _describe(events[["year", "event_id", "purse", "weight"]], schedules)
+    return events, entries[["event_id", "player_id", "pos", "money"]]
+
+
+def _event_rows(
+    pool: pd.DataFrame, events: pd.DataFrame, history: pd.DataFrame, entries: pd.DataFrame, year
+) -> pd.DataFrame:
+    """The reference `event_frames` rows of season `year`: every `pool` member at every event,
+    with the event features read from the entries of the three seasons before."""
+    past = history.loc[history["year"].between(year - HISTORY, year - 1)]
+    previous = entries.merge(past[["year", "event_id", "series", "kind"]], on="event_id")
+    sizes = previous.groupby(["year", "series", "kind"]).size().rename("size").reset_index()
+    # The reference keeps the first row after an ascending sort: the earliest edition.
+    first = sizes.sort_values("year", kind="stable").drop_duplicates("series").set_index("series")
+    typical = sizes.groupby("kind")["size"].median()
+    same = events["series"].map(first["kind"]).eq(events["kind"])
+    fallback = events["kind"].map(typical).fillna(TYPICAL_FIELD)
+    e = events.assign(
+        previous_field_size=events["series"].map(first["size"]).where(same, fallback),
+        event_history_available=events["series"].isin(past["series"]),
+        major=events["kind"].eq("major"),
+        signature=events["kind"].eq("signature_or_players"),
+        additional=events["kind"].eq("additional"),
+        attempts=events["kind"].map(past.groupby("kind").size()).fillna(0),
+    )
+    p = pool[["player_id", "cohort", "last_status", *CORE, *FEEDER]].merge(e, how="cross")
+    starts = previous.groupby(["kind", "player_id"]).size().rename("class_starts").reset_index()
+    p = p.merge(starts, on=["kind", "player_id"], how="left")
+    p["previous_class_rate"] = p["class_starts"].fillna(0) / p["attempts"].clip(lower=1)
+    pair = pd.MultiIndex.from_frame(p[["series", "player_id"]])
+    p["previous_event"] = pair.isin(pd.MultiIndex.from_frame(previous[["series", "player_id"]]))
+    # Recent major winners and last season's top five in this same major proxy known access.
+    winners = previous.loc[previous["kind"].eq("major") & previous["pos"].isin(WINS), "player_id"]
+    last = previous.loc[previous["year"].eq(year - 1)]
+    place = last["pos"].astype(str).str.extract(r"^T?(\d+)$")[0].astype(float)
+    top = pd.MultiIndex.from_frame(last.loc[place.le(TOP_FINISH), ["series", "player_id"]])
+    proxy = p["player_id"].isin(winners) | pair.isin(top)
+    p["access_evidence"] = p["major"] & proxy
+    p["history_access_proxy"] = p["access_evidence"]
+    p["restricted_major"] = p["restricted"] * p["major"]
+    regular = ~(p["signature"] | p["major"])
+    p["graduate_regular"] = (p["known_graduate"] + p["q_card"]).clip(upper=1) * regular
+    p["experienced_signature"] = p["sg_observed"] * p["signature"]
+    return p
+
+
+def _event_model(
+    data: pd.DataFrame,
+    inputs: InputBundle,
+    season: int,
+    pool: pd.DataFrame,
+    events: pd.DataFrame,
+) -> pd.DataFrame:
+    """event-base-v1 for `pool` at `events` (`player_id`, `event_id`, `p_start`,
+    `conditional_share`), fitted on the counted events of every earlier season."""
+    if pool.empty:
+        empty = pd.DataFrame(columns=["player_id", "event_id", "p_start", "conditional_share"])
+        return empty.astype({"p_start": float, "conditional_share": float})
+    history, entries = _history(inputs, season)
+    frames = []
+    for year, members in data.loc[data["year"].lt(season)].groupby("year"):
+        held = history.loc[history["year"].eq(year)]
+        if held.empty:
+            continue
+        rows = _event_rows(members, held, history, entries, year)
+        merged = rows.merge(
+            entries[["event_id", "player_id", "money"]],
+            on=["event_id", "player_id"],
+            how="left",
+            indicator="entry",
+        )
+        frames.append(merged)
+    if not frames:
+        raise ValueError(f"{EVENT_BASE} has no counted event before season {season} to fit on")
+    train = pd.concat(frames, ignore_index=True)
+    train["started"] = train["entry"].eq("both")
+    train["purse_share_bps"] = train["money"] * 1e4 / train["purse"]
+    scoped = _describe(events, inputs.features["schedules"])
+    test = _event_rows(pool, scoped, history, entries, season)
+    start = make_pipeline(StandardScaler(), LogisticRegression(max_iter=250, C=0.5))
+    start.fit(train[START_COLUMNS].astype(float), train["started"].astype(int))
+    entered = train.loc[train["started"]]
+    payout = make_pipeline(StandardScaler(), TweedieRegressor(power=1, alpha=0.5, max_iter=400))
+    payout.fit(entered[PAYOUT_COLUMNS].astype(float), entered["purse_share_bps"])
+    p_start = start.predict_proba(test[START_COLUMNS].astype(float))[:, 1]
+    return test[["player_id", "event_id"]].assign(
+        p_start=np.where(test["last_status"].eq("deceased"), 0.0, p_start),
+        conditional_share=payout.predict(test[PAYOUT_COLUMNS].astype(float)) / 1e4,
+    )

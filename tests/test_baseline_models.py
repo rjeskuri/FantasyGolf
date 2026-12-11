@@ -1,0 +1,766 @@
+"""Frozen benchmark forecasts: `fantasygolf.baseline_models`.
+
+The contract these tests pin (docs/design.md, the `fantasygolf.baseline_models` section):
+
+`forecast(features: FeatureBundle, *, method: str, fit_before: str, seed: int,
+inputs: InputBundle, scope: ForecastScope) -> ForecastBundle`
+
+- `features` is `build_features(inputs, ...)`'s bundle; `inputs` the normalized inputs it was built
+  from (the event models read past counted events and payouts there).
+- `fit_before` is an ISO date. The forecast season is the first season starting on or after it
+  (2024 for 2023-12-01 and for 2024-01-01, 2023 for 2023-01-01). Every model fits only rows of
+  earlier seasons; nothing labelled in the forecast season or later is read.
+- `scope` is what every method shares: `candidates` (player ids, the rows of every output) and
+  `events`, the forecast season's events with `event_id`, `start_date`, `purse` (the purse
+  assumption) and `weight`. The season budget is sum(purse x weight) over `scope.events`.
+- `method` is one of `incumbent-v1`, `event-base-v1`, `earnings-lag1`, `earnings-rolling`,
+  `opportunity-capped-v1`; anything else raises `ValueError`.
+
+`ForecastBundle`: `method`, `season` (int), `selected` (incumbent-v1's chosen season model, one of
+`shared_core`, `shared_pathways`, `interactions`, `separate`), `players` (one row per candidate:
+`player_id`, `expected_points`, `expected_starts`, `reason`), `events` (one row per candidate and
+scope event: `player_id`, `event_id`, `purse`, `weight`, `p_start`, `conditional_share`,
+`points_if_started`, `expected_points`, `reason`) and `unavailable` (metric -> why this method
+does not provide it;
+`<table>.<column>` for a value column the method never fills, `draws` for joint draws, which no
+benchmark makes). A missing value is never silent: its row's `reason` says why, and a column the
+method never fills is listed in `unavailable`.
+
+- `earnings-lag1` / `earnings-rolling`: `lag1_share_bps` / `rolling_share_bps` x budget / 1e4. No
+  event values.
+- `incumbent-v1`: the reference `pathways.compare` season models (StandardScaler, then
+  TweedieRegressor(power=1, alpha=0.35, max_iter=400) on `share_bps`; `separate` fits established
+  and limited players apart; deceased -> 0), refit on every season before the one it scores. The
+  season model is chosen before the forecast: lowest mean MAE (bps) over the folds 2018 to
+  season - 2 and the cohorts `established` and `limited with feeder`. Points = share x budget / 1e4.
+  No event values.
+- `event-base-v1`: per candidate and event, `p_start`, `conditional_share` (the fraction of the
+  purse a starter is expected to earn, the reference's conditional_purse_bps / 1e4),
+  `points_if_started` = conditional_share x purse x weight and `expected_points` = p_start x
+  points_if_started; a player's points and starts are the sums over the scope. The purse only
+  prices points: it changes no probability or share. A deceased candidate starts nothing.
+- `opportunity-capped-v1`: event-base-v1's probabilities through `cap_week` (each player's
+  probabilities in one Monday-Sunday week scaled down to sum to at most one) times event-base-v1's
+  `points_if_started`. They stay marginal probabilities: no joint draws.
+- `event_points(p_start, conditional_share, purse, weight)` and `cap_week(rows)` are public.
+
+The fixture is synthetic: seasons 2014-2023, each with an open (purse 1000, weight 1), THE PLAYERS
+(2500, 0.6), a major (2000, 0.75) and a classic (1200, 1) before the playoff cut. Ten established
+players start most events, eight Korn Ferry graduates join one a season from 2016, six others
+start now and then, `p25` is only an entry-form candidate and `ghost` is in no input. `p05`
+died in October 2023. Decision 2023-12-01: season 2024, whose scope adds an opposite-field event
+in the major's week.
+"""
+
+# noqa: I001 until fantasygolf.baseline_models exists, ruff files it under third-party.
+from __future__ import annotations  # noqa: I001
+
+import json
+import math
+import os
+import pickle
+import subprocess
+import sys
+from functools import cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.linear_model import TweedieRegressor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+from fantasygolf.baseline_features import CORE, FEEDER, VARY, build_features
+from fantasygolf.baseline_models import (
+    ForecastBundle,
+    ForecastScope,
+    cap_week,
+    event_points,
+    forecast,
+)
+from fantasygolf.research_inputs import COLUMNS, InputBundle
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+
+DECIDE = "2023-12-01"  # season 2024, the decision season
+BACKTEST = "2023-01-01"  # season 2023, a scored fold
+METHODS = [
+    "incumbent-v1",
+    "event-base-v1",
+    "earnings-lag1",
+    "earnings-rolling",
+    "opportunity-capped-v1",
+]
+SEASONAL = ["incumbent-v1", "earnings-lag1", "earnings-rolling"]
+EVENTAL = ["event-base-v1", "opportunity-capped-v1"]
+SUBMODELS = ["shared_core", "shared_pathways", "interactions", "separate"]
+KEY = ["year", "player_id"]
+PLAYER_VALUES = ["expected_points", "expected_starts"]
+EVENT_VALUES = ["p_start", "conditional_share", "points_if_started", "expected_points"]
+
+# --- synthetic inputs ---------------------------------------------------------------------------
+
+SEASONS = range(2014, 2024)
+EVENTS = [  # series, name, start (month-day), purse, FedEx points, KFGL weight
+    ("001", "Synthetic Open", "01-16", 1000, "500 pts", 1.0),
+    ("011", "Synthetic Players", "03-12", 2500, "750 pts", 0.6),
+    ("014", "Synthetic Masters", "04-09", 2000, "750 pts", 0.75),
+    ("004", "Synthetic Classic", "05-14", 1200, "500 pts", 1.0),
+]
+PLAYOFF = ("027", "Synthetic Playoff", "08-13", 5000, "2000 pts", 1.0)  # the cut: never counted
+
+ESTABLISHED = [f"p{i:02d}" for i in range(1, 11)]
+FEEDERS = {f"p{i:02d}": 2005 + i for i in range(11, 19)}  # graduate -> his first season
+OTHERS = [f"p{i:02d}" for i in range(19, 25)]
+NEWCOMER = "p25"  # an entry-form candidate with no history
+GHOST = "ghost"  # a candidate no input knows
+DECEASED = "p05"
+ABILITY = {
+    **{p: 3.0 - 0.2 * i for i, p in enumerate(ESTABLISHED)},
+    # Graduates' first seasons follow their class rank: the Korn Ferry columns carry signal.
+    **{p: 2.9 - 0.3 * i for i, p in enumerate(FEEDERS)},
+    **{p: 0.5 - 0.1 * i for i, p in enumerate(OTHERS)},
+}
+GROUPS = ["p01", "p02", DECEASED, "p12", "p18", "p20", NEWCOMER]
+CANDIDATES = [*GROUPS, GHOST]  # 2024
+BACKTEST_CANDIDATES = ["p01", "p03", DECEASED, "p17", "p18", "p21", GHOST]  # 2023
+
+SCOPE_2024 = [  # event, start, purse assumption, weight
+    ("R2024001", "2024-01-18", 1100.0, 1.0),
+    ("R2024011", "2024-03-14", 2600.0, 0.6),
+    ("R2024014", "2024-04-11", 2100.0, 0.75),
+    ("R2024005", "2024-04-11", 400.0, 1.0),  # opposite the major: the same week
+    ("R2024004", "2024-05-16", 1300.0, 1.0),
+]
+
+
+def number(player: str) -> int:
+    return int(player[1:])
+
+
+def starts(player: str, year: int, k: int, upset: int | None) -> bool:
+    """Whether `player` starts the season's `k`-th counted event."""
+    i = number(player)
+    if year == upset:  # a season unlike any other
+        if player in ESTABLISHED:
+            return (i + k) % 2 == 0
+        return player in OTHERS or FEEDERS.get(player, 9999) <= year
+    if player in ESTABLISHED:
+        return (i + year + k) % 5 != 0
+    if player in FEEDERS:
+        return year >= FEEDERS[player] and (i + year + k) % 3 != 0
+    return (i + year + k) % 4 == 0
+
+
+def schedule_rows() -> list[dict]:
+    rows = []
+    for year in SEASONS:
+        for series, name, start, purse, points, _ in [*EVENTS, PLAYOFF]:
+            begin = pd.Timestamp(f"{year}-{start}")
+            rows.append(
+                {
+                    "year": year,
+                    "event_id": f"R{year}{series}",
+                    "name": name,
+                    "start_date": begin,
+                    "end_date": begin + pd.Timedelta(days=3),
+                    "status": "COMPLETED",
+                    "purse": float(purse),
+                    "purse_source": "schedule",
+                    "fedex_points": points,
+                    "source": f"raw/analytics-schedules/{year}.json",
+                }
+            )
+    return rows
+
+
+def payout_rows(upset: int | None) -> list[dict]:
+    """Every counted event pays its whole purse to the better half of its starters."""
+    rows = []
+    for year in SEASONS:
+        rng = np.random.default_rng([2026, year])
+        sign = -1.0 if year == upset else 1.0
+        for k, (series, _, _, purse, _, _) in enumerate(EVENTS):
+            field = [p for p in sorted(ABILITY) if starts(p, year, k, upset)]
+            form = {p: sign * ABILITY[p] + rng.normal(0, 0.6) for p in field}
+            order = sorted(field, key=lambda p: -form[p])
+            made = order[: math.ceil(len(order) / 2)]
+            shares = np.array([0.6**r for r in range(len(made))])
+            money = dict(zip(made, purse * shares / shares.sum(), strict=True))
+            for rank, p in enumerate(order):
+                rows.append(
+                    {
+                        "year": year,
+                        "event_id": f"R{year}{series}",
+                        "player_id": p,
+                        "name": f"{p.upper()} Synthetic",
+                        "pos": str(rank + 1) if p in money else "CUT",
+                        "money": float(money.get(p, 0.0)),
+                        "source": "archive",
+                        "resolution": "source_id",
+                    }
+                )
+    return rows
+
+
+def skill_rows(upset: int | None) -> list[dict]:
+    rows = []
+    for year in SEASONS:
+        rng = np.random.default_rng([7, year])
+        sign = -1.0 if year == upset else 1.0
+        for p in sorted(ABILITY):
+            if p in OTHERS or FEEDERS.get(p, 0) > year:
+                continue
+            total = sign * ABILITY[p] / 2 + rng.normal(0, 0.3)
+            rows.append(
+                {
+                    "player_id": p,
+                    "year": year,
+                    **dict.fromkeys(COLUMNS["skill"][2:6], total / 4),
+                    "total": total,
+                    "rounds": 60.0 if p in ESTABLISHED else 40.0,
+                }
+            )
+    return rows
+
+
+def frame(rows, table: str, dates=()) -> pd.DataFrame:
+    out = pd.DataFrame(list(rows), columns=COLUMNS[table])
+    for column in dates:
+        out[column] = pd.to_datetime(out[column])
+    return out
+
+
+def make_inputs(*, upset: int | None = None) -> InputBundle:
+    """The synthetic bundle; `upset` replaces that season's outcomes (starts, money, skill)."""
+    paid = frame(payout_rows(upset), "payouts")
+    developmental = [
+        {
+            "event_id": f"H{season - 1}00{n}",
+            "event_name": f"Synthetic Korn Ferry {n}",
+            "known_on": f"{season - 1}-0{4 * n}-01",
+            "route": "kft",
+            "player_id": p,
+            "name": f"{p.upper()} Synthetic",
+            "pos": str(number(p) - 10 + n),
+            "finish": number(p) - 10 + n,
+            "rounds": 4,
+            "relative_strokes": 12.0 - number(p) + 10 - n,
+            "field": 21,
+        }
+        for p, season in FEEDERS.items()
+        for n in (1, 2)
+    ]
+    features = {
+        "schedules": frame(schedule_rows(), "schedules", dates=["start_date", "end_date"]),
+        "skill": frame(skill_rows(upset), "skill"),
+        "players": frame(
+            (
+                {
+                    "player_id": p,
+                    "full_name": f"{p.upper()} Synthetic",
+                    "country": "USA",
+                    "birth_date": f"{1975 + number(p) % 20}-0{1 + number(p) % 9}-15",
+                }
+                for p in [*sorted(ABILITY), NEWCOMER]
+            ),
+            "players",
+            dates=["birth_date"],
+        ),
+        "identity": frame([], "identity"),
+        "status": frame(
+            [
+                {
+                    "player_id": DECEASED,
+                    "name": "P05 Synthetic",
+                    "known_on": "2023-11-01",
+                    "effective_on": "2023-10-01",
+                    "event": "deceased",
+                    "evidence": "synthetic",
+                }
+            ],
+            "status",
+            dates=["known_on", "effective_on"],
+        ),
+        "graduates": frame(
+            (
+                {
+                    "season": season,
+                    "known_on": f"{season - 1}-10-01",
+                    "player_id": p,
+                    "name": f"{p.upper()} Synthetic",
+                    "class_rank": number(p) - 10,
+                }
+                for p, season in FEEDERS.items()
+            ),
+            "graduates",
+            dates=["known_on"],
+        ),
+        "developmental": frame(developmental, "developmental", dates=["known_on"]),
+    }
+    labels = {
+        "payouts": paid,
+        "fields": paid.loc[paid["pos"].ne("DNS"), COLUMNS["fields"]],
+    }
+    return InputBundle(
+        features=features,
+        labels=labels,
+        groups=frame(
+            (
+                {
+                    "group": g,
+                    "entry_name": f"{p.upper()} Synthetic",
+                    "player_id": p,
+                    "resolution": "source_id",
+                }
+                for g, p in enumerate(GROUPS, start=1)
+            ),
+            "groups",
+        ),
+        coverage=frame([], "coverage"),
+        inventory=frame([], "inventory"),
+    )
+
+
+# --- running forecasts --------------------------------------------------------------------------
+
+
+def events_frame(rows) -> pd.DataFrame:
+    out = pd.DataFrame(list(rows), columns=["event_id", "start_date", "purse", "weight"])
+    return out.assign(start_date=pd.to_datetime(out["start_date"]))
+
+
+def budget(events: pd.DataFrame) -> float:
+    return float((events["purse"] * events["weight"]).sum())
+
+
+SCOPES = {
+    "decision": (CANDIDATES, SCOPE_2024),
+    # The major's purse doubled and the May classic left out of the scope.
+    "priced": (
+        CANDIDATES,
+        [
+            (e, start, 2 * purse if e == "R2024014" else purse, weight)
+            for e, start, purse, weight in SCOPE_2024
+            if e != "R2024004"
+        ],
+    ),
+    "backtest": (
+        BACKTEST_CANDIDATES,
+        [(f"R2023{s}", f"2023-{start}", float(p), w) for s, _, start, p, _, w in EVENTS],
+    ),
+}
+FIT_BEFORE = {"decision": DECIDE, "priced": DECIDE, "backtest": BACKTEST}
+
+
+@cache
+def inputs(upset: int | None = None) -> InputBundle:
+    return make_inputs(upset=upset)
+
+
+@cache
+def features(upset: int | None = None):
+    return build_features(inputs(upset), decision_at=DECIDE)
+
+
+@cache
+def run(method: str, scope: str = "decision", upset: int | None = None) -> ForecastBundle:
+    candidates, events = SCOPES[scope]
+    return forecast(
+        features(upset),
+        method=method,
+        fit_before=FIT_BEFORE[scope],
+        seed=11,
+        inputs=inputs(upset),
+        scope=ForecastScope(candidates=tuple(candidates), events=events_frame(events)),
+    )
+
+
+def by_player(result: ForecastBundle) -> pd.DataFrame:
+    players = result.players
+    assert isinstance(players, pd.DataFrame), f"players is {type(players)}"
+    assert players["player_id"].is_unique, f"{result.method}: a candidate repeats"
+    return players.set_index("player_id")
+
+
+def by_event(result: ForecastBundle) -> pd.DataFrame:
+    events = result.events
+    assert isinstance(events, pd.DataFrame), f"events is {type(events)}"
+    events = events.set_index(["player_id", "event_id"]).sort_index()
+    assert events.index.is_unique, f"{result.method}: a candidate and event repeat"
+    return events
+
+
+def has_text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def assert_explained(result: ForecastBundle) -> None:
+    """Every missing value says why: its row's `reason`, or `unavailable` for a whole column."""
+    unavailable = result.unavailable
+    for table, values in (("players", PLAYER_VALUES), ("events", EVENT_VALUES)):
+        data = getattr(result, table)
+        assert "reason" in data.columns, f"{result.method} {table} has no reason column"
+        for column in values:
+            assert column in data.columns, f"{result.method} {table} has no {column}"
+            gaps = data[column].isna()
+            if gaps.all():
+                reason = unavailable.get(f"{table}.{column}")
+                assert has_text(reason), f"{result.method}: {table}.{column} unexplained"
+            else:
+                silent = data.loc[gaps & ~data["reason"].map(has_text)]
+                assert silent.empty, f"{result.method}: {table}.{column} missing without reason"
+
+
+# --- the reference season models ----------------------------------------------------------------
+
+
+def submodel_columns(submodel: str) -> list[str]:
+    if submodel == "shared_core":
+        return list(CORE)
+    columns = [*CORE, *FEEDER]
+    return [*columns, *(f"limited_{c}" for c in VARY)] if submodel == "interactions" else columns
+
+
+def reference_predict(train: pd.DataFrame, test: pd.DataFrame, submodel: str) -> pd.Series:
+    """The reference `pathways.compare` fit of one season model, restated."""
+    out = pd.Series(np.nan, index=test.index)
+    columns = submodel_columns(submodel)
+    for subset in (True, False) if submodel == "separate" else (None,):
+        tr = train if subset is None else train.loc[train["established"].astype(bool) == subset]
+        te = test if subset is None else test.loc[test["established"].astype(bool) == subset]
+        if te.empty:
+            continue
+        model = make_pipeline(StandardScaler(), TweedieRegressor(power=1, alpha=0.35, max_iter=400))
+        model.fit(tr[columns], tr["share_bps"])
+        out.loc[te.index] = model.predict(te[columns])
+    out.loc[test["last_status"].eq("deceased")] = 0.0
+    return out
+
+
+def reference_incumbent(bundle, season: int):
+    """The season model the reference would choose for `season` (lowest mean MAE over the folds
+    2018 to season - 2, cohorts established and limited with feeder) and its share forecasts."""
+    data = bundle.features.merge(bundle.labels[[*KEY, "share_bps"]], on=KEY)
+    scores = {submodel: [] for submodel in SUBMODELS}
+    for fold in range(2018, season - 1):
+        train = data.loc[data["year"].lt(fold) & data["share_bps"].notna()]
+        test = data.loc[data["year"].eq(fold)]
+        for submodel in SUBMODELS:
+            predicted = reference_predict(train, test, submodel)
+            for cohort, rows in test.groupby("cohort"):
+                if cohort in ("established", "limited with feeder"):
+                    error = (predicted.loc[rows.index] - rows["share_bps"]).abs().mean()
+                    scores[submodel].append(error)
+    means = {submodel: float(np.mean(errors)) for submodel, errors in scores.items()}
+    chosen = min(means, key=means.get)
+    train = data.loc[data["year"].lt(season) & data["share_bps"].notna()]
+    test = data.loc[data["year"].eq(season)]
+    shares = reference_predict(train, test, chosen)
+    return chosen, means, pd.Series(shares.to_numpy(), index=test["player_id"])
+
+
+# --- the common forecast contract ---------------------------------------------------------------
+
+
+def test_public_forecast_returns_common_player_event_keys():
+    scope = events_frame(SCOPE_2024)
+    pairs = {(p, e) for p in CANDIDATES for e in scope["event_id"]}
+    known = [p for p in CANDIDATES if p != GHOST]
+    for method in METHODS:
+        result = run(method)
+        assert isinstance(result, ForecastBundle)
+        assert result.method == method
+        assert result.season == 2024, f"{method}: fit before {DECIDE} forecasts 2024"
+        players, events = by_player(result), by_event(result)
+        assert set(players.index) == set(CANDIDATES), f"{method}: not the supplied candidates"
+        assert set(events.index) == pairs, f"{method}: not every candidate at every scope event"
+        supplied = scope.set_index("event_id")
+        for column in ("purse", "weight"):
+            got = events[column].to_numpy(dtype=float)
+            want = supplied[column].reindex(events.index.get_level_values("event_id"))
+            np.testing.assert_allclose(got, want.to_numpy(), err_msg=f"{method} {column}")
+        assert_explained(result)
+        assert has_text(result.unavailable.get("draws")), f"{method} presents joint draws"
+        # A candidate with a feature row is forecast; one without is explained, never zero.
+        assert players.loc[known, "expected_points"].notna().all(), method
+        assert players.loc[GHOST, PLAYER_VALUES].isna().all(), f"{method}: ghost has values"
+        assert has_text(players.loc[GHOST, "reason"]), f"{method}: ghost unexplained"
+        assert events.loc[GHOST, EVENT_VALUES].isna().all().all(), f"{method}: ghost events"
+        if method in SEASONAL:
+            # A season model has no event values: unavailable, not zero.
+            assert events[EVENT_VALUES].isna().all().all(), f"{method} invents event values"
+            assert players["expected_starts"].isna().all(), f"{method} invents starts"
+            assert has_text(result.unavailable.get("events.p_start")), method
+        else:
+            rows = events.loc[known]
+            assert rows["p_start"].between(0, 1).all(), f"{method}: p_start outside [0, 1]"
+            sums = rows.groupby(level="player_id")[["expected_points", "p_start"]].sum()
+            np.testing.assert_allclose(
+                players.loc[known, "expected_points"], sums.loc[known, "expected_points"]
+            )
+            np.testing.assert_allclose(
+                players.loc[known, "expected_starts"], sums.loc[known, "p_start"]
+            )
+
+
+@pytest.mark.parametrize(
+    ("method", "fit_before"),
+    [
+        ("incumbent-v0", DECIDE),
+        ("", DECIDE),
+        ("earnings-lag2", DECIDE),
+        ("incumbent-v1", "2023-13-01"),
+        ("incumbent-v1", "December 2023"),
+    ],
+)
+def test_unknown_method_or_cutoff_is_refused(method, fit_before):
+    candidates, events = SCOPES["decision"]
+    with pytest.raises(ValueError):
+        forecast(
+            features(),
+            method=method,
+            fit_before=fit_before,
+            seed=11,
+            inputs=inputs(),
+            scope=ForecastScope(candidates=tuple(candidates), events=events_frame(events)),
+        )
+
+
+def test_every_method_prices_the_supplied_scope():
+    before, after = (events_frame(SCOPES[s][1]) for s in ("decision", "priced"))
+    ratio = budget(after) / budget(before)  # purse x weight: 6210 / 5935
+    assert ratio != pytest.approx(after["purse"].sum() / before["purse"].sum())
+    known = [p for p in CANDIDATES if p != GHOST]
+    for method in SEASONAL:
+        old = by_player(run(method)).loc[known, "expected_points"]
+        new = by_player(run(method, "priced")).loc[known, "expected_points"]
+        np.testing.assert_allclose(new, old * ratio, rtol=1e-9, err_msg=method)
+    for method in EVENTAL:
+        old, new = by_event(run(method)), by_event(run(method, "priced"))
+        assert set(new.index) == {(p, e) for p in CANDIDATES for e in after["event_id"]}
+        old, new = old.loc[known], new.loc[known]
+        major = new.index.get_level_values("event_id") == "R2024014"
+        kept = new.index[~major]
+        np.testing.assert_allclose(new.loc[kept, EVENT_VALUES], old.loc[kept, EVENT_VALUES])
+        doubled = new.index[major]
+        for column in ("p_start", "conditional_share"):
+            np.testing.assert_allclose(
+                new.loc[doubled, column], old.loc[doubled, column], err_msg=method
+            )
+        for column in ("points_if_started", "expected_points"):
+            np.testing.assert_allclose(
+                new.loc[doubled, column], 2 * old.loc[doubled, column], err_msg=method
+            )
+
+
+def test_event_points_equal_entry_times_conditional_return():
+    assert float(event_points(0.5, 0.1, 100, 0.6)) == pytest.approx(3.0)
+    table = pd.DataFrame(
+        [  # p_start, conditional share, purse, weight, expected points
+            (0.5, 0.1, 100.0, 0.6, 3.0),
+            (1.0, 0.1, 100.0, 0.6, 6.0),
+            (0.5, 0.2, 100.0, 0.6, 6.0),
+            (0.5, 0.1, 250.0, 0.6, 7.5),
+            (0.5, 0.1, 100.0, 0.75, 3.75),
+            (0.0, 0.1, 100.0, 1.0, 0.0),
+        ],
+        columns=["p_start", "share", "purse", "weight", "points"],
+    )
+    got = event_points(table["p_start"], table["share"], table["purse"], table["weight"])
+    np.testing.assert_allclose(np.asarray(got, dtype=float), table["points"])
+    # The event benchmarks report the same product: entry times the return if started.
+    for method in EVENTAL:
+        rows = by_event(run(method)).drop(index=GHOST, level="player_id")
+        assert rows["conditional_share"].ge(0).all(), method
+        np.testing.assert_allclose(
+            rows["points_if_started"],
+            rows["conditional_share"] * rows["purse"] * rows["weight"],
+            err_msg=method,
+        )
+        np.testing.assert_allclose(
+            rows["expected_points"], rows["p_start"] * rows["points_if_started"], err_msg=method
+        )
+
+
+def test_capped_week_preserves_single_event_boundary():
+    rows = pd.DataFrame(
+        [  # player, start, p_start, capped
+            ("c", "2025-01-04", 0.5, 0.5),
+            ("a", "2025-01-09", 0.4, 0.4),  # alone in the next week
+            ("a", "2025-01-02", 0.8, 0.8 / 1.4),  # a Thursday
+            ("b", "2025-01-02", 0.4, 0.4),  # another player that week
+            ("d", "2025-01-06", 0.6, 0.6),  # a Monday starts the next week
+            ("a", "2025-01-03", 0.6, 0.6 / 1.4),  # the Friday of the same week
+            ("c", "2025-01-02", 0.3, 0.3),  # together below one: unchanged
+            ("d", "2025-01-05", 0.8, 0.8),  # a Sunday ends its week
+        ],
+        columns=["player_id", "start_date", "p_start", "capped"],
+        index=[10, 11, 12, 13, 14, 15, 16, 17],
+    )
+    rows["start_date"] = pd.to_datetime(rows["start_date"])
+    got = cap_week(rows[["player_id", "start_date", "p_start"]])
+    got = got.reindex(rows.index) if isinstance(got, pd.Series) else pd.Series(got, rows.index)
+    np.testing.assert_allclose(got.to_numpy(dtype=float), rows["capped"])
+
+
+def test_capped_benchmark_caps_the_base_event_model():
+    scope = events_frame(SCOPE_2024).set_index("event_id")
+    base = by_event(run("event-base-v1")).drop(index=GHOST, level="player_id")
+    capped = by_event(run("opportunity-capped-v1")).drop(index=GHOST, level="player_id")
+    assert capped.index.equals(base.index)
+    starts = scope["start_date"].reindex(base.index.get_level_values("event_id"))
+    week = starts.dt.to_period("W-SUN").to_numpy()
+    players = base.index.get_level_values("player_id")
+    total = base["p_start"].groupby([players, week]).transform("sum")
+    assert total.gt(1).any(), "no candidate is likely to start both events of the major's week"
+    np.testing.assert_allclose(capped["p_start"], base["p_start"] / total.clip(lower=1))
+    for column in ("conditional_share", "points_if_started"):
+        np.testing.assert_allclose(capped[column], base[column], err_msg=column)
+    np.testing.assert_allclose(
+        capped["expected_points"], capped["p_start"] * capped["points_if_started"]
+    )
+    assert capped["p_start"].groupby([players, week]).sum().le(1 + 1e-9).all()
+
+
+def test_event_model_learns_from_past_starts():
+    for method in EVENTAL:
+        events = by_event(run(method))
+        mean = events["p_start"].groupby(level="player_id").mean()
+        # p01 started four events in five; p20 one in four.
+        assert mean["p01"] > mean["p20"], f"{method} ignores who started before"
+        dead = events.loc[DECEASED]
+        assert dead["p_start"].eq(0).all(), f"{method}: a deceased golfer may start"
+        assert dead["expected_points"].eq(0).all(), method
+
+
+# --- the benchmarks ------------------------------------------------------------------------------
+
+
+def test_earnings_benchmarks_price_last_and_rolling_shares():
+    rows = features().features
+    rows = rows.loc[rows["year"].eq(2024)].set_index("player_id")
+    total = budget(events_frame(SCOPE_2024))
+    alive = [p for p in GROUPS if p != DECEASED]
+    for method, column in (
+        ("earnings-lag1", "lag1_share_bps"),
+        ("earnings-rolling", "rolling_share_bps"),
+    ):
+        got = by_player(run(method)).loc[alive, "expected_points"]
+        want = rows.loc[alive, column] * total / 1e4
+        np.testing.assert_allclose(got, want, rtol=1e-9, err_msg=method)
+    lag1, rolling = rows.loc[alive, "lag1_share_bps"], rows.loc[alive, "rolling_share_bps"]
+    assert not np.allclose(lag1, rolling), "the fixture cannot tell the two benchmarks apart"
+
+
+@pytest.mark.parametrize(("scope", "season"), [("decision", 2024), ("backtest", 2023)])
+def test_incumbent_reproduces_reference_season_models(scope, season):
+    candidates, events = SCOPES[scope]
+    result = run("incumbent-v1", scope)
+    chosen, means, shares = reference_incumbent(features(), season)
+    ranked = sorted(means.values())
+    assert ranked[1] - ranked[0] > 0.005 * ranked[0], f"near tie in the reference: {means}"
+    assert chosen != SUBMODELS[0], "the fixture's winner should not be the first season model"
+    assert result.selected == chosen, f"selected {result.selected!r}, reference {means}"
+    known = [p for p in candidates if p in shares.index]
+    assert GHOST not in known and len(known) == len(candidates) - 1
+    got = by_player(result).loc[known, "expected_points"]
+    want = shares.loc[known] * budget(events_frame(events)) / 1e4
+    np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-2)
+    if scope == "decision":
+        assert got.loc[DECEASED] == 0, "a deceased golfer earns nothing"
+
+
+def test_fold_fit_and_method_selection_ignore_future_labels():
+    labels = {u: features(u).labels.set_index(KEY) for u in (None, 2023)}
+    changed = labels[None].loc[2023, "share_bps"] != labels[2023].loc[2023, "share_bps"]
+    assert changed.sum() > 5, "the mutation must rewrite 2023's outcomes"
+    for method in METHODS:
+        base = run(method, "backtest")
+        future = run(method, "backtest", upset=2023)
+        assert base.season == 2023, f"{method}: fit before {BACKTEST} forecasts 2023"
+        assert future.selected == base.selected, f"{method}: 2023 outcomes chose the model"
+        pd.testing.assert_frame_equal(
+            by_player(future), by_player(base), obj=f"{method} players", check_like=True
+        )
+        pd.testing.assert_frame_equal(
+            by_event(future), by_event(base), obj=f"{method} events", check_like=True
+        )
+    # Control: outcomes of a training season (2019, which no 2023 feature reads) move the fit.
+    for method in ("incumbent-v1", "event-base-v1"):
+        base = by_player(run(method, "backtest")).drop(index=GHOST)
+        past = by_player(run(method, "backtest", upset=2019)).drop(index=GHOST)
+        assert not np.allclose(base["expected_points"], past["expected_points"]), (
+            f"{method} does not learn from earlier seasons"
+        )
+
+
+# --- packaging -----------------------------------------------------------------------------------
+
+CHILD = r"""
+import json
+import pickle
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    features, inputs, events, candidates = pickle.load(handle)
+before = sorted(n for n in sys.modules if n == "fantasygolf" or n.startswith("fantasygolf."))
+
+from fantasygolf.baseline_models import ForecastScope, forecast
+
+scope = ForecastScope(candidates=candidates, events=events)
+rows = {}
+for method in sys.argv[2:]:
+    result = forecast(
+        features, method=method, fit_before="2023-12-01", seed=3, inputs=inputs, scope=scope
+    )
+    rows[method] = [len(result.players), len(result.events)]
+print(json.dumps({
+    "before": before,
+    "modules": {
+        name: getattr(module, "__file__", None)
+        for name, module in sorted(sys.modules.items())
+        if name == "fantasygolf" or name.startswith("fantasygolf.")
+    },
+    "rows": rows,
+}))
+"""
+
+
+def test_forecasts_run_from_the_public_package(tmp_path):
+    candidates, events = SCOPES["decision"]
+    args = tmp_path / "args.pickle"
+    args.write_bytes(pickle.dumps((features(), inputs(), events_frame(events), tuple(candidates))))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(elsewhere),
+        "PYTHONPATH": str(SRC),
+        "PYTHONNOUSERSITE": "1",
+    }
+    if "TMPDIR" in os.environ:
+        env["TMPDIR"] = os.environ["TMPDIR"]
+    done = subprocess.run(
+        [sys.executable, "-P", "-c", CHILD, str(args), *METHODS],
+        capture_output=True,
+        text=True,
+        cwd=elsewhere,
+        env=env,
+        timeout=170,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    data = json.loads(done.stdout.strip().splitlines()[-1])
+    modules = data["modules"]
+    outside = {
+        name: file
+        for name, file in modules.items()
+        if file is None or not Path(file).resolve().is_relative_to(SRC.resolve())
+    }
+    assert outside == {}, "modules resolved outside this checkout's src/"
+    # Beyond what reading the feature and input bundles needs, the benchmarks are one module.
+    assert set(modules) - set(data["before"]) == {"fantasygolf.baseline_models"}
+    expected = [len(candidates), len(candidates) * len(events)]
+    assert data["rows"] == dict.fromkeys(METHODS, expected)
