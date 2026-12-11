@@ -51,6 +51,10 @@ CLOCK = "T00:00:00-05:00"  # a scope event starts at midnight of its start date,
 REVEALED = pd.Timedelta(days=4)  # a scope event's results are revealed 4 days after its start
 TRADE_CHECK = "trade_check.json"
 BACKTEST = ["season", "policy", "phase", "realized", "realized_vs_hold", "modelled_gain", "label"]
+NO_INJURIES = (
+    "wait: the backtest observes audited payouts only, no dated injury evidence, so wait never "
+    "acts and equals hold"
+)
 
 
 @dataclass(frozen=True)
@@ -111,10 +115,30 @@ def replay_policy(
     revealed by then and `scenario_provider.forecast(revealed, decision_at=..., seed=seed)`;
     swaps take effect then and the event is scored from its `result` rows. `rules` None runs
     points-only: no action. ValueError on an unknown policy."""
+    return _replay(
+        initial_state, observations, scenario_provider, policy=policy, rules=rules, seed=seed,
+        ruled=rules if rules is not None else _unruled(),
+    )  # fmt: skip
+
+
+def _replay(
+    initial_state: RosterState,
+    observations: pd.DataFrame,
+    scenario_provider,
+    *,
+    policy: str,
+    rules: RosterRules | None,
+    seed: int,
+    ruled: RosterRules,
+    recorded: tuple = (),
+) -> PolicyResult:
+    """`replay_policy`, with the playoffs begun and the `recorded` playoff actions
+    (`(action, decision_at, undated)`, in date order) applied under `ruled` (the rules, or a
+    points-only run's stand-in) at the first playoff event. One the policy's own earlier swaps
+    make illegal (already held, a duplicate) is skipped."""
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {POLICIES}, got {policy!r}")
     acting = rules is not None and policy != "hold"
-    ruled = rules if rules is not None else _unruled()
     observations = observations.reset_index(drop=True)
     revealed = pd.to_datetime(observations["revealed_at"], utc=True)
     calendar = scenario_provider.events
@@ -134,6 +158,9 @@ def replay_policy(
             continue
         if phase == "playoff" and state.phase == "regular":
             state = begin_playoffs(state, ruled)
+            for action, decided, _ in recorded:
+                changed = _try(state, action, ruled, decided)
+                state = state if changed is None else changed
         seen = observations.loc[revealed.le(pd.Timestamp(starts_at))]
         first = draws is None
         if first:
@@ -163,7 +190,9 @@ def replay_policy(
 def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool) -> dict:
     """`fantasygolf trade-check`: run the manifest's run spec as `research.run` does, check its
     trade against holding over the run's draws and write `trade_check.json` to `report`; return
-    the report. ValueError (a `RosterError` for an illegal trade) before anything is written."""
+    the report. ValueError (a `RosterError` for an illegal trade) before anything is forecast
+    or written: a timestamp without a UTC offset, a prior action or trade taking effect in the
+    playoffs (checked from the regular roster only), a decision after the last scope event."""
     if not offline:
         raise ValueError("research runs read only their input root: run them offline")
     path = Path(manifest)
@@ -172,6 +201,22 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
         raise ValueError(f"a trade-check manifest needs a trade object with {ACTION_KEYS}")
     case = _prepare(data, path.parent, Path(output_dir))
     trade, decided, assumed = _action(data["trade"], case.first)
+    prior = [("a prior action", action) for action, _, _ in case.playoff_actions]
+    for what, action in [*prior, ("the trade", trade)]:
+        if _late(action, case.playoff_start):
+            raise ValueError(
+                f"trade-check checks a trade from the regular roster: {what}, the {action.kind} "
+                f"of slot {action.slot} to {action.incoming}, takes effect in the playoffs "
+                f"(from {case.playoff_start})"
+            )
+    last = case.events["starts_at"].iloc[-1]
+    if datetime.fromisoformat(decided) > datetime.fromisoformat(last):
+        raise ValueError(
+            f"the trade's decision_at {decided} is after the run's last scope event ({last}): "
+            "no remaining scope events"
+        )
+    if case.rules is not None:
+        traded = apply_action(case.state, trade, rules=case.rules, decision_at=decided)
     limits = case.limits + ([_assumed(trade, case.first)] if assumed else [])
     label = SENSITIVITY if assumed and case.label == DOCUMENTED else case.label
     empty = pd.DataFrame(columns=OBSERVATION)
@@ -191,7 +236,6 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
         "limits": limits,
     }
     if case.rules is not None:
-        traded = apply_action(case.state, trade, rules=case.rules, decision_at=decided)
         gain = _gain(traded, case.events, draws, hold)
         total = gain.groupby("draw_id")["points"].sum()
         lo, hi = np.quantile(total, INTERVAL)
@@ -242,14 +286,25 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
             raise ValueError(f"season {season} is listed twice")
         labels[season] = case.label
         limits += [(season, limit) for limit in case.limits]
+        limits.append((season, NO_INJURIES))
         observations = _results(case)
         replayed = {
-            policy: replay_policy(
+            policy: _replay(
                 case.state, observations, case.provider, policy=policy, rules=case.rules,
-                seed=case.record["seed"],
+                seed=case.record["seed"], ruled=case.ruled, recorded=case.playoff_actions,
             )
             for policy in POLICIES
         }  # fmt: skip
+        for policy, result in replayed.items():
+            if result.state.regular is None:
+                continue  # the playoffs never began, so no recorded playoff action applied
+            applied = [a.action for a in result.state.actions]
+            limits += [
+                (season, f"{policy}: skipped the recorded playoff {a.kind} of slot {a.slot} to "
+                 f"{a.incoming}: the policy's own earlier swaps made it illegal")
+                for a, _, _ in case.playoff_actions
+                if a not in applied
+            ]  # fmt: skip
         modelled = {
             p: r.modelled.set_index(["draw_id", "phase"])["points"] for p, r in replayed.items()
         }
@@ -284,14 +339,19 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
 
 @dataclass(frozen=True)
 class _Case:
-    """One trade-check manifest prepared: its run, calendar, scenarios, rules and start state."""
+    """One trade-check manifest prepared: its run, calendar, scenarios, rules and start state.
+    `ruled` is the rules or a points-only run's stand-in; `playoff_actions` the recorded actions
+    taking effect from `playoff_start` (None without a playoff event) on, kept for the playoffs."""
 
     record: dict
     bundle: InputBundle
     events: pd.DataFrame
     provider: RunScenarios
     rules: RosterRules | None
+    ruled: RosterRules
     state: RosterState
+    playoff_actions: tuple
+    playoff_start: str | None
     first: str
     label: str
     limits: list[str]
@@ -299,7 +359,9 @@ class _Case:
 
 def _prepare(entry, base: Path, output_dir: Path) -> _Case:
     """Run the entry's run spec, read its rules (groups from the entry form) and build the
-    roster with its prior actions; an undated one is assumed at the first decision point."""
+    regular roster with its prior actions in date order; an undated one is assumed at the first
+    decision point. Actions taking effect from the playoff start on are kept for the playoffs
+    and checked now on the playoffs begun from this roster, so they apply there as recorded."""
     if not isinstance(entry, dict) or not {"run", "roster"} <= set(entry) <= set(MANIFEST_KEYS):
         raise ValueError(f"a trade-check manifest has run, roster and optionally {MANIFEST_KEYS}")
     roster = entry["roster"]
@@ -313,13 +375,23 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
     _, record, bundle = research._run(entry["run"], base, output_dir)
     form = bundle.groups.dropna(subset=["player_id"])
     groups = {int(g): tuple(sorted(set(p))) for g, p in form.groupby("group")["player_id"]}
-    events = _calendar(record, bundle)
+    events, playoff_start = _calendar(record, bundle)
     means, unforecast = _means(record, output_dir, events)
     first = events["starts_at"].iloc[0]
-    actions = roster.get("actions", [])
+    recorded = sorted(
+        (_action(raw, first) for raw in roster.get("actions", [])),
+        key=lambda item: datetime.fromisoformat(item[0].effective_at),
+    )
+    regular = [item for item in recorded if not _late(item[0], playoff_start)]
+    playoff = [item for item in recorded if _late(item[0], playoff_start)]
     rules = _rules(entry["rules"], groups) if "rules" in entry else None
-    ruled = rules or _unruled(groups, len(actions))
+    ruled = rules or _unruled(groups, regular, playoff)
     state = start_regular({int(slot): p for slot, p in roster["entry"].items()}, ruled)
+    for action, decided, _ in regular:
+        state = apply_action(state, action, rules=ruled, decision_at=decided)
+    trial = begin_playoffs(state, ruled)
+    for action, decided, _ in playoff:
+        trial = apply_action(trial, action, rules=ruled, decision_at=decided)
     limits = [
         f"draws: {DRAWS} scenarios centred on run {record['run_id']}'s {record['method']} "
         f"forecasts (cutoff {record['cutoff']}), split over its scope events by purse x weight "
@@ -335,21 +407,25 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
             "points-only: no documented rules, so allowances are unknown, recorded actions "
             "apply as recorded and no swap is evaluated"
         )
-    assumed = False
-    for raw in actions:
-        action, decided, undated = _action(raw, first)
-        state = apply_action(state, action, rules=ruled, decision_at=decided)
-        if undated:
-            assumed = True
-            limits.append(_assumed(action, first))
+    if playoff:
+        limits.append(
+            f"recorded playoff actions: {len(playoff)} taking effect from the playoff start "
+            f"({playoff_start}) apply when the playoffs begin, under the playoff allowances"
+        )
+    limits += [_assumed(action, first) for action, _, undated in recorded if undated]
+    assumed = any(undated for _, _, undated in recorded)
     label = POINTS_ONLY if rules is None else SENSITIVITY if assumed else DOCUMENTED
     provider = RunScenarios(events=events[["event_id", "phase", "starts_at"]], means=means)
-    return _Case(record, bundle, events, provider, rules, state, first, label, limits)
+    return _Case(
+        record, bundle, events, provider, rules, ruled, state, tuple(playoff), playoff_start,
+        first, label, limits,
+    )  # fmt: skip
 
 
-def _calendar(record: dict, bundle: InputBundle) -> pd.DataFrame:
+def _calendar(record: dict, bundle: InputBundle) -> tuple[pd.DataFrame, str | None]:
     """The run's scope events in start order with `phase` (playoff from the season's first
-    series-027 event, in the scope or the schedule, on) and `starts_at`."""
+    series-027 event, in the scope or the schedule, on) and `starts_at`, and the playoff start
+    (`starts_at` of that event's date; None without one)."""
     events = pd.DataFrame(record["scope"]["events"])
     events["start_date"] = pd.to_datetime(events["start_date"])
     schedule = bundle.features["schedules"]
@@ -363,7 +439,9 @@ def _calendar(record: dict, bundle: InputBundle) -> pd.DataFrame:
     playoff = listed.loc[series.eq(PLAYOFF), "start_date"].min()
     events["phase"] = np.where(events["start_date"].ge(playoff), "playoff", "regular")
     events["starts_at"] = events["start_date"].dt.strftime("%Y-%m-%d") + CLOCK
-    return events.sort_values(["start_date", "event_id"], kind="stable").reset_index(drop=True)
+    start = None if pd.isna(playoff) else playoff.strftime("%Y-%m-%d") + CLOCK
+    ordered = events.sort_values(["start_date", "event_id"], kind="stable")
+    return ordered.reset_index(drop=True), start
 
 
 def _means(record: dict, output_dir: Path, events: pd.DataFrame) -> tuple[pd.DataFrame, list]:
@@ -392,21 +470,35 @@ def _rules(raw, groups: dict) -> RosterRules:
     return RosterRules(groups=groups, **raw)
 
 
-def _unruled(groups: dict | None = None, swaps: int = 0) -> RosterRules:
-    """The stand-in of a points-only run: group eligibility only and `swaps` regular swaps, so
-    recorded actions apply as recorded and no other action can."""
+def _unruled(groups: dict | None = None, regular=(), playoff=()) -> RosterRules:
+    """The stand-in of a points-only run: group eligibility only and as many swaps (and playoff
+    wildcards) as the `regular` and `playoff` recorded actions hold, so they apply as recorded
+    and no other action can."""
+    kinds = [action.kind for action, _, _ in playoff]
     return RosterRules(
-        version=POINTS_ONLY, groups=groups or {}, regular_swaps=swaps, playoff_swaps=0,
-        playoff_wildcards=0,
+        version=POINTS_ONLY, groups=groups or {}, regular_swaps=len(regular),
+        playoff_swaps=kinds.count("swap"), playoff_wildcards=kinds.count("wildcard"),
+        wildcard_barred_slot=0,
     )  # fmt: skip
 
 
 def _action(raw, first: str) -> tuple[Action, str, bool]:
     """(action, decision_at, undated): an action without `effective_at` or `decision_at` is
-    assumed at the first decision point `first`."""
+    assumed at the first decision point `first`. ValueError on a timestamp that is not ISO 8601
+    with a UTC offset."""
     if not isinstance(raw, dict) or "kind" not in raw or set(raw) - set(ACTION_KEYS):
         raise ValueError(f"an action holds {ACTION_KEYS}, got {raw!r}")
     undated = raw.get("effective_at") is None or raw.get("decision_at") is None
+    for key in () if undated else ("effective_at", "decision_at"):
+        try:
+            offset = datetime.fromisoformat(raw[key]).tzinfo
+        except (TypeError, ValueError):
+            offset = None
+        if offset is None:
+            raise ValueError(
+                f"{key} of the {raw['kind']} of slot {raw.get('slot')} must be an ISO 8601 "
+                f"timestamp with a UTC offset, got {raw[key]!r}"
+            )
     action = Action(
         kind=raw["kind"],
         effective_at=first if undated else raw["effective_at"],
@@ -414,6 +506,13 @@ def _action(raw, first: str) -> tuple[Action, str, bool]:
         incoming=raw.get("incoming"),
     )
     return action, first if undated else raw["decision_at"], undated
+
+
+def _late(action: Action, playoff_start: str | None) -> bool:
+    """Whether `action` takes effect in the playoffs: at or after `playoff_start`."""
+    if playoff_start is None:
+        return False
+    return datetime.fromisoformat(action.effective_at) >= datetime.fromisoformat(playoff_start)
 
 
 def _assumed(action: Action, first: str) -> str:

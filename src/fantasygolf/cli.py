@@ -48,13 +48,15 @@ def _collect_international(args: argparse.Namespace) -> int:
     return 0
 
 
-def _configure_run(parser: argparse.ArgumentParser) -> None:
+def _configure_run(
+    parser: argparse.ArgumentParser, manifest_help: str = "run spec; docs/design.md, Research runs"
+) -> None:
     parser.add_argument(
         "--manifest",
         type=Path,
         required=True,
         metavar="RUN_JSON",
-        help="run spec (backtest: one or a JSON list of them); docs/design.md, Research runs",
+        help=manifest_help,
     )
     parser.add_argument(
         "--output-dir",
@@ -86,7 +88,21 @@ def _predict(args: argparse.Namespace) -> int:
 
 
 def _configure_backtest(parser: argparse.ArgumentParser) -> None:
-    _configure_run(parser)
+    parser.description = (
+        "Score runs of past seasons against their outcomes, or with --reference check them "
+        "against frozen reports. An analysis manifest replays instead: "
+        '{"analysis": "fixed_team_replay", "rules": [...], "runs": [...]} replays the runs\' '
+        'frozen picks under explicit league rules; {"analysis": "policy_replay", "seasons": '
+        "[...]}, each season a trade-check manifest, replays the hold, immediate and wait roster "
+        "policies against the season's audited payouts (no foresight; recorded playoff actions "
+        "apply when the playoffs begin; wait equals hold, as the backtest has no injury "
+        "evidence). docs/design.md: Research runs, Fixed-team replay, Policy replay."
+    )
+    _configure_run(
+        parser,
+        "a run spec, a JSON list of them, or an analysis manifest (fixed_team_replay, "
+        "policy_replay; above)",
+    )
     parser.add_argument(
         "--reference",
         type=Path,
@@ -166,6 +182,20 @@ def _backtest(args: argparse.Namespace) -> int:
 
 
 def _configure_trade_check(parser: argparse.ArgumentParser) -> None:
+    parser.description = (
+        "Check a proposed same-group swap against holding over a registered run's scenarios: "
+        "expected gain, its spread and 5-95 interval, the slot's alternatives, the allowances "
+        "left and the coverage limits. An illegal trade exits 1 and writes nothing."
+    )
+    parser.epilog = (
+        "Limits: no foresight, a decision sees only evidence revealed by its time; the draws are "
+        "independent per player and event, centred on the run's forecasts, not a joint "
+        "full-field simulation; the trade is checked from the regular-phase roster only, so a "
+        "trade or prior action taking effect in the playoffs (a playoff wildcard among them) is "
+        "refused; an undated prior action or trade is assumed at the first decision point "
+        "(label sensitivity), and a manifest without rules evaluates no swap (label "
+        "points-only). docs/design.md, Policy replay."
+    )
     parser.add_argument(
         "--manifest",
         type=Path,
@@ -225,7 +255,8 @@ COMMANDS: list[Command] = [
     ),
     Command(
         "backtest",
-        "Score runs of past seasons against their outcomes, or check them against frozen reports.",
+        "Score runs of past seasons, check them against frozen reports, or replay fixed teams "
+        "and roster policies.",
         _backtest,
         _configure_backtest,
     ),

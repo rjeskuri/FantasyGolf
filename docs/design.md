@@ -1838,16 +1838,19 @@ schedule) on.
 spec, registered or replayed in `DIR` as `predict` does), `rules` (the `RosterRules` fields but
 `groups`, which are the run's entry-form groups; optional), `roster` (`entry`: slot -> player_id,
 and `actions`: prior actions) and `trade`. Actions and the trade carry `kind`, `slot`,
-`incoming`, `effective_at` and `decision_at`. Prior actions apply in order to the regular roster;
-the trade is checked from it against holding, on the run's scenarios forecast at the trade's
-`decision_at` with the run's seed. `trade_check.json` (in `--report`, default
+`incoming`, `effective_at` and `decision_at` (ISO 8601 with a UTC offset). Prior actions apply in
+date order to the regular roster; the trade is checked from it against holding, on the run's
+scenarios forecast at the trade's `decision_at` with the run's seed. `trade_check.json` (in `--report`, default
 `reports/trade-check`) holds `run_id`, `label`, `trade`, `draws`, `expected_points` (holding, by
 phase), `expected_gain`, `gain_sd` (ddof 1), `gain_lo` and `gain_hi` (the 5% and 95% quantiles)
 of the per-draw gain over the remaining events, `expected_gain_by_phase`, `remaining` (the
 allowances after the trade), `alternatives` (`slot`, `incoming`, `expected_gain` of every legal
-same-group swap of the traded slot, the trade among them) and `limits`. An illegal trade
-(ineligible player, no swap left, a duplicate) exits 1 with the reason on stderr and writes no
-report.
+same-group swap of the traded slot, the trade among them) and `limits`. These exit 1 with the
+reason on stderr and write no report, checked before anything is forecast: a timestamp without
+a UTC offset; an illegal trade (ineligible player, no swap left, a duplicate); a prior action or
+the trade taking effect in the playoffs (from the playoff start, below), since the check starts
+from the regular roster; a trade decided after the run's last scope event (no remaining scope
+events).
 
 ### `fantasygolf backtest` with `policy_replay`
 
@@ -1855,7 +1858,14 @@ A manifest `{"analysis": "policy_replay", "seasons": [...]}`, each season a trad
 whose `trade` is optional and ignored, one per season. Each season's run is replayed under
 `hold`, `immediate` and `wait` with the run's seed against `result` observations from its
 audited payouts at the scope events (money x scope weight, revealed 4 days after the event
-starts). It writes to `--report`:
+starts). The season's recorded actions apply in date order through the roster state machine:
+those taking effect before the playoff start (midnight Eastern of the season's first series-027
+event's date) to the regular roster, the rest when the playoffs begin, under the playoff
+allowances (a wildcard among them), so each event's points stay with whoever held the slot when
+it started. All are checked on the recorded path before any replay; under a policy whose own
+earlier swaps make a recorded playoff action illegal (already held, a duplicate) it is skipped,
+and `policy_backtest_limits.csv` names it. The observations are payouts only, with no dated
+injury evidence, so `wait` never acts here and equals `hold`. It writes to `--report`:
 
 - `policy_backtest.csv`: per season, policy and phase, `season`, `policy`, `phase`, `realized`
   (the locked points), `realized_vs_hold` (minus hold's in the same season and phase),
@@ -1864,7 +1874,8 @@ starts). It writes to `--report`:
 - `policy_backtest_summary.csv`: per policy and phase, `seasons`, `mean_vs_hold` and
   `sd_vs_hold` (sample sd, ddof 1) of `realized_vs_hold` across seasons.
 - `policy_backtest_limits.csv`: `season`, `limit`, each season's limits as a trade check lists
-  them (an assumed undated action among them).
+  them (an assumed undated action among them), the recorded playoff actions a policy skipped and
+  the `wait` note.
 
 A manifest without seasons exits 1 and writes nothing.
 
@@ -1884,7 +1895,8 @@ A manifest without seasons exits 1 and writes nothing.
 - Coverage: the draws are independent per player and event, not a joint full-field simulation
   (a joint simulator can plug in as another provider); only the run's scope events are modelled;
   candidates without a forecast draw 0; the trade check starts from the regular roster, so a
-  playoff wildcard is not checked.
+  trade or prior action taking effect in the playoffs (a playoff wildcard among them) is
+  refused, not checked; the backtest has no injury evidence, so its `wait` equals `hold`.
 
 ### Rulings
 
@@ -1895,3 +1907,10 @@ A manifest without seasons exits 1 and writes nothing.
   here reads results.
 - The backtest writes each season's limits to `policy_backtest_limits.csv`, so a
   `sensitivity` row's assumed action is named.
+- Recorded actions taking effect from the playoff start on apply when the playoffs begin, after
+  the regular ones, and count against the playoff allowances; a points-only stand-in allows as
+  many playoff swaps and wildcards as were recorded and bars no wildcard slot.
+- A recorded playoff action that a policy's own earlier swaps make illegal is skipped under that
+  policy and named in the limits; the recorded path itself is checked before any replay.
+- `trade-check` refuses a prior action or trade taking effect in the playoffs rather than
+  checking it from the regular roster.

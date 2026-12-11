@@ -153,16 +153,22 @@ uv run fantasygolf trade-check --manifest runs/trade.json --output-dir reports/r
 It registers (or replays) the run as `predict` does and writes `trade_check.json` to
 `reports/trade-check` (`--report` to change it): the expected gain over holding, its sd and 90%
 interval, the gain of every legal swap of the traded slot, the allowances left and the limits.
-An illegal trade (wrong group, no swap left) exits 1 and writes nothing. A `backtest` manifest
+An illegal trade (wrong group, no swap left), a timestamp without a UTC offset, a trade or prior
+action taking effect in the playoffs and a trade decided after the run's last scope event exit 1
+and write nothing. A `backtest` manifest
 `{"analysis": "policy_replay", "seasons": [...]}`, each season a trade-check manifest whose trade
 is ignored, replays `hold`, `immediate` and `wait` against the season's audited payouts and
 writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
-modelled gain, label) and `policy_backtest_summary.csv` (mean and sd across seasons).
+modelled gain, label) and `policy_backtest_summary.csv` (mean and sd across seasons). Its
+recorded actions apply in date order, those dated in the playoffs when the playoffs begin, under
+the playoff allowances.
 
 Limits: decisions see only what was revealed by then, never a realized future; the scenarios
-are independent draws around the run's frozen forecasts, not a full-field simulation; an
-undated prior action is assumed at the first decision point (`sensitivity`), and without rules
-no swap is evaluated (`points-only`). Neither label is a historical recommendation.
+are independent draws around the run's frozen forecasts, not a full-field simulation; the trade
+check starts from the regular roster, so playoff trades are not checked; the backtest has no
+injury evidence, so its `wait` equals `hold`; an undated prior action is assumed at the first
+decision point (`sensitivity`), and without rules no swap is evaluated (`points-only`). Neither
+label is a historical recommendation.
 `docs/design.md` (Policy replay) has the contracts.
 
 ## Access evidence
