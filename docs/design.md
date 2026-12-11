@@ -285,3 +285,92 @@ Shared players are counted against every link in the links file, whatever its da
 that disagrees still leaves a player unlinked): the report describes the evidence as it stands,
 not a decision. A circuit with nothing acquired is an
 acquisition gap in `unavailable_sources`, never a weak-overlap entry.
+
+## Complete cohorts (`fantasygolf.sources.cohorts`)
+
+A model trained only on players who reached the PGA TOUR learns from survivors. To measure what
+amateur, college and feeder evidence adds, each cohort holds everyone who entered (non-earners,
+players never matched to a PGA TOUR ID, players with missing rounds), chosen from records dated
+before any professional outcome. docs/data-source.md describes the manifest, payloads and
+dispositions.
+
+### Public interface
+
+`collect_cohorts(source_manifest, snapshot_root, output_root, *, client=None, retrieved_at=None)
+-> CoverageReport`. `client` is any object with `get_json(url, params=None) -> dict` and
+`post_json(url, body) -> dict` that raises `FetchError`. The default is two `PoliteClient`s with
+no raw cache: one for the `GET` sources and, only when the manifest has `pgatour_past_results`
+sources, one for the pgatour.com API carrying `PGATOUR_API_KEY`. `retrieved_at` is the run's ISO
+8601 time with an offset (default: now, UTC). `CoverageReport` holds `as_of`, `retrieved_at`,
+`sources` (one entry per manifest source, in manifest order) and `cohorts`.
+
+### Steps
+
+1. **Acquire.** Every manifest source of a supported kind is fetched once (one request, see
+   docs/data-source.md) and captured in the snapshot store under the key `cohorts/<kind>/<url>`
+   (`cohorts/pgatour_past_results/<tournament_id>/<year>` for past results) with
+   `parser_version` `cohorts/2`. The response is cut down to the fields its kind's parser reads
+   before it is parsed or stored; `value` keeps the disposition and `raw_sha256`, the hash of the
+   payload as served. A kind with no adapter is reported `unsupported` and never fetched.
+2. **Evidence.** Per source, `select_as_of` over its `observed` snapshots that parse picks the
+   latest known at the run's retrieval time; a failed or malformed retrieval never displaces
+   it. For an `entries` source only snapshots whose roster `known_on <= as_of` take part: the
+   roster known at the cutoff decides, so one re-dated past it (an update in place) never erases
+   the membership an earlier snapshot showed, and never adds to it either (the latest roster
+   known by `as_of` is read, not a union). The view re-parses the chosen snapshot's response.
+3. **View** as of the manifest's `as_of`, inclusive, dates compared as dates:
+   - Members: every player the evidence of an `entries` source lists; one row per cohort and
+     source player ID, the earliest `known_on` across the cohort's sources kept. Earnings, links
+     and rounds never add or remove a member.
+   - Links: `identity` links with `known_on <= as_of`. Exactly one distinct confirmed PGA TOUR ID
+     makes a member `linked`; several confirmed IDs, or only candidates, `ambiguous`; none,
+     `unlinked`. A member listed by a `pgatour:` ID, with no link at all, is `linked` to that ID
+     (the source is pgatour.com itself). `pgatour_id` is null unless `linked`.
+   - Rounds: every round a `rounds` or `pgatour_past_results` source lists dated on or before
+     `as_of`, members or not; one row per player, event and round (a round listed twice keeps
+     its first observed score). Past results date every round on the source's `known_on`, the
+     event's closing date, so an event enters the view only once it is over.
+4. **Write** `members.json`, `rounds.json` and `coverage.json` under `output_root`, each replaced
+   atomically.
+
+### Normalized round (`rounds.json`)
+
+| field | meaning |
+|---|---|
+| `source_player_id` | the player's ID in the source, e.g. `ncaa:1001`; `pgatour:<id>` for past results |
+| `circuit` | the source's manifest `circuit` |
+| `event_id`, `course` | from the payload's `event`; for past results the response `id` (the edition, e.g. `R1995014`) and null |
+| `round`, `date` | the round number and its ISO date; for past results the 1-based position in the player's `rounds` and the source's `known_on` |
+| `score` | the integer score, or null when missing |
+| `state` | `observed` (a score) or `unavailable` (listed without a usable score) |
+| `source_hash` | the snapshot the row was read from |
+
+A round no source lists has no row: missing evidence is never a zero or an invented round.
+These rows are the cohort view's own shape, keyed by the source's player ID, not the shared round
+schema of International rounds above: the link to a PGA TOUR ID is in `members.json`.
+
+### Minimal identity fields
+
+`members.json` rows carry `cohort`, `source_player_id`, `name`, `circuit`, `known_on`,
+`link_state`, `pgatour_id`, `observed_rounds` and `missing_rounds`; `rounds.json` carries IDs, not
+names; `coverage.json` carries aggregates only, no player ID or name. Nothing else a payload holds
+reaches an output. The extreme-rookie selection changes only counts in `coverage.json`. The
+snapshots hold each response minimized to the fields its parser reads (IDs, names on rosters,
+dates, scores, links) plus the `raw_sha256` of the full payload, and a malformed response is not
+stored at all; the default client caches no full body. Both roots belong under ignored paths
+(`data/raw/`, `reports/`): `members.json` is an identity review file and stays local.
+
+### Coverage and gains
+
+Per cohort, over its members as of `as_of`: `members`, `linked`, `ambiguous`, `unlinked`,
+`members_with_rounds` (at least one observed round), `observed_rounds`, `missing_rounds`,
+`extreme_rookies` (linked members whose `pgatour_id` is in the private selection) and
+`entry_sources_without_evidence` (the cohort's entries sources with no observed snapshot at all,
+so its membership is known to be incomplete). A source whose observed rosters are all dated after
+`as_of` is not listed: it has evidence, its roster simply was not known yet (like a late entrant
+list). A cohort whose entries source fails keeps the members an earlier snapshot holds.
+
+Gains compare against the previous outputs in `output_root`, read before they are replaced:
+`new_players` counts members whose cohort and source player ID `members.json` did not have, and
+`new_rounds` counts observed member rounds (by player, event and round) that `rounds.json` did not
+have as observed. A rerun on the same responses gains nothing and duplicates nothing.

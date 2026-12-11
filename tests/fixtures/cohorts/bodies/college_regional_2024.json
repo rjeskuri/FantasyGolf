@@ -1,0 +1,50 @@
+{
+  "event": {"id": "cr-2024", "name": "Synthetic Spring Regional", "course": "Pine Hollow GC"},
+  "players": [
+    {
+      "id": "ncaa:1001",
+      "name": "Avery Quill",
+      "rounds": [
+        {"round": 1, "date": "2024-05-13", "score": 71},
+        {"round": 2, "date": "2024-05-14", "score": "68"},
+        {"round": 3, "date": "2024-05-15", "score": 70}
+      ]
+    },
+    {
+      "id": "ncaa:1002",
+      "name": "Blake Fenwick",
+      "rounds": [
+        {"round": 1, "date": "2024-05-13", "score": 74},
+        {"round": 2, "date": "2024-05-14", "score": 76},
+        {"round": 3, "date": "2024-05-15", "score": null}
+      ]
+    },
+    {
+      "id": "ncaa:1003",
+      "name": "Casey Morrow",
+      "rounds": [
+        {"round": 1, "date": "2024-05-13", "score": 69},
+        {"round": 2, "date": "2024-05-14", "score": 72},
+        {"round": 3, "date": "2024-05-15", "score": 73}
+      ]
+    },
+    {
+      "id": "ncaa:1004",
+      "name": "Devon Ashby",
+      "rounds": [
+        {"round": 1, "date": "2024-05-13", "score": 0},
+        {"round": 2, "date": "2024-05-14", "score": "WD"}
+      ]
+    },
+    {
+      "id": "ncaa:1099",
+      "name": "Kit Selden",
+      "birth_date": "2004-07-19",
+      "rounds": [
+        {"round": 1, "date": "2024-05-13", "score": 75},
+        {"round": 2, "date": "2024-05-14", "score": 77},
+        {"round": 3, "date": "2024-05-15", "score": 74}
+      ]
+    }
+  ]
+}
