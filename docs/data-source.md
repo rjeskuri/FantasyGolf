@@ -3,9 +3,9 @@
 Everything the pipeline ingests comes from the GraphQL API behind www.pgatour.com, except the
 access evidence read from pgatour.com's public pages (see
 [Access evidence](#access-evidence-public-pages)), the recorded international results (see
-[International results](#international-results)) and the amateur, college and feeder cohort
-sources (see [Cohort sources](#cohort-sources)). The API was probed on 2026-11-24; this page
-records what was found. `src/fantasygolf/sources/pgatour/endpoints.py`
+[International results](#international-results)), the amateur, college and feeder cohort
+sources (see [Cohort sources](#cohort-sources)) and the league's own records (see [League
+records](#league-records)). The API was probed on 2026-11-24; this page records what was found. `src/fantasygolf/sources/pgatour/endpoints.py`
 holds the registry (`ENDPOINTS`, `OFFICIAL_MONEY_STAT_ID`, `ParseError`) and is the
 authoritative copy of every GraphQL document.
 
@@ -621,6 +621,107 @@ zero-filled and nothing raises.
 Contradictory hand-maintained data is different from missing data and raises `ValueError`
 (docs/design.md, Read-only rules). The PGA TOUR Q-School finals boards
 (`raw/developmental/R<year>088.json`) are not read: the reference pipeline dated them by hand.
+
+## League records
+
+The league's own records come from the owner's local files, never from the web: no participant
+is contacted, nothing is bought and no site is logged into. `src/fantasygolf/league_intake.py`
+(`intake_league`; docs/design.md, League intake) reads them in place through an input manifest,
+and `data/manual/league_search_ledger.csv` dates every search for them, found or not.
+
+### Where they live
+
+The workbooks stay where the owner keeps them: the season files in the main checkout's
+`data/manual/` (git ignores `data/manual/*.xlsx`) and the 2027 entry form and intro document in
+its root. They are never copied, modified or staged. Everything that names a participant lives
+under `data/private/` (ignored): the local manifest `data/private/league/manifest.json`, any
+hand-transcribed roster or swap CSV (`data/private/league/rosters/...`) and the entrant mapping
+`data/private/league/entrants.csv`. The bundle goes to `data/evidence/league/` (ignored):
+
+```
+uv run python -m fantasygolf.league_intake \
+  --manifest data/private/league/manifest.json --output-root data/evidence/league
+```
+
+A public search may recover a form; that does not make its participants publishable. Fixtures
+are synthetic (`tests/fixtures/league/`).
+
+### Input manifest
+
+```json
+{
+  "seasons": [2024, 2025],
+  "private_root": ".",
+  "records": [
+    {"season": 2025, "artifact": "entry_form", "path": "../../manual/KFGL Entry Form 2025.xlsx",
+     "version": "KFGL Entry Form 2025", "source_date": "2024-12-22"},
+    {"season": 2024, "artifact": "roster", "path": "rosters/regular_2024.csv",
+     "source_date": "2024-01-20",
+     "columns": {"entrant": "Team Owner", "slot": "Group", "player": "Selection"}}
+  ]
+}
+```
+
+Paths are relative to the manifest's directory, the input root; `private_root` is too. A record
+has `season` (one of `seasons`), `artifact`, `path`, `source_date`, an optional `version` and,
+for a CSV record, `columns`. No other key is accepted. Paths and versions are copied into the
+bundle, so they must not name participants.
+
+| `artifact` | file | `columns` fields |
+|---|---|---|
+| `entry_form` | the league's .xlsx form, read by `entry_form.read_groups` (20 group dropdowns) | none |
+| `roster` | CSV, one row per entrant and slot of the regular roster | `entrant`, `slot`, `player` |
+| `playoff_roster` | CSV, the same for the playoff roster | `entrant`, `slot`, `player` |
+| `action` | CSV, one row per swap or wildcard | `entrant`, `slot`, `outgoing`, `incoming`, `effective_on` |
+| `rules` | CSV, one row per rule | `rule`, `value` |
+| `prizes` | CSV, one row per prize | `phase`, `place`, `amount` |
+| `standings` | any file; hashed into the inventory, never read | none |
+
+`columns` maps each field to the file's header. Mapping any other field (`email`, `paid`, a team
+name) raises `ValueError`; a column no field maps is dropped as each row is read. A slot reads
+as the form prints it (`20*` is group 20). `effective_on` is kept as the source's text and must
+be an ISO 8601 date.
+
+### Evidence requirements
+
+- `source_date` is the date of the evidence itself, not of the intake: for a workbook, the date it
+  was last saved (its document properties) unless a dated message or post says when it was
+  issued. A file saved after its season is still imported, and its `source_date` says so.
+- `version` names a form version (`2025-v2`). Two forms listed for one season are competing: the
+  season's form is `unresolved` until one record is removed from the manifest by hand.
+- Every row keeps `source`, `source_sha256`, `locator` and `source_date`; forms, roster states,
+  actions, rules and prizes keep separate coverage rows, so one kind's gap does not hide another.
+- An undated swap is an exception, never dated from its record; a missing prize schedule or tie
+  rule stays missing, so `prize_estimate` stays unsupported.
+
+### Search ledger
+
+`data/manual/league_search_ledger.csv` (tracked) has one row per season, artifact kind and place
+searched: `season`, `artifact`, `location`, `method`, `searched_on`, `disposition`, `detail`. It
+covers 2019-2026 (the backtest seasons and the latest) and every artifact kind, plus 2027. It
+holds no participant name, e-mail address, phone number or money amount.
+
+| `disposition` | meaning |
+|---|---|
+| `imported` | found and imported by the intake |
+| `inventoried` | found and hashed locally, deliberately not imported (standings: owner names) |
+| `unsupported` | found, hashed, but in a shape the intake cannot read (a Word document) |
+| `not_found` | searched for and not found |
+| `withheld` | found but left unread because it holds nothing but private participant data |
+
+### First search (2026-12-11)
+
+- Local: the main checkout's `data/manual/` and root hold entry forms for 2024 to 2027 (each 20
+  groups, 134 candidates; the 2024 file was last saved in December 2026), standings for 2024,
+  2025 and the 2026 regular season, and the 2027 intro document (rules and an approximate prize
+  split, no payout table). The standings hold team totals and per-event points: no per-team
+  roster, no dated swap. Nothing was found for 2019 to 2023, and no rules or prize schedule for
+  any past season.
+- Public web: five searches on the league name and generic terms (`"KFGL" fantasy golf league`,
+  two queries on the league's full name as written in the local 2027 intro document (kept out of
+  the repo), `KFGL fantasy golf entry form rules prizes standings`, `"KFGL" golf mulligan playoff
+  wildcard standings`) found no page
+  about the league. No participant's name or contact detail was searched for.
 
 ## Appendix: GraphQL documents
 

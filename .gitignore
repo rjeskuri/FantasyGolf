@@ -32,5 +32,9 @@ data/tiers/
 data/evidence/
 reports/
 
+# League records: participants' names stay local (docs/data-source.md, League records)
+data/private/
+data/manual/*.xlsx
+
 # macOS
 .DS_Store

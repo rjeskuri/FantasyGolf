@@ -965,3 +965,85 @@ result, `previous_kft_scoring` without a `Y-2` result, the Q-school columns with
   must be completed like any other season's; the reference left the season out of its audit.
 - A season with no series-027 event counts no event, as in the reference: without the playoff cut
   the counted events are unknown, so its outcomes are unknown rather than guessed.
+
+## League intake (`fantasygolf.league_intake`)
+
+The league's own records (entry forms, roster states, dated swaps, playoff rosters, rules, prize
+schedules, standings) hold participants' names, contact and payment details. The intake reads
+them through an explicit allowlist, replaces every participant with a pseudonymous entrant id
+and says, per season and artifact kind, what exists, what is missing and what did not reconcile,
+so a historical evaluation knows which seasons support which analysis. docs/data-source.md
+(League records) describes the manifest, the record shapes and the search ledger. The module
+imports nothing local beyond `fantasygolf.entry_form`.
+
+### Public interface
+
+| function | does |
+|---|---|
+| `intake_league(input_manifest: Path, *, output_root: Path) -> LeagueBundle` | Reads the records the manifest lists, without writing beside them, and writes the bundle to `output_root`. Raises `ValueError` before anything is written for a malformed manifest, an unknown artifact or record key, a mapping field outside the artifact's allowlist, a record or season listed twice, an `output_root` equal to or inside the manifest's directory (resolved, so `..` cannot hide it), a private root equal to or inside `output_root`, a record inside `output_root`, or a malformed `entrants.csv`. |
+| `python -m fantasygolf.league_intake --manifest PATH --output-root PATH` | The same, printing per-season availability counts only. |
+
+`LeagueBundle` is a frozen dataclass; every table has its columns even with no rows:
+
+| field | columns |
+|---|---|
+| `tables` | artifact -> DataFrame for every kind but `standings`: `entry_form` (`season`, `version`, `group`, `entry_name`), `roster` and `playoff_roster` (`season`, `entrant_id`, `slot`, `player`), `action` (`season`, `entrant_id`, `slot`, `outgoing`, `incoming`, `effective_on`), `rules` (`season`, `rule`, `value`), `prizes` (`season`, `phase`, `place`, `amount`), each row with its provenance: `source` (the record's path as listed), `source_sha256`, `locator` (`row N`, the header being row 1, or `group G #K` for a form's K-th candidate in group G) and `source_date` |
+| `coverage` | `season`, `artifact`, `availability`, `rows` (imported rows; missing, never 0, when `unavailable`), `records` (records listed), `detail`: one row per manifest season and artifact kind |
+| `exceptions` | `season`, `artifact`, `source`, `locator`, `reason`: every record or row that did not import |
+| `analyses` | `season`, `analysis`, `supported` (bool), `reason` |
+| `inventory` | `path`, `sha256` of every listed file that exists, unreadable ones included |
+
+The output root gets `tables/<artifact>.csv`, `coverage.csv`, `exceptions.csv`, `inventory.csv`
+and `manifest.json` (`seasons`, `analyses`, `coverage`). Reruns over the same records and
+mapping write identical files.
+
+### Availability
+
+| `availability` | meaning |
+|---|---|
+| `imported` | every listed record read and every row imported |
+| `partial` | rows imported, but some rows or records became exceptions |
+| `unresolved` | competing records: two entry forms for one season import no form rows, whichever is later dated; each is an exception |
+| `unsupported` | the records cannot be read: a form `read_groups` rejects, a CSV record whose file is not `.csv`, not UTF-8, or lacks a mapped header, or a mapping that leaves a field out; and every `standings` record, which is hashed into the inventory and never imported |
+| `unavailable` | no record is listed, or the listed file does not exist |
+
+Row exceptions: a blank field; a slot that is not a group 1..20 as the form prints it (`7`,
+`20*`); an action whose `effective_on` is not an ISO 8601 date (blank, `mid-June`), which is
+never dated from its record or guessed, one exception per action; a prize amount that is not a
+number; a second pick for one entrant's slot; and a regular-roster pick that is not in its slot's
+group on the season's imported form. Playoff rosters are not checked against the form, since a
+wildcard may bring in any player. `effective_on` keeps the source's text.
+
+### Analyses
+
+| `analysis` | supported when |
+|---|---|
+| `points_only` | always: scores fixed teams on public results and needs no league record |
+| `sensitivity` | always: varies missing league evidence as stated assumptions |
+| `roster_policy` | the season's `entry_form`, `roster` and `action` are all `imported` with rows |
+| `prize_estimate` | the season's `prizes` and `roster` are both `imported` with rows |
+
+An unsupported analysis names the kinds it lacks. Missing prize, tie or swap evidence stays
+missing: nothing is filled from another season or a default.
+
+### Pseudonymization
+
+A record's `columns` maps a closed set of fields per artifact to the file's headers; only those
+columns' cells are kept as each row is read, so any other column reaches no table, mapping,
+exception or log. Each
+`entrant` value becomes an `entrant_id`, `E` plus digits, from `<private_root>/entrants.csv`
+(`entrant_id`, `name`): an existing row is honoured, names match by `name_key` (case, accents,
+spacing and punctuation ignored), and a new person gets the next unused id, appended to the file;
+an unchanged mapping is not rewritten. That file is the only output holding names. Its documented
+home is `data/private/league/`, under `data/private/`, which git ignores. Exception reasons,
+coverage details and printed output name sources by path and locator, never by a value from a
+record. Two people with one name share one id; split them by hand in `entrants.csv`.
+
+### Rulings
+
+- `standings` are inventoried, not imported: the workbooks pair owner names with points and no
+  allowlisted mapping exists, so their coverage is `unsupported` with a `detail`, not an
+  exception.
+- A record path may climb out of the manifest's directory (`../../manual/...`), so a local-only
+  manifest under `data/private/league/` can list workbooks in place; the output root still may
+  not lie in the manifest's directory or hold a record.

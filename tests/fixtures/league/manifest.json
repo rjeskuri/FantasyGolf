@@ -1,0 +1,68 @@
+{
+  "seasons": [2024, 2025],
+  "private_root": "../private",
+  "records": [
+    {
+      "season": 2024,
+      "artifact": "entry_form",
+      "path": "forms/entry_form_2024.xlsx",
+      "version": "2024-final",
+      "source_date": "2023-12-15"
+    },
+    {
+      "season": 2024,
+      "artifact": "roster",
+      "path": "rosters/regular_2024.csv",
+      "source_date": "2024-01-20",
+      "columns": {"entrant": "Team Owner", "slot": "Group", "player": "Selection"}
+    },
+    {
+      "season": 2024,
+      "artifact": "action",
+      "path": "actions/swaps_2024.csv",
+      "source_date": "2024-08-12",
+      "columns": {
+        "entrant": "Owner",
+        "slot": "Group",
+        "outgoing": "Out",
+        "incoming": "In",
+        "effective_on": "Effective"
+      }
+    },
+    {
+      "season": 2024,
+      "artifact": "playoff_roster",
+      "path": "rosters/playoff_2024.csv",
+      "source_date": "2024-08-13",
+      "columns": {"entrant": "Team Owner", "slot": "Group", "player": "Selection"}
+    },
+    {
+      "season": 2024,
+      "artifact": "rules",
+      "path": "rules/rules_2024.csv",
+      "source_date": "2023-12-10",
+      "columns": {"rule": "Rule", "value": "Value"}
+    },
+    {
+      "season": 2024,
+      "artifact": "prizes",
+      "path": "rules/prizes_2024.csv",
+      "source_date": "2024-01-05",
+      "columns": {"phase": "Phase", "place": "Place", "amount": "Prize"}
+    },
+    {
+      "season": 2025,
+      "artifact": "entry_form",
+      "path": "forms/entry_form_2025.xlsx",
+      "version": "2025-v1",
+      "source_date": "2024-12-18"
+    },
+    {
+      "season": 2025,
+      "artifact": "roster",
+      "path": "rosters/regular_2025.csv",
+      "source_date": "2025-01-19",
+      "columns": {"entrant": "Team Owner", "slot": "Group", "player": "Selection"}
+    }
+  ]
+}
