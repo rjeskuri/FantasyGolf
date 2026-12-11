@@ -474,3 +474,17 @@ query PlayerDirectory($tourCode: TourCode!, $active: Boolean) { playerDirectory(
 ```graphql
 query Player($playerId: ID!) { player(id: $playerId) { id firstName lastName displayName country countryFlag owgr rank { rank statName } playerBio { heightImperial heightMeters weightImperial weightKilograms age born turnedPro school degree graduationYear careerEarnings pronunciation exemptions { tour description expirationDate } deceased deceasedDate primaryTour } } }
 ```
+
+## Paid schedules and documented totals
+
+Event scoring (docs/design.md, Event scoring) settles money from a documented paid schedule, not
+from the advertised purse: per-position amounts (per partner for a team event), the missed-cut
+payment and payments outside the purse (bonus pools), each with the document it comes from in
+`evidence`. The audit checks the settled money against the documented paid total for the event,
+which can exceed the advertised purse when extra finishers or professionals outside the purse are
+paid. Purses for target events come from the publication history at the decision cutoff (the
+`purse` source above), falling back to the prior same event and then the prior class mean.
+
+Not yet sourced: real paid schedules, the KFGL treatment of missed-cut payments and the regular
+and playoff weights. Until they are, the only paid schedules and rule values are the synthetic
+ones in `tests/fixtures/scoring/payouts.json`, and a missing missed-cut rule stays unresolved.
