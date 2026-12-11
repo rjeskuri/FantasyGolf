@@ -30,8 +30,10 @@ there:
   order. A name that resolves to no player is never picked.
 - `manifest.json`: `run_id`, `method`, `cutoff`, `season`, `seed`, `scope`, `status`, `hashes`
   (`inputs`, `model`, `rules`, `code`, `environment`: sha256 hex digests; `inputs` hashes the
-  input files' contents) and `outputs` (file name -> sha256 of its bytes, at least
-  `forecasts.csv` and `picks.csv`). `research.run` returns this object.
+  input files' contents), `comparison_key` (a sha256 hex digest of what methods must share to be
+  compared: the season, the scope's events, purse assumptions and weights, the groups, scoring and
+  availability filters; never the method, seed or run_id) and `outputs` (file name -> sha256 of
+  its bytes, at least `forecasts.csv` and `picks.csv`). `research.run` returns this object.
 
 Registration is immutable. `research.register_run(spec, root) -> Path` registers a spec (the
 `run.json` object) as `root/<run_id>/` and returns that directory; the same spec again returns it
@@ -455,6 +457,31 @@ def test_register_run_is_immutable(work, tmp_path):
     other = research.register_run({**spec, "run_id": "other", "seed": 12}, root)
     assert Path(other) == root / "other"
     assert tree(root / RUN_ID) == registered
+
+
+def test_registered_runs_share_a_comparison_key(work, tmp_path):
+    root = tmp_path / "registry"
+    base = spec_of(input_root=str(work / "inputs"))
+    other_purse = [dict(event) for event in SCOPE_2027]
+    other_purse[1]["purse"] = 30_000_000.0
+    changes = {
+        "lag1": {},
+        "rolling": {"method": "earnings-rolling", "seed": 12},
+        "other-purse": {"scope": {"events": other_purse}},
+        "fewer-events": {"scope": {"events": SCOPE_2027[:2]}},
+    }
+    keys = {}
+    for run_id, change in changes.items():
+        research.register_run({**base, "run_id": run_id, **change}, root)
+        keys[run_id] = manifest_of(root, run_id).get("comparison_key")
+
+    assert isinstance(keys["lag1"], str) and SHA256.fullmatch(keys["lag1"]), keys["lag1"]
+    # Two methods on one scope and form are one comparison set.
+    assert keys["rolling"] == keys["lag1"]
+    # Another purse assumption or event list is another.
+    assert keys["other-purse"] != keys["lag1"]
+    assert keys["fewer-events"] != keys["lag1"]
+    assert keys["other-purse"] != keys["fewer-events"]
 
 
 def test_manifest_separates_trial_from_prospective_validation(work, tmp_path):

@@ -4,8 +4,9 @@
 writes `forecasts.csv`, `picks.csv` and `manifest.json` there. A registered run is immutable: run
 again, it replays and must reproduce its outputs byte for byte; a changed spec, input file or
 model needs a new `run_id`. `reproduce` checks registered runs against frozen reference reports
-and writes a discrepancy ledger. docs/design.md (Research runs) documents the spec, the outputs,
-the hashes and the exploratory and prospective status.
+and writes a discrepancy ledger; `evaluate_runs` scores registered runs against their seasons'
+outcomes with `research_evaluation.evaluate`. docs/design.md (Research runs, Backtest evaluation)
+documents the spec, the outputs, the hashes, the labels and the exploratory and prospective status.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from fantasygolf.baseline_features import build_features
 from fantasygolf.baseline_models import METHODS, ForecastScope, forecast
 from fantasygolf.entry_form import GROUPS
 from fantasygolf.picks import rank_tiers
+from fantasygolf.research_evaluation import evaluate
 from fantasygolf.research_inputs import InputBundle, load_inputs
 
 MANIFEST = "manifest.json"
@@ -34,10 +36,18 @@ FORECASTS = "forecasts.csv"
 PICKS = "picks.csv"
 STATUSES = ("exploratory", "prospective")
 REQUIRED = ("run_id", "input_root", "method", "cutoff", "seed", "scope")
+# Optional labels and their values, the first the default: a run forecasts from its cutoff, and
+# its entry form is the season's actual one only when the spec says so.
+LABELS = {"timing": ("preseason", "diagnostic"), "evidence": ("proxy", "real")}
 EVENT_KEYS = ("event_id", "start_date", "purse", "weight")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 FEATURE_MODE = baseline_features.INCUMBENT
 PICK_RULE = "max expected_points; equal forecasts to the lower player_id; unresolved never picked"
+# What methods must share to be compared, with the season, the scope events and the groups.
+SCORING = "KFGL points = money x scope weight at each scope event; a missed cut pays 0"
+AVAILABILITY = "candidates: the entry-form names that resolve to a player_id"
+PROTOCOL = {"top_k_ties": "inclusive_position"}  # the frozen benchmarks count a T5 in the top 5
+TABLES = ("scores", "probabilities", "reliability", "decisions", "common_set", "summary", "pairs")
 PACKAGES = ("duckdb", "numpy", "pandas", "scikit-learn", "scipy")
 IDENTITY = ("inputs", "model", "rules")  # with the spec; `code` and `environment` are provenance
 MODEL_MODULES = (baseline_features, baseline_models)
@@ -77,7 +87,7 @@ def run(manifest: Path, output_dir: Path, *, offline: bool) -> dict:
     if not offline:
         raise ValueError("research runs read only their input root: run them offline")
     path = Path(manifest)
-    return _run(json.loads(path.read_text(encoding="utf-8")), path.parent, Path(output_dir))
+    return _run(json.loads(path.read_text(encoding="utf-8")), path.parent, Path(output_dir))[0]
 
 
 def reproduce(manifest: Path, output_dir: Path, reference: Path, ledger: Path, *, offline: bool):
@@ -87,15 +97,12 @@ def reproduce(manifest: Path, output_dir: Path, reference: Path, ledger: Path, *
     if not offline:
         raise ValueError("research runs read only their input root: run them offline")
     path = Path(manifest)
-    specs = json.loads(path.read_text(encoding="utf-8"))
-    specs = specs if isinstance(specs, list) else [specs]
-    if not specs:
-        raise ValueError(f"{path} holds no run spec")
+    specs = _specs(path)
     frozen = pd.read_csv(Path(reference) / REFERENCE_FORECASTS, dtype={"player_id": str})
     frozen_picks = pd.read_csv(Path(reference) / REFERENCE_PICKS)
     frames, runs, checked = [], [], set()
     for spec in specs:
-        run_manifest = _run(spec, path.parent, Path(output_dir))
+        run_manifest = _run(spec, path.parent, Path(output_dir))[0]
         directory = Path(output_dir) / run_manifest["run_id"]
         rows, column = _compare(run_manifest, directory, frozen, frozen_picks)
         if column:
@@ -125,6 +132,99 @@ def reproduce(manifest: Path, output_dir: Path, reference: Path, ledger: Path, *
     }
     _write(Path(ledger), {"ledger.csv": _csv(rows), "summary.json": _json(summary)})
     return summary
+
+
+def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bool) -> dict:
+    """Run every spec in the file `manifest` (one run spec or a list) as `run` does, score each
+    run's forecasts and picks against its season's KFGL points in its input root with
+    `research_evaluation.evaluate`, write the report's tables and `evaluation.json` to `report`
+    and return that summary. A run whose season has no outcomes there is listed unscored."""
+    if not offline:
+        raise ValueError("research runs read only their input root: run them offline")
+    path = Path(manifest)
+    forecasts, outcomes, groups, runs, seen, scopes, forms = [], [], [], [], set(), {}, {}
+    for spec in _specs(path):
+        run_manifest, record, bundle = _run(spec, path.parent, Path(output_dir))
+        season, evidence = record["season"], record["evidence"]
+        weights = {e["event_id"]: e["weight"] for e in record["scope"]["events"]}
+        paid = bundle.labels["payouts"].dropna(subset=["player_id"])
+        paid = paid.loc[paid["year"].eq(season) & paid["event_id"].isin(weights)]
+        keys = ("run_id", "method", "cutoff", "season", *LABELS, "comparison_key")
+        runs.append(
+            {
+                **{key: record[key] for key in keys},
+                "status": run_manifest["status"],
+                "events": len(weights),
+                "events_with_outcomes": sorted(set(paid["event_id"])),
+                "scored": not paid.empty,
+            }
+        )
+        if paid.empty:
+            continue
+        scored = (record["method"], season, *(record[key] for key in LABELS))
+        if scored in seen:
+            raise ValueError(f"two runs of {record['method']} score season {season} alike")
+        seen.add(scored)
+        if scopes.setdefault(season, weights) != weights:
+            raise ValueError(f"the runs of season {season} score different events or weights")
+        form = bundle.groups.dropna(subset=["player_id"])[["group", "player_id"]]
+        pairs = frozenset(zip(form["group"], form["player_id"], strict=True))
+        if forms.setdefault((season, evidence), pairs) != pairs:
+            raise ValueError(f"the {evidence} runs of season {season} read different entry forms")
+        groups.append(form.assign(season=season, evidence=evidence))
+        finish = pd.to_numeric(paid["pos"].astype(str).str.removeprefix("T"), errors="coerce")
+        outcomes.append(
+            paid[["event_id", "player_id"]].assign(
+                season=season,
+                entered=paid["pos"].ne("DNS"),
+                made_cut=finish.notna(),  # a numbered finish; CUT, MC, WD, DQ and DNS have none
+                finish=finish,
+                points=paid["money"] * paid["event_id"].map(weights),
+            )
+        )
+        ours = pd.read_csv(
+            Path(output_dir) / record["run_id"] / FORECASTS, dtype={"player_id": str}
+        )
+        forecasts.append(
+            ours[["player_id", "expected_points"]].assign(
+                method=record["method"],
+                season=season,
+                comparison_key=record["comparison_key"],
+                **{key: record[key] for key in LABELS},
+            )
+        )
+    if not forecasts:
+        raise ValueError(f"no run of {path} has outcomes of its season to score")
+    outcomes = pd.concat(outcomes, ignore_index=True).drop_duplicates()
+    if outcomes.duplicated(["season", "event_id", "player_id"]).any():
+        raise ValueError("the runs of one season read different outcomes")
+    result = evaluate(
+        pd.concat(forecasts, ignore_index=True),
+        outcomes,
+        pd.concat(groups, ignore_index=True),
+        protocol=PROTOCOL,
+    )
+    blocks = result.decisions.groupby(list(LABELS))["season"].agg(lambda s: sorted(set(s)))
+    summary = {
+        "protocol": result.protocol,
+        "runs": runs,
+        "season_blocks": [
+            {"timing": timing, "evidence": evidence, "seasons": [int(s) for s in seasons]}
+            for (timing, evidence), seasons in blocks.items()
+        ],
+    }
+    files = {f"{name}.csv": _csv(getattr(result, name)) for name in TABLES}
+    _write(Path(report), {**files, "evaluation.json": _json(summary)})
+    return summary
+
+
+def _specs(path: Path) -> list:
+    """The run specs in the file `path`: one spec or a non-empty list."""
+    specs = json.loads(path.read_text(encoding="utf-8"))
+    specs = specs if isinstance(specs, list) else [specs]
+    if not specs:
+        raise ValueError(f"{path} holds no run spec")
+    return specs
 
 
 def _compare(run_manifest: dict, directory: Path, frozen: pd.DataFrame, frozen_picks: pd.DataFrame):
@@ -177,7 +277,8 @@ def _statuses(reproduced: pd.Series, within: pd.Series) -> pd.Series:
     return status.mask(reproduced.isna(), "missing")
 
 
-def _run(spec: dict, base: Path, root: Path) -> dict:
+def _run(spec: dict, base: Path, root: Path) -> tuple[dict, dict, InputBundle]:
+    """The run's manifest (registered, or written now), its record and its inputs."""
     record, bundle = _prepare(spec, base)
     registered = _registered(record, root)
     if registered is None:
@@ -188,10 +289,10 @@ def _run(spec: dict, base: Path, root: Path) -> dict:
         if registered["outputs"] != digests:
             changed = sorted(n for n in digests if registered["outputs"].get(n) != digests[n])
             raise ValueError(f"run {record['run_id']} does not reproduce {', '.join(changed)}")
-        return registered
+        return registered, record, bundle
     manifest_text = _json({**(registered or record), "outputs": digests})
     _write(root / record["run_id"], {**files, MANIFEST: manifest_text})
-    return json.loads(manifest_text)
+    return json.loads(manifest_text), record, bundle
 
 
 def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
@@ -227,6 +328,16 @@ def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
         "code": _digest(code),
         "environment": _digest(environment),
     }
+    form = bundle.groups.dropna(subset=["player_id"])
+    comparison = {
+        "season": season,
+        "events": sorted(spec["scope"]["events"], key=lambda event: event["event_id"]),
+        "groups": sorted(
+            {(int(g), p) for g, p in zip(form["group"], form["player_id"], strict=True)}
+        ),
+        "scoring": SCORING,
+        "availability": AVAILABILITY,
+    }
     record = {
         "run_id": spec["run_id"],
         "method": spec["method"],
@@ -235,7 +346,9 @@ def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
         "seed": spec["seed"],
         "scope": spec["scope"],
         "status": None,
+        **{key: spec.get(key, values[0]) for key, values in LABELS.items()},
         "hashes": hashes,
+        "comparison_key": _digest(comparison),
         "spec": spec,
     }
     return record, bundle
@@ -247,7 +360,7 @@ def _validate(spec) -> dict:
         raise ValueError("a run spec is a JSON object")
     spec = json.loads(json.dumps(spec))
     missing = [key for key in REQUIRED if key not in spec]
-    unknown = sorted(set(spec) - {*REQUIRED, "status"})
+    unknown = sorted(set(spec) - {*REQUIRED, "status", *LABELS})
     if missing or unknown:
         raise ValueError(f"run spec: missing {missing}, unknown {unknown}")
     if not isinstance(spec["run_id"], str) or not RUN_ID.fullmatch(spec["run_id"]):
@@ -258,8 +371,9 @@ def _validate(spec) -> dict:
         raise ValueError(f"method must be one of {METHODS}, got {spec['method']!r}")
     if not isinstance(spec["seed"], int) or isinstance(spec["seed"], bool):
         raise ValueError(f"seed must be an integer, got {spec['seed']!r}")
-    if spec.get("status", "prospective") not in STATUSES:
-        raise ValueError(f"status must be one of {STATUSES}, got {spec['status']!r}")
+    for key, values in {"status": STATUSES, **LABELS}.items():
+        if key in spec and spec[key] not in values:
+            raise ValueError(f"{key} must be one of {values}, got {spec[key]!r}")
     scope = spec["scope"]
     events = scope.get("events") if isinstance(scope, dict) else None
     if set(scope or ()) != {"events"} or not isinstance(events, list) or not events:

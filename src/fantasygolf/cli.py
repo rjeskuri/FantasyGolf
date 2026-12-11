@@ -90,29 +90,50 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--reference",
         type=Path,
-        required=True,
         metavar="DIR",
-        help="frozen reports kfgl_form_player_forecasts.csv and kfgl_form_picks.csv (read only)",
+        help="check the runs against the frozen reports kfgl_form_player_forecasts.csv and "
+        "kfgl_form_picks.csv (read only) instead of scoring them against their outcomes",
     )
     parser.add_argument(
         "--ledger",
         type=Path,
         metavar="DIR",
-        help="ledger directory (default: reports/reproduction)",
+        help="with --reference: ledger directory (default: reports/reproduction)",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        metavar="DIR",
+        help="evaluation report directory (default: reports/backtest)",
     )
 
 
 def _backtest(args: argparse.Namespace) -> int:
     from fantasygolf import research
 
-    ledger = args.ledger or Paths.from_env().reports / "reproduction"
+    paths = Paths.from_env()
+    ledger = args.ledger or paths.reports / "reproduction"
+    report = args.report or paths.reports / "backtest"
     try:
-        summary = research.reproduce(
-            args.manifest, args.output_dir, args.reference, ledger, offline=args.offline
-        )
+        if args.reference is None:
+            summary = research.evaluate_runs(
+                args.manifest, args.output_dir, report, offline=args.offline
+            )
+        else:
+            summary = research.reproduce(
+                args.manifest, args.output_dir, args.reference, ledger, offline=args.offline
+            )
     except (OSError, ValueError) as exc:
         print(f"fantasygolf backtest: {exc}", file=sys.stderr)
         return 1
+    if args.reference is None:
+        scored = sum(run["scored"] for run in summary["runs"])
+        blocks = sum(len(block["seasons"]) for block in summary["season_blocks"])
+        print(
+            f"scored {scored} of {len(summary['runs'])} runs in {blocks} season blocks; "
+            f"report in {report}"
+        )
+        return 0
     print(
         f"checked {summary['forecast_rows']} forecast and {summary['pick_rows']} pick rows of "
         f"{len(summary['runs'])} runs: {summary['discrepancies']} discrepancies; ledger in {ledger}"
@@ -135,7 +156,7 @@ COMMANDS: list[Command] = [
     ),
     Command(
         "backtest",
-        "Replay runs of past seasons and check them against frozen reference reports.",
+        "Score runs of past seasons against their outcomes, or check them against frozen reports.",
         _backtest,
         _configure_backtest,
     ),
