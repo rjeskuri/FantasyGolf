@@ -7,10 +7,12 @@ The contract these tests pin (docs/design.md and docs/data-source.md describe it
 it gets in the snapshot store at `snapshot_root` (`fantasygolf.sources.snapshots.capture`), and
 writes the cohort view as of the manifest's `as_of` under `output_root`.
 
-- `client`: any object with `get_json(url, params=None) -> dict` that raises
-  `fantasygolf.fetch.FetchError` (with `.status`) when a fetch fails. These tests pass a
-  `PoliteClient` over `httpx.MockTransport` serving the recordings in `tests/fixtures/cohorts/`
-  (`recorded.json` maps each URL to a status and a body under `bodies/`; all data is synthetic).
+- `client`: any object with `get_json(url, params=None) -> dict` and `post_json(url, body) -> dict`
+  that raises `fantasygolf.fetch.FetchError` (with `.status`) when a fetch fails. These tests pass
+  a `PoliteClient` over `httpx.MockTransport` serving the recordings in `tests/fixtures/cohorts/`
+  (`recorded.json` maps each URL to a status and a body under `bodies/`; all data is synthetic)
+  and, for POSTs, the pgatour.com past-results recordings in `tests/fixtures/pgatour/`, matched on
+  the exact recorded request. With no `client`, a default `PoliteClient` is used.
 - `retrieved_at`: the ISO 8601 retrieval time this run records (default: now, UTC).
 
 Manifest (JSON):
@@ -19,10 +21,26 @@ Manifest (JSON):
      "extreme_rookies": ["pgatour:90002", ...],  # a private selection: counted, never named
      "sources": [{"id", "kind", "url", "cohort" (entries), "circuit" (entries, rounds)}, ...]}
 
+A `pgatour_past_results` source has no `url`: `{"id", "kind": "pgatour_past_results",
+"tournament_id", "year", "known_on", "circuit"}`. It is one `post_json(GRAPHQL_URL,
+{"operationName": "TournamentPastResults", "query": ENDPOINTS["event_results"].query,
+"variables": {"tournamentPastResultsId": tournament_id, "year": year}})` (both names from
+`fantasygolf.sources.pgatour.endpoints`; `year` is the API variable as given, e.g. 20240). Each
+listed round of each entry in
+`data.tournamentPastResults.players` becomes a rounds row: `source_player_id` `pgatour:<player id
+as listed, zero-padded>`, `event_id` the payload's `id`, `round` its 1-based position, `course`
+null, `date` the source's `known_on` (the event's closing date), `circuit` the source's, and the
+score rule below. Team results (`players` empty, `teams` listed) give no individual rounds.
+
+A source whose `kind` has no adapter is never fetched and never dropped: its report entry has
+disposition `unsupported`, `status` null and `hash` null.
+
 Source kinds and their payloads:
 
 - `entries`: `{"known_on", "players": [{"id", "name", ...}]}`. Every listed player is a member of
-  the source's `cohort` once `known_on <= as_of`, whatever later happens to them.
+  the source's `cohort` once `known_on <= as_of`, whatever later happens to them. The view reads
+  each entries source's latest observed snapshot whose `known_on <= as_of`: a roster re-dated
+  past `as_of` (or refetched malformed) never erases membership an earlier snapshot showed.
 - `rounds`: `{"event": {"id", "name", "course"}, "players": [{"id", "name", "rounds": [{"round",
   "date", "score"}]}]}`. A score that is not a number from 45 to 110 (null, "WD", 0) is missing,
   never zero; a numeric string is a score. Rounds dated after `as_of` stay out of the view.
@@ -46,44 +64,58 @@ Outputs under `output_root`, all JSON:
 - `coverage.json`: `{"sources": [...], "cohorts": {...}}`, the report; aggregate only.
 
 Only minimal identity fields (IDs, name, link) reach the outputs: no birth dates or contact data.
+The same holds for every file under `snapshot_root`: a snapshot's `response` holds only the fields
+its kind's parser reads (a malformed 200 stores no body: `response` null), and its `value` carries
+`raw_sha256`, the sha256 of the payload as served in canonical JSON (`json.dumps(payload,
+sort_keys=True, separators=(",", ":"), ensure_ascii=False)`, UTF-8). The default client keeps no
+cache of full bodies anywhere.
 
 `CoverageReport`:
 
 - `.sources`: one dict per manifest source: `id`, `disposition` (`acquired`, `unavailable`,
-  `malformed`), `status` (the HTTP status of a failed fetch), `hash` (the snapshot of an acquired
-  source) and `retrieved_at`.
+  `malformed`, `unsupported`), `status` (the HTTP status of a failed fetch), `hash` (the snapshot
+  of an acquired source) and `retrieved_at`.
 - `.cohorts`: `{cohort: {members, linked, ambiguous, unlinked, members_with_rounds (with at least
   one observed round), observed_rounds, missing_rounds, new_players, new_rounds,
   extreme_rookies}}`, integer counts over the members as of `as_of`. `new_players` counts members
   and `new_rounds` observed member rounds (by player, event and round) that the previous outputs
-  in `output_root` did not have.
+  in `output_root` did not have. Each cohort also lists `entry_sources_without_evidence`, its
+  entries sources with no observed snapshot at all.
 """
 
 # noqa: I001 until fantasygolf.sources.cohorts exists, ruff files it under third-party imports.
 from __future__ import annotations  # noqa: I001
 
+import copy
+import hashlib
 import json
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 
 import httpx
 
 from fantasygolf.fetch import PoliteClient, RawCache
 from fantasygolf.sources.cohorts import CoverageReport, collect_cohorts
+from fantasygolf.sources.pgatour.endpoints import ENDPOINTS, GRAPHQL_URL
 from fantasygolf.sources.snapshots import load_records
 
 FIXTURES = Path(__file__).parent / "fixtures" / "cohorts"
 MANIFEST = FIXTURES / "manifest.json"
+PGATOUR = Path(__file__).parent / "fixtures" / "pgatour"
 SITE = "https://records.example.test"
+CLASS = f"{SITE}/college/rosters/class-2024"
 REGIONAL = f"{SITE}/college/results/cr-2024"
 FINAL = f"{SITE}/college/results/cr-2024-b"
+FEEDER_ENTRIES = f"{SITE}/feeder/entries/2025"
 FEEDER_OPEN = f"{SITE}/feeder/results/fd-2025-a"
 EARNINGS = f"{SITE}/pga/earnings/2026"
 T1 = "2026-12-01T10:00:00+00:00"
 T2 = "2026-12-02T10:00:00+00:00"
 T3 = "2026-12-03T10:00:00+00:00"
+T4 = "2026-12-04T10:00:00+00:00"
 
 # Sources the base manifest does not list.
 EXTRA = {
@@ -240,6 +272,98 @@ PRIVATE_VALUES = (
     "2004-07-19",
 )
 PRIVATE_FIELDS = ("birth", "email", "phone", "hometown")
+# The fields each kind's parser reads: a stored response may hold these and nothing else.
+MINIMAL_FIELDS = {
+    "entries": {"known_on", "players", "id", "name"},
+    "rounds": {"event", "id", "name", "course", "players", "rounds", "round", "date", "score"},
+    "identity": {"links", "source_player_id", "pgatour_id", "status", "known_on"},
+    "earnings": {"season", "players", "pgatour_id", "earnings"},
+}
+# Fields a past-results payload carries that normalized rounds never need: money and points
+# (later outcomes), nationality, par-relative scores, seasons and the winner blocks.
+UNNEEDED_PAST_RESULTS_FIELDS = {
+    "additionalData",
+    "additionalDataHeaders",
+    "availableSeasons",
+    "country",
+    "countryFlag",
+    "parRelativeScore",
+    "winner",
+    "winningTeam",
+}
+
+# Results on the pgatour.com GraphQL API, one manifest source per recorded fixture in
+# tests/fixtures/pgatour/event_results/ (its manifest.json holds the request each answers).
+# `known_on` is the event's closing date; 1995 is asked for through the 2024 tournament id.
+PAST_KIND = "pgatour_past_results"
+PAST_SOURCES = {
+    "masters-1995": (
+        {"tournament_id": "R2024014", "year": 19950, "known_on": "1995-04-09", "circuit": "major"},
+        "1995_masters_tournament.json",
+    ),
+    "genesis-2023": (
+        {
+            "tournament_id": "R2023007",
+            "year": 20230,
+            "known_on": "2023-02-19",
+            "circuit": "pga-tour",
+        },
+        "2023_genesis_invitational.json",
+    ),
+    "masters-2024": (
+        {"tournament_id": "R2024014", "year": 20240, "known_on": "2024-04-14", "circuit": "major"},
+        "2024_masters_tournament.json",
+    ),
+    # A team event: teams[] filled, players[] empty.
+    "zurich-2024": (
+        {
+            "tournament_id": "R2024018",
+            "year": 20240,
+            "known_on": "2024-04-28",
+            "circuit": "pga-tour",
+        },
+        "2024_zurich_classic.json",
+    ),
+}
+PAST_EVENTS = {
+    "masters-1995": "R1995014",
+    "genesis-2023": "R2023007",
+    "masters-2024": "R2024014",
+}
+# An entry list naming players by their pgatour.com IDs: two 2024 Masters amateurs and a player
+# whose only record in the fixtures is a Zurich Classic team.
+MASTERS_ROSTER = f"{SITE}/amateur/entries/masters-2024"
+ROSTER_BODY = {
+    "known_on": "2024-03-01",
+    "players": [
+        {"id": "pgatour:63807", "name": "Neal Shipley"},
+        {"id": "pgatour:56513", "name": "Jasper Stubbs"},
+        {"id": "pgatour:35617", "name": "Martin Trainer"},
+    ],
+}
+# A college results site with no adapter yet.
+UNSUPPORTED_URL = f"{SITE}/golfstat/results/2024"
+PAST_MANIFEST_SOURCES = [
+    *({"id": name, "kind": PAST_KIND, **fields} for name, (fields, _) in PAST_SOURCES.items()),
+    {
+        "id": "masters-amateurs-entries",
+        "kind": "entries",
+        "cohort": "masters-amateurs-2024",
+        "circuit": "amateur",
+        "url": MASTERS_ROSTER,
+    },
+    {
+        "id": "college-results-site",
+        "kind": "golfstat_results",
+        "circuit": "college",
+        "url": UNSUPPORTED_URL,
+    },
+]
+PAST_DISPOSITIONS = {
+    **dict.fromkeys(PAST_SOURCES, "acquired"),
+    "masters-amateurs-entries": "acquired",
+    "college-results-site": "unsupported",
+}
 
 
 def settled(table: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
@@ -251,28 +375,88 @@ def body(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
-class Recorded:
-    """A MockTransport handler serving `recorded.json`; `overrides` maps a URL to
-    `(status, body)`. A URL with no recording is noted and answered 418."""
+def canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
-    def __init__(self, overrides: dict[str, tuple[int, dict]] | None = None) -> None:
+
+def served_sha256(payload) -> str:
+    """The `raw_sha256` a snapshot carries for a payload served as `payload`."""
+    return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()
+
+
+def recorded_body(url: str) -> dict:
+    index = json.loads((FIXTURES / "recorded.json").read_text(encoding="utf-8"))
+    return body(index[url]["file"])
+
+
+@cache
+def _past_results_text(file: str) -> str:
+    return (PGATOUR / "event_results" / file).read_text(encoding="utf-8")
+
+
+def past_results(file: str) -> dict:
+    """A fresh copy of one recorded TournamentPastResults response."""
+    return json.loads(_past_results_text(file))
+
+
+def past_results_requests() -> dict[tuple[str, int], dict]:
+    """(tournamentPastResultsId, year) -> the recorded request body; file name under `file`."""
+    index = json.loads((PGATOUR / "manifest.json").read_text(encoding="utf-8"))
+    found = {}
+    for entry in index["fixtures"]:
+        if entry["family"] != "event_results":
+            continue
+        request = entry["request"]
+        assert (request["method"], request["url"]) == ("POST", GRAPHQL_URL), entry["file"]
+        variables = request["body"]["variables"]
+        key = (variables["tournamentPastResultsId"], variables["year"])
+        found[key] = {"body": request["body"], "file": entry["file"].split("/")[-1]}
+    return found
+
+
+class Recorded:
+    """A MockTransport handler serving `recorded.json` by URL (GET) and the recorded pgatour.com
+    past results by exact request (POST to GRAPHQL_URL with the recorded body). `overrides` maps a
+    URL, and `past_results` a (tournament id, year), to `(status, body)`. Any other request is
+    noted in `unknown` and answered 418."""
+
+    def __init__(
+        self,
+        overrides: dict[str, tuple[int, dict]] | None = None,
+        past_results: dict[tuple[str, int], tuple[int, dict]] | None = None,
+    ) -> None:
         index = json.loads((FIXTURES / "recorded.json").read_text(encoding="utf-8"))
         self.routes = {
             url: (entry["status"], body(entry["file"]) if "file" in entry else {"error": "x"})
             for url, entry in index.items()
         }
         self.routes.update(overrides or {})
+        self.posts = {
+            canonical(recording["body"]): (key, recording["file"])
+            for key, recording in past_results_requests().items()
+        }
+        self.past_overrides = past_results or {}
         self.requested: list[str] = []
+        self.posted: list[dict] = []
         self.unknown: list[str] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         self.requested.append(url)
-        if url not in self.routes:
-            self.unknown.append(url)
-            return httpx.Response(418, json={"error": "no recording"})
-        status, payload = self.routes[url]
-        return httpx.Response(status, json=payload)
+        if request.method == "POST":
+            sent = json.loads(request.content or b"null")
+            self.posted.append({"url": url, "body": sent})
+            match = self.posts.get(canonical(sent)) if url == GRAPHQL_URL else None
+            if match is not None:
+                key, file = match
+                status, payload = self.past_overrides.get(key, (200, None))
+                payload = past_results(file) if payload is None else payload
+                return httpx.Response(status, json=payload)
+        elif request.method == "GET" and url in self.routes:
+            status, payload = self.routes[url]
+            return httpx.Response(status, json=payload)
+        self.unknown.append(f"{request.method} {url}")
+        return httpx.Response(418, json={"error": "no recording"})
 
 
 @dataclass
@@ -291,11 +475,15 @@ def collect(
     extra: tuple[str, ...] = (),
     rookies: list[str] | None = None,
     as_of: str | None = None,
+    sources: list[dict] | None = None,
 ) -> Run:
-    """Run `collect_cohorts` on the fixture manifest (plus `extra` sources) under `base`."""
+    """Run `collect_cohorts` on the fixture manifest (its sources replaced by `sources`, plus
+    `extra` sources) under `base`."""
     server = server or Recorded()
     base.mkdir(parents=True, exist_ok=True)
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    if sources is not None:
+        manifest["sources"] = copy.deepcopy(sources)
     manifest["sources"] += [{"id": name, **EXTRA[name]} for name in extra]
     if rookies is not None:
         manifest["extreme_rookies"] = rookies
@@ -318,7 +506,7 @@ def collect(
             path, base / "snapshots", base / "out", client=client, retrieved_at=retrieved_at
         )
     assert isinstance(report, CoverageReport)
-    assert server.unknown == [], "requested a URL the manifest does not list"
+    assert server.unknown == [], "made a request with no recording"
     return Run(report, base / "out", base / "snapshots", server)
 
 
@@ -373,6 +561,50 @@ def output_files(root: Path) -> dict[str, bytes]:
         for path in sorted(root.rglob("*"))
         if path.is_file()
     }
+
+
+def leaks(files: dict[str, bytes]) -> dict[str, list[str]]:
+    """Per file, the private values and field names it carries."""
+    found = {}
+    for path, content in files.items():
+        text = content.decode("utf-8", "replace")
+        leaked = [value for value in PRIVATE_VALUES if value in text]
+        leaked += [field for field in PRIVATE_FIELDS if field in text.lower()]
+        if leaked:
+            found[path] = leaked
+    return found
+
+
+def json_keys(value) -> set[str]:
+    """Every object key anywhere in a JSON value."""
+    if isinstance(value, dict):
+        return set(value).union(*(json_keys(item) for item in value.values()))
+    if isinstance(value, list):
+        return set().union(*(json_keys(item) for item in value))
+    return set()
+
+
+def past_rounds(name: str) -> set[tuple]:
+    """Expected rounds rows (ROUND_FIELDS) for one past-results source, from its recording."""
+    fields, file = PAST_SOURCES[name]
+    results = past_results(file)["data"]["tournamentPastResults"]
+    rows = set()
+    for entry in results["players"] or []:
+        for number, item in enumerate(entry["rounds"], start=1):
+            score = int(item["score"])
+            assert 45 <= score <= 110, (file, entry["id"], number)  # true of every recording
+            player = f"pgatour:{entry['player']['id']}"
+            rows.add(
+                (player, fields["circuit"], results["id"], number, None, fields["known_on"])
+                + (score, "observed")
+            )
+    return rows
+
+
+def cohort_rounds(report: CoverageReport, cohort: str) -> tuple[int, ...]:
+    row = report.cohorts[cohort]
+    names = ("members", "members_with_rounds", "observed_rounds", "missing_rounds")
+    return tuple(row[name] for name in names)
 
 
 def player_identifiers() -> set[str]:
@@ -495,7 +727,8 @@ def test_backfill_reports_new_observations_and_dispositions(tmp_path, monkeypatc
     assert dispositions(first.report) == BASE_DISPOSITIONS
     assert failed_statuses(first.report) == FAILED_STATUS
     assert {source["url"] for source in manifest["sources"]} <= set(first.server.requested)
-    # Each acquired source is a snapshot of its actual response, with its hash and dates.
+    # Each acquired source is a snapshot of its actual response, minimized before it was stored:
+    # its hash and dates, the hash of the payload as served, and only the fields its parser reads.
     stored = {record["hash"]: record for record in load_records(first.snapshots)}
     reported = {source["id"]: source for source in first.report.sources}
     for source in manifest["sources"]:
@@ -509,6 +742,14 @@ def test_backfill_reports_new_observations_and_dispositions(tmp_path, monkeypatc
         assert instant(record["retrieved_at"]) == instant(T1), source["id"]
         assert instant(entry["retrieved_at"]) == instant(T1), source["id"]
         assert TOKENS[source["id"]] in json.dumps(record["response"]), source["id"]
+        assert json_keys(record["response"]) <= MINIMAL_FIELDS[source["kind"]], source["id"]
+        served = served_sha256(recorded_body(source["url"]))
+        assert record["value"]["raw_sha256"] == served, source["id"]
+    # A malformed 200 is hashed as served and stored without its body.
+    malformed = stored[reported["feeder-classic-2025"]["hash"]]
+    assert malformed["response"] is None
+    served = served_sha256(recorded_body(f"{SITE}/feeder/results/fd-2025-b"))
+    assert malformed["value"]["raw_sha256"] == served
     assert counts(first.report) == BASE_COUNTS
     assert member_view(first.out) == BASE_MEMBERS
     assert round_view(first.out) == BASE_ROUNDS
@@ -628,12 +869,230 @@ def test_extreme_rookies_are_counted_not_named(tmp_path):
 
 
 def test_outputs_carry_only_minimal_identity_fields(tmp_path):
-    run = collect(tmp_path / "backfill")
+    base = tmp_path / "backfill"
+    run = collect(base)
 
     files = output_files(run.out)
     assert {"members.json", "rounds.json", "coverage.json"} <= set(files)
-    for path, content in files.items():
-        text = content.decode("utf-8", "replace")
-        leaked = [value for value in PRIVATE_VALUES if value in text]
-        leaked += [field for field in PRIVATE_FIELDS if field in text.lower()]
-        assert leaked == [], f"{path} carries {leaked}"
+    # Minimized before storing: the snapshot store holds no private field either.
+    stored = output_files(run.snapshots)
+    assert any(path.startswith("records") for path in stored)
+    assert leaks(files) == {}
+    assert leaks(stored) == {}
+
+    # A roster refetched malformed, still carrying contact details and a birth date: its body is
+    # never stored, and the earlier evidence stands.
+    exposed = {
+        "players": [
+            {
+                "id": "ncaa:1001",
+                "name": "Avery Quill",
+                "birth_date": "2005-02-11",
+                "email": "avery.quill@example.test",
+                "phone": "+1-555-0101",
+            }
+        ]
+    }
+    again = collect(base, retrieved_at=T2, server=Recorded({CLASS: (200, exposed)}))
+
+    assert dispositions(again.report)["college-class-2024"] == "malformed"
+    assert member_view(again.out) == BASE_MEMBERS
+    assert leaks(output_files(again.out)) == {}
+    assert leaks(output_files(again.snapshots)) == {}
+    hashes = {source["id"]: source["hash"] for source in again.report.sources}
+    record = {r["hash"]: r for r in load_records(again.snapshots)}[hashes["college-class-2024"]]
+    assert record["response"] is None
+    assert record["value"]["raw_sha256"] == served_sha256(exposed)
+
+
+def test_default_client_keeps_no_full_bodies(tmp_path, monkeypatch):
+    # The default client, offline: every httpx client built without a transport gets the
+    # recordings. One source, so the default throttle never waits.
+    server = Recorded()
+    real_init = httpx.Client.__init__
+
+    def offline(self, *args, **kwargs):
+        if kwargs.get("transport") is None:
+            kwargs["transport"] = httpx.MockTransport(server)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "__init__", offline)
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    for name in ("FANTASYGOLF_DB", "FANTASYGOLF_CACHE", "FANTASYGOLF_REPORTS"):
+        monkeypatch.setenv(name, str(tmp_path / "env" / name.lower()))
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    manifest["sources"] = [s for s in manifest["sources"] if s["id"] == "college-class-2024"]
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    report = collect_cohorts(path, tmp_path / "snapshots", tmp_path / "out", retrieved_at=T1)
+
+    assert server.requested == [CLASS]
+    assert dispositions(report) == {"college-class-2024": "acquired"}
+    assert member_view(tmp_path / "out") == {
+        ("college-2024", f"ncaa:{n}"): ("unlinked", None) for n in range(1001, 1006)
+    }
+    (record,) = load_records(tmp_path / "snapshots")
+    assert record["value"]["raw_sha256"] == served_sha256(recorded_body(CLASS))
+    # No raw cache of the full body under the snapshot root, nor anywhere else the run wrote.
+    assert leaks(output_files(tmp_path)) == {}
+
+
+def test_redated_roster_keeps_membership_known_at_as_of(tmp_path):
+    base = tmp_path / "backfill"
+    # The class roster updated in place: now dated after the cutoff, with one more player.
+    redated = body("bodies/college_class_2024.json")
+    redated["known_on"] = "2025-08-15"
+    redated["players"].append({"id": "ncaa:1008", "name": "Rowan Pell", "team": "North Ridge"})
+    no_gaps = {"college-2024": [], "amateur-2024": [], "feeder-2025": []}
+
+    # The feeder entry list is down on the first run: that cohort has no members yet and says so.
+    first = collect(base, retrieved_at=T1, server=Recorded({FEEDER_ENTRIES: (404, {})}))
+
+    assert dispositions(first.report) == {**BASE_DISPOSITIONS, "feeder-entries-2025": "unavailable"}
+    assert member_view(first.out) == {
+        key: value for key, value in BASE_MEMBERS.items() if key[0] != "feeder-2025"
+    }
+    assert first.report.cohorts["feeder-2025"]["members"] == 0
+    gaps = {c: row["entry_sources_without_evidence"] for c, row in first.report.cohorts.items()}
+    assert gaps == {**no_gaps, "feeder-2025": ["feeder-entries-2025"]}
+
+    # The re-dated roster is acquired, but the 2025-06-30 view keeps the roster known then.
+    second = collect(base, retrieved_at=T2, server=Recorded({CLASS: (200, redated)}))
+
+    assert dispositions(second.report) == BASE_DISPOSITIONS
+    assert member_view(second.out) == BASE_MEMBERS
+    assert counts(second.report)["college-2024"] == settled(BASE_COUNTS)["college-2024"]
+    gaps = {c: row["entry_sources_without_evidence"] for c, row in second.report.cohorts.items()}
+    assert gaps == no_gaps
+
+    # A malformed refetch changes nothing either.
+    third = collect(base, retrieved_at=T3, server=Recorded({CLASS: (200, {"roster": "updating"})}))
+
+    assert dispositions(third.report) == {**BASE_DISPOSITIONS, "college-class-2024": "malformed"}
+    assert member_view(third.out) == BASE_MEMBERS
+    assert counts(third.report) == settled(BASE_COUNTS)
+
+    # Control: with the cutoff past its date, the re-dated roster and its new player are the view.
+    moved = collect(
+        base, retrieved_at=T4, as_of="2025-12-31", server=Recorded({CLASS: (200, redated)})
+    )
+
+    assert member_view(moved.out) == {
+        **BASE_MEMBERS,
+        ("college-2024", "ncaa:1008"): ("unlinked", None),
+    }
+    college = counts(moved.report)["college-2024"]
+    assert (college["members"], college["unlinked"], college["new_players"]) == (6, 3, 1)
+
+
+def test_feeder_results_are_acquired_from_pgatour_graphql(tmp_path):
+    server = Recorded({MASTERS_ROSTER: (200, ROSTER_BODY)})
+    run = collect(
+        tmp_path / "closing-day", server=server, sources=PAST_MANIFEST_SOURCES, as_of="2024-04-14"
+    )
+
+    # One POST per source, built from the registry: the recorded GraphQL document and variables.
+    want = [
+        {
+            "url": GRAPHQL_URL,
+            "body": {
+                "operationName": "TournamentPastResults",
+                "query": ENDPOINTS["event_results"].query,
+                "variables": {
+                    "tournamentPastResultsId": fields["tournament_id"],
+                    "year": fields["year"],
+                },
+            },
+        }
+        for fields, _ in PAST_SOURCES.values()
+    ]
+    assert sorted(run.server.posted, key=canonical) == sorted(want, key=canonical)
+    assert dispositions(run.report) == PAST_DISPOSITIONS
+    # A kind with no adapter is reported, never fetched.
+    assert UNSUPPORTED_URL not in run.server.requested
+    entry = {s["id"]: s for s in run.report.sources}["college-results-site"]
+    assert (entry["status"], entry["hash"]) == (None, None)
+    written = json.loads((run.out / "coverage.json").read_text(encoding="utf-8"))
+    assert [(s["id"], s["disposition"]) for s in written["sources"]] == [
+        (s["id"], s["disposition"]) for s in run.report.sources
+    ]
+
+    # Every listed round of every player, dated the closing day; a team event adds none.
+    rounds = past_rounds("masters-1995") | past_rounds("genesis-2023") | past_rounds("masters-2024")
+    assert round_view(run.out) == rounds
+    per_event = {}
+    for row in rounds:
+        per_event[row[2]] = per_event.get(row[2], 0) + 1
+    # Players times rounds listed: 1995 47x4, 38x2, 1x1; 2023 68x4, 60x2, 1x1; 2024 60x4, 29x2.
+    assert per_event == {"R1995014": 265, "R2023007": 393, "R2024014": 298}
+    crenshaw = {
+        ("pgatour:01235", "major", "R1995014", n, None, "1995-04-09", score, "observed")
+        for n, score in enumerate((70, 67, 69, 68), start=1)
+    }
+    assert crenshaw <= rounds
+    # Doug Ford withdrew after round 1: one row, nothing invented for rounds 2 to 4.
+    assert {row for row in rounds if row[0] == "pgatour:01359"} == {
+        ("pgatour:01359", "major", "R1995014", 1, None, "1995-04-09", 88, "observed")
+    }
+
+    # Each row names its own source's snapshot, which holds a minimized response and the hash of
+    # the payload as served.
+    hashes = {s["id"]: s["hash"] for s in run.report.sources}
+    evidence: dict[str, set] = {}
+    for row in load_rows(run.out / "rounds.json"):
+        evidence.setdefault(row["event_id"], set()).add(row["source_hash"])
+    assert evidence == {event: {hashes[name]} for name, event in PAST_EVENTS.items()}
+    stored = {record["hash"]: record for record in load_records(run.snapshots)}
+    for name, (_, file) in PAST_SOURCES.items():
+        record = stored[hashes[name]]
+        assert record["value"]["raw_sha256"] == served_sha256(past_results(file)), name
+        assert json_keys(record) & UNNEEDED_PAST_RESULTS_FIELDS == set(), name
+
+    # The amateurs' rounds count for their cohort; the team-only entrant has none, none missing.
+    assert cohort_rounds(run.report, "masters-amateurs-2024") == (3, 2, 6, 0)
+
+    # The day before the closing day, that event's rounds are out of the view.
+    early = collect(
+        tmp_path / "eve",
+        server=Recorded({MASTERS_ROSTER: (200, ROSTER_BODY)}),
+        sources=PAST_MANIFEST_SOURCES,
+        as_of="2024-04-13",
+    )
+
+    assert round_view(early.out) == past_rounds("masters-1995") | past_rounds("genesis-2023")
+    assert cohort_rounds(early.report, "masters-amateurs-2024") == (3, 0, 0, 0)
+
+
+def test_pgatour_rounds_without_a_score_stay_missing(tmp_path):
+    masters = past_results("2024_masters_tournament.json")
+    players = {e["id"]: e for e in masters["data"]["tournamentPastResults"]["players"]}
+    players["56513"]["rounds"][1]["score"] = "-"
+    players["63807"]["rounds"][2]["score"] = "0"
+    broken = {"data": {"tournamentPastResults": {"id": "R2023007", "players": "pending"}}}
+    server = Recorded(
+        {MASTERS_ROSTER: (200, ROSTER_BODY)},
+        past_results={("R2024014", 20240): (200, masters), ("R2023007", 20230): (200, broken)},
+    )
+    run = collect(
+        tmp_path / "backfill", server=server, sources=PAST_MANIFEST_SOURCES, as_of="2024-06-30"
+    )
+
+    assert dispositions(run.report) == {**PAST_DISPOSITIONS, "genesis-2023": "malformed"}
+    recorded = past_rounds("masters-2024")
+    stubbs = ("pgatour:56513", "major", "R2024014", 2, None, "2024-04-14")
+    shipley = ("pgatour:63807", "major", "R2024014", 3, None, "2024-04-14")
+    assert {stubbs + (76, "observed"), shipley + (80, "observed")} <= recorded
+    rescored = recorded - {stubbs + (76, "observed"), shipley + (80, "observed")}
+    rescored |= {stubbs + (None, "unavailable"), shipley + (None, "unavailable")}
+    # Missing, never zero and never dropped; the malformed event contributes nothing.
+    assert round_view(run.out) == past_rounds("masters-1995") | rescored
+    assert cohort_rounds(run.report, "masters-amateurs-2024") == (3, 2, 4, 2)
+
+    hashes = {s["id"]: s["hash"] for s in run.report.sources}
+    stored = {record["hash"]: record for record in load_records(run.snapshots)}
+    assert stored[hashes["masters-2024"]]["value"]["raw_sha256"] == served_sha256(masters)
+    assert stored[hashes["genesis-2023"]]["response"] is None
+    assert stored[hashes["genesis-2023"]]["value"]["raw_sha256"] == served_sha256(broken)

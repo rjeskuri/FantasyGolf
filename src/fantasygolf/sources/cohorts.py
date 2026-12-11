@@ -1,35 +1,73 @@
 """Complete amateur, college and feeder cohorts: acquisition, identity and player coverage.
 
 `collect_cohorts` fetches every source a manifest lists, stores each retrieval in the snapshot
-store (`snapshots.capture`) and writes the cohort view as of the manifest's `as_of` cutoff to
-`members.json`, `rounds.json` and `coverage.json`. docs/data-source.md describes the manifest and
-payloads, docs/design.md the view.
+store (`snapshots.capture`) minimized to the fields its parser reads, and writes the cohort view
+as of the manifest's `as_of` cutoff to `members.json`, `rounds.json` and `coverage.json`.
+docs/data-source.md describes the manifest and payloads, docs/design.md the view.
 
 Membership comes only from dated entry lists, never from later professional outcomes; a missing
 score stays missing, never zero; a failed or malformed fetch never erases evidence an earlier run
-stored. Only minimal identity fields (IDs, name, link) reach the outputs.
+stored. Only minimal identity fields (IDs, name, link) reach the snapshots and the outputs.
 """
 
+import hashlib
 import json
 import os
 import tempfile
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from functools import partial
 from pathlib import Path
 
 from fantasygolf.fetch import FetchError, PoliteClient, RawCache
+from fantasygolf.sources.pgatour.endpoints import ENDPOINTS
 from fantasygolf.sources.snapshots import capture, load_records, select_as_of
 
-KINDS = ("entries", "rounds", "identity", "earnings")
+PAST_RESULTS = "pgatour_past_results"
+# The fields each kind's parser reads; a stored response keeps these and nothing else. A dict is
+# an object's fields, a one-item list a list of that shape, None a scalar.
+SHAPES = {
+    "entries": {"known_on": None, "players": [{"id": None, "name": None}]},
+    "rounds": {
+        "event": {"id": None, "name": None, "course": None},
+        "players": [{"id": None, "rounds": [{"round": None, "date": None, "score": None}]}],
+    },
+    "identity": {
+        "links": [{"source_player_id": None, "pgatour_id": None, "status": None, "known_on": None}]
+    },
+    "earnings": {"season": None, "players": [{"pgatour_id": None, "earnings": None}]},
+    PAST_RESULTS: {
+        "data": {
+            "tournamentPastResults": {
+                "id": None,
+                "players": [{"player": {"id": None}, "rounds": [{"score": None}]}],
+            }
+        }
+    },
+}
+ROUND_KINDS = ("rounds", PAST_RESULTS)
 LINK_STATUSES = ("confirmed", "candidate")
 # A score counts only inside this range; anything else (null, "WD", 0) is missing, never zero.
 MIN_SCORE, MAX_SCORE = 45, 110
-PARSER_VERSION = "cohorts/1"
+PARSER_VERSION = "cohorts/2"
 
 
 class _Malformed(ValueError):
     """A payload (or manifest) that does not parse for its kind."""
+
+
+class _NoBodies(RawCache):
+    """A raw cache that keeps nothing: the default client stores no full body anywhere, and every
+    run asks the server again."""
+
+    def __init__(self) -> None:
+        super().__init__(Path(os.devnull))
+
+    def get(self, source, key, request=None):
+        return None
+
+    def put(self, source, key, request, status, body):
+        return None
 
 
 @dataclass(frozen=True)
@@ -55,18 +93,23 @@ def collect_cohorts(
     if datetime.fromisoformat(retrieved_at).tzinfo is None:
         raise ValueError(f"retrieved_at needs an offset: {retrieved_at!r}")
     sources = manifest["sources"]
-    if client is None:
-        # Every run asks the server again, so each snapshot is a retrieval made at retrieved_at.
-        with PoliteClient("cohorts", RawCache(snapshot_root / "raw")) as own:
-            fetch = partial(own.get_json, refresh=True)
-            acquired = [_acquire(s, fetch, snapshot_root, retrieved_at) for s in sources]
-    else:
-        acquired = [_acquire(s, client.get_json, snapshot_root, retrieved_at) for s in sources]
-    evidence = _evidence(sources, snapshot_root, retrieved_at)
+    as_of = manifest["as_of"]
+    with ExitStack() as stack:
+        if client is None:
+            plain = stack.enter_context(PoliteClient("cohorts", _NoBodies()))
+            pgatour = None
+            if any(source["kind"] == PAST_RESULTS for source in sources):
+                pgatour = stack.enter_context(
+                    PoliteClient("cohorts-pgatour", _NoBodies(), headers=_pgatour_headers())
+                )
+        else:
+            plain = pgatour = client
+        fetch = _fetcher(plain, pgatour)
+        acquired = [_acquire(source, fetch, snapshot_root, retrieved_at) for source in sources]
+    evidence, observed_sources = _evidence(sources, snapshot_root, retrieved_at, as_of)
     for entry in acquired:
         entry["evidence_hash"] = evidence[entry["id"]][0] if entry["id"] in evidence else None
 
-    as_of = manifest["as_of"]
     members = _members(sources, evidence, as_of)
     rounds = _rounds(sources, evidence, as_of)
     by_player: dict[str, list[dict]] = {}
@@ -104,11 +147,14 @@ def collect_cohorts(
                 m["link_state"] == "linked" and m["pgatour_id"] in manifest["extreme_rookies"]
                 for m in rows
             ),
-            # Entry sources of this cohort with no evidence at all: its membership is incomplete.
+            # Entry sources of this cohort never observed at all: its membership is incomplete.
+            # One observed only with a roster dated after `as_of` has evidence, not yet known.
             "entry_sources_without_evidence": [
                 s["id"]
                 for s in sources
-                if s["kind"] == "entries" and s["cohort"] == cohort and s["id"] not in evidence
+                if s["kind"] == "entries"
+                and s["cohort"] == cohort
+                and s["id"] not in observed_sources
             ],
         }
 
@@ -123,16 +169,48 @@ def collect_cohorts(
     return report
 
 
+def _pgatour_headers() -> dict:
+    """The pgatour.com API headers (docs/data-source.md); the key comes from the environment."""
+    key = os.environ.get("PGATOUR_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError(f"{PAST_RESULTS} sources need PGATOUR_API_KEY (see .env.example)")
+    return {"x-api-key": key, "x-pgat-platform": "web"}
+
+
+def _fetcher(plain, pgatour):
+    """Send a source's request: GETs through `plain`, pgatour.com POSTs through `pgatour`."""
+
+    def fetch(request: dict) -> dict:
+        if request["method"] == "POST":
+            return pgatour.post_json(request["url"], request["body"])
+        return plain.get_json(request["url"])
+
+    return fetch
+
+
 def _acquire(source: dict, fetch, root: Path, retrieved_at: str) -> dict:
     """Fetch one source and store the retrieval as a snapshot; return its acquisition entry.
 
-    An acquired payload is stored `observed`; a failed fetch (no body) and a malformed payload
-    (stored as received) are stored `unavailable`, which never displaces earlier evidence.
+    An acquired payload is stored `observed`, minimized to the fields its parser reads; a failed
+    fetch and a malformed payload are stored `unavailable` with no body, which never displaces
+    earlier evidence. A kind with no adapter is reported `unsupported` and never fetched.
     """
+    entry = {
+        "id": source["id"],
+        "kind": source["kind"],
+        "url": source.get("url"),
+        "disposition": "unsupported",
+        "status": None,
+        "hash": None,
+        "retrieved_at": retrieved_at,
+    }
+    if source["kind"] not in SHAPES:
+        return entry
+    request = _request(source)
     record = {
         "key": _key(source),
-        "source_url": source["url"],
-        "request": {"method": "GET", "url": source["url"]},
+        "source_url": request["url"],
+        "request": request,
         "response": None,
         "value": None,
         "state": "unavailable",
@@ -143,66 +221,82 @@ def _acquire(source: dict, fetch, root: Path, retrieved_at: str) -> dict:
         "effective_to": None,
         "parser_version": PARSER_VERSION,
     }
-    status = None
     try:
-        payload = fetch(source["url"])
+        payload = fetch(request)
     except FetchError as error:
-        disposition, status = "unavailable", error.status
-        record["value"] = {"disposition": disposition, "status": status, "detail": str(error)}
+        entry["disposition"], entry["status"] = "unavailable", error.status
+        record["value"] = {
+            "disposition": "unavailable",
+            "status": error.status,
+            "detail": str(error),
+        }
     else:
-        record["response"] = payload
+        minimal = _minimal(payload, SHAPES[source["kind"]])
+        record["value"] = {"raw_sha256": _raw_sha256(payload)}
         try:
-            record["value"] = _parse(source["kind"], payload)
+            _parse(source, minimal)
         except _Malformed as error:
-            disposition = "malformed"
-            record["value"] = {"disposition": disposition, "detail": str(error)}
+            entry["disposition"] = "malformed"
+            record["value"].update(disposition="malformed", detail=str(error))
         else:
-            disposition = "acquired"
-            record["state"] = "observed"
-    return {
-        "id": source["id"],
-        "kind": source["kind"],
-        "url": source["url"],
-        "disposition": disposition,
-        "status": status,
-        "hash": capture(root, record),
-        "retrieved_at": retrieved_at,
-    }
+            entry["disposition"] = "acquired"
+            record["value"]["disposition"] = "acquired"
+            record["response"], record["state"] = minimal, "observed"
+    entry["url"] = request["url"]
+    entry["hash"] = capture(root, record)
+    return entry
 
 
-def _evidence(sources: list[dict], root: Path, retrieved_at: str) -> dict[str, tuple[str, dict]]:
-    """Per source id, the latest observed snapshot known at `retrieved_at`: (hash, parsed)."""
-    keys = {_key(source) for source in sources}
-    records = [record for record in load_records(root) if record["key"] in keys]
-    by_hash = {record["hash"]: record for record in records}
-    selected = select_as_of(records, retrieved_at)
-    chosen = {
-        row["key"]: row["hash"] for row in selected.to_dict("records") if row["state"] == "observed"
-    }
-    evidence = {}
+def _evidence(
+    sources: list[dict], root: Path, retrieved_at: str, as_of: str
+) -> tuple[dict[str, tuple[str, dict]], set[str]]:
+    """Per source id, the snapshot the view reads as (hash, parsed); and the ids of the sources
+    with any observed snapshot known at `retrieved_at`.
+
+    The view reads a source's latest observed snapshot known at `retrieved_at` that parses; for an
+    entries source, the latest whose roster is dated on or before `as_of`, so a roster re-dated
+    after the cutoff never erases the membership an earlier snapshot showed.
+    """
+    by_key: dict[str, list[dict]] = {}
+    for record in load_records(root):
+        by_key.setdefault(record["key"], []).append(record)
+    evidence, observed = {}, set()
     for source in sources:
-        digest = chosen.get(_key(source))
-        if digest is None:
+        if source["kind"] not in SHAPES:
             continue
-        try:
-            evidence[source["id"]] = (
-                digest,
-                _parse(source["kind"], by_hash[digest]["response"]),
-            )
-        except _Malformed:
-            continue  # stored under an earlier parser that read it differently: no evidence
-    return evidence
+        parsed, candidates = {}, []
+        for record in by_key.get(_key(source), []):
+            if record["state"] != "observed":
+                continue
+            try:
+                parsed[record["hash"]] = _parse(source, record["response"])
+            except _Malformed:
+                continue  # stored under an earlier parser that read it differently: no evidence
+            candidates.append(record)
+        if _latest(candidates, retrieved_at) is None:
+            continue
+        observed.add(source["id"])
+        if source["kind"] == "entries":
+            candidates = [r for r in candidates if parsed[r["hash"]]["known_on"] <= as_of]
+        digest = _latest(candidates, retrieved_at)
+        if digest is not None:
+            evidence[source["id"]] = (digest, parsed[digest])
+    return evidence, observed
+
+
+def _latest(records: list[dict], retrieved_at: str) -> str | None:
+    """The hash of the snapshot `select_as_of` picks among observed records of one key."""
+    rows = select_as_of(records, retrieved_at).to_dict("records")
+    return rows[0]["hash"] if rows and rows[0]["state"] == "observed" else None
 
 
 def _members(sources: list[dict], evidence: dict, as_of: str) -> list[dict]:
-    """One row per cohort member known on or before `as_of`, with its identity link state."""
+    """One row per cohort member the entries evidence lists, with its identity link state."""
     members: dict[tuple[str, str], dict] = {}
     for source in sources:
         if source["kind"] != "entries" or source["id"] not in evidence:
             continue
         parsed = evidence[source["id"]][1]
-        if parsed["known_on"] > as_of:
-            continue
         for player in parsed["players"]:
             key = (source["cohort"], player["id"])
             if key in members and members[key]["known_on"] <= parsed["known_on"]:
@@ -226,11 +320,15 @@ def _members(sources: list[dict], evidence: dict, as_of: str) -> list[dict]:
     rows = []
     for key in sorted(members):
         member = members[key]
-        links = confirmed.get(member["source_player_id"], set())
+        player_id = member["source_player_id"]
+        links = confirmed.get(player_id, set())
         if len(links) == 1:
             state, pgatour_id = "linked", next(iter(links))
-        elif links or member["source_player_id"] in candidates:
+        elif links or player_id in candidates:
             state, pgatour_id = "ambiguous", None
+        elif player_id.startswith("pgatour:"):
+            # Listed by its PGA TOUR ID: the source is pgatour.com itself.
+            state, pgatour_id = "linked", player_id
         else:
             state, pgatour_id = "unlinked", None
         rows.append({**member, "link_state": state, "pgatour_id": pgatour_id})
@@ -241,7 +339,7 @@ def _rounds(sources: list[dict], evidence: dict, as_of: str) -> list[dict]:
     """One row per player, event and round dated on or before `as_of`, members or not."""
     rows: dict[tuple, dict] = {}
     for source in sources:
-        if source["kind"] != "rounds" or source["id"] not in evidence:
+        if source["kind"] not in ROUND_KINDS or source["id"] not in evidence:
             continue
         digest, parsed = evidence[source["id"]]
         event = parsed["event"]
@@ -278,8 +376,42 @@ def _previous(root: Path) -> tuple[set[tuple], set[tuple]]:
     return members, rounds
 
 
-def _parse(kind: str, payload) -> dict:
-    """The minimal fields a payload of `kind` holds; raises _Malformed when it does not parse."""
+def _request(source: dict) -> dict:
+    """The one request that fetches a source of a supported kind."""
+    if source["kind"] == PAST_RESULTS:
+        endpoint = ENDPOINTS["event_results"]
+        variables = {"tournamentPastResultsId": source["tournament_id"], "year": source["year"]}
+        body = {
+            "operationName": "TournamentPastResults",
+            "query": endpoint.query,
+            "variables": variables,
+        }
+        return {"method": endpoint.method, "url": endpoint.url, "body": body}
+    return {"method": "GET", "url": source["url"]}
+
+
+def _minimal(value, shape):
+    """`value` cut down to `shape` (see SHAPES): an object keeps only the shape's fields, a list
+    maps its items, and anything else survives only as a scalar, so nothing unnamed is stored."""
+    if isinstance(shape, dict) and isinstance(value, dict):
+        return {
+            name: _minimal(value[name], inner) for name, inner in shape.items() if name in value
+        }
+    if isinstance(shape, list) and isinstance(value, list):
+        return [_minimal(item, shape[0]) for item in value]
+    return value if value is None or isinstance(value, str | int | float) else None
+
+
+def _raw_sha256(payload) -> str:
+    """sha256 of the payload as served, in canonical JSON (sorted keys, no spaces, UTF-8)."""
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _parse(source: dict, payload) -> dict:
+    """The minimal fields a payload of the source's kind holds; raises _Malformed when it does
+    not parse. Rounds and past results parse to the same `{"event", "rounds"}` form."""
+    kind = source["kind"]
     data = _mapping(payload, "payload")
     if kind == "entries":
         return {
@@ -299,22 +431,29 @@ def _parse(kind: str, payload) -> dict:
                 number = item.get("round")
                 if type(number) is not int or number < 1:
                     raise _Malformed(f"{where}.round: not a positive integer")
-                score = _score(item.get("score"))
-                rounds.append(
-                    {
-                        "player": player_id,
-                        "round": number,
-                        "date": _iso_date(item.get("date"), f"{where}.date"),
-                        "score": score,
-                        "state": "unavailable" if score is None else "observed",
-                    }
-                )
+                date_text = _iso_date(item.get("date"), f"{where}.date")
+                rounds.append(_round(player_id, number, date_text, item.get("score")))
         return {
             "event": {
                 "id": _id(event.get("id"), "event.id"),
                 "name": _text(event.get("name")),
                 "course": _text(event.get("course")),
             },
+            "rounds": rounds,
+        }
+    if kind == PAST_RESULTS:
+        where = "data.tournamentPastResults"
+        results = _mapping(_mapping(data.get("data"), "data").get("tournamentPastResults"), where)
+        rounds = []
+        # Team events list `teams` and leave `players` empty: no individual rounds.
+        for i, entry in enumerate(_mappings(results.get("players"), f"{where}.players")):
+            player = _mapping(entry.get("player"), f"{where}.players[{i}].player")
+            player_id = "pgatour:" + _id(player.get("id"), f"{where}.players[{i}].player.id")
+            listed = _mappings(entry.get("rounds"), f"{where}.players[{i}].rounds")
+            for number, item in enumerate(listed, start=1):
+                rounds.append(_round(player_id, number, source["known_on"], item.get("score")))
+        return {
+            "event": {"id": _id(results.get("id"), f"{where}.id"), "name": None, "course": None},
             "rounds": rounds,
         }
     if kind == "identity":
@@ -345,6 +484,13 @@ def _parse(kind: str, payload) -> dict:
     raise _Malformed(f"unknown kind {kind!r}")
 
 
+def _round(player_id: str, number: int, day: str, score) -> dict:
+    """One parsed round; a score outside the valid range is missing, `unavailable`."""
+    value = _score(score)
+    state = "unavailable" if value is None else "observed"
+    return {"player": player_id, "round": number, "date": day, "score": value, "state": state}
+
+
 def _score(value) -> int | None:
     """An integer score from 45 to 110 (a numeric string counts), or None: missing."""
     if isinstance(value, str):
@@ -367,11 +513,25 @@ def _read_manifest(path: Path) -> dict:
     sources = []
     for i, source in enumerate(_mappings(manifest.get("sources"), "sources")):
         where = f"{path}: sources[{i}]"
-        if source.get("kind") not in KINDS:
-            raise ValueError(f"{where}: kind must be one of {list(KINDS)}")
-        for name in ("id", "url") + (("cohort",) if source["kind"] == "entries" else ()):
+        kind = source.get("kind")
+        if not isinstance(kind, str) or not kind:
+            raise ValueError(f"{where}: needs a kind")
+        if kind == PAST_RESULTS:
+            required = ("id", "tournament_id")
+        elif kind in SHAPES:
+            required = ("id", "url") + (("cohort",) if kind == "entries" else ())
+        else:
+            required = ("id",)  # no adapter: reported `unsupported`, never fetched
+        for name in required:
             if not isinstance(source.get(name), str) or not source[name]:
                 raise ValueError(f"{where}: needs a {name}")
+        if kind == PAST_RESULTS:
+            if type(source.get("year")) is not int:
+                raise ValueError(f"{where}: year must be the API's integer season, e.g. 20240")
+            try:
+                source = {**source, "known_on": _iso_date(source.get("known_on"), "known_on")}
+            except _Malformed as error:
+                raise ValueError(f"{where}: known_on must be an ISO date") from error
         sources.append(source)
     ids = [source["id"] for source in sources]
     if len(ids) != len(set(ids)):
@@ -384,6 +544,8 @@ def _read_manifest(path: Path) -> dict:
 
 
 def _key(source: dict) -> str:
+    if source["kind"] == PAST_RESULTS:
+        return f"cohorts/{PAST_RESULTS}/{source['tournament_id']}/{source['year']}"
     return f"cohorts/{source['kind']}/{source['url']}"
 
 
