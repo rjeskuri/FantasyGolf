@@ -69,6 +69,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+
 from fantasygolf.event_scoring import EventRules, audit_payouts, purse_as_of, settle_event
 
 FIXTURE = Path(__file__).parent / "fixtures" / "scoring" / "payouts.json"
