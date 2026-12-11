@@ -1,0 +1,34 @@
+{
+  "links": [
+    {
+      "source_player_id": "ncaa:1001",
+      "pgatour_id": "pgatour:90001",
+      "status": "confirmed",
+      "known_on": "2025-02-01"
+    },
+    {
+      "source_player_id": "ncaa:1002",
+      "pgatour_id": "pgatour:90002",
+      "status": "confirmed",
+      "known_on": "2025-06-30"
+    },
+    {
+      "source_player_id": "ncaa:1003",
+      "pgatour_id": "pgatour:90003",
+      "status": "candidate",
+      "known_on": "2025-04-01"
+    },
+    {
+      "source_player_id": "usga:2001",
+      "pgatour_id": "pgatour:90011",
+      "status": "confirmed",
+      "known_on": "2025-01-15"
+    },
+    {
+      "source_player_id": "kft:3001",
+      "pgatour_id": "pgatour:90031",
+      "status": "confirmed",
+      "known_on": "2025-01-10"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "links": [
+    {
+      "source_player_id": "ncaa:1003",
+      "pgatour_id": "pgatour:90003",
+      "status": "confirmed",
+      "known_on": "2025-09-01"
+    },
+    {
+      "source_player_id": "ncaa:1004",
+      "pgatour_id": "pgatour:90004",
+      "status": "confirmed",
+      "known_on": "2025-07-01"
+    },
+    {
+      "source_player_id": "kft:3002",
+      "pgatour_id": "pgatour:90032",
+      "status": "confirmed",
+      "known_on": "2025-07-01"
+    }
+  ]
+}

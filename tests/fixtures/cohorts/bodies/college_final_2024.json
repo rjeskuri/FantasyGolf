@@ -1,0 +1,29 @@
+{
+  "event": {"id": "cr-2024-b", "name": "Synthetic Conference Final", "course": "Willow Bend"},
+  "players": [
+    {
+      "id": "ncaa:1001",
+      "name": "Avery Quill",
+      "rounds": [
+        {"round": 1, "date": "2024-04-20", "score": 70},
+        {"round": 2, "date": "2024-04-21", "score": 72}
+      ]
+    },
+    {
+      "id": "ncaa:1005",
+      "name": "Emery Lund",
+      "rounds": [
+        {"round": 1, "date": "2024-04-20", "score": 77},
+        {"round": 2, "date": "2024-04-21", "score": null}
+      ]
+    },
+    {
+      "id": "ncaa:1006",
+      "name": "Flynn Garber",
+      "rounds": [
+        {"round": 1, "date": "2024-04-20", "score": 73},
+        {"round": 2, "date": "2024-04-21", "score": 71}
+      ]
+    }
+  ]
+}
