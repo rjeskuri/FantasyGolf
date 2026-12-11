@@ -218,9 +218,18 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
     return summary
 
 
+def analysis_of(manifest: Path) -> str | None:
+    """The analysis a backtest manifest selects with its top-level `analysis` key; None for a
+    run spec or a list of them (a run spec never has that key)."""
+    data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+    return data.get("analysis") if isinstance(data, dict) and "analysis" in data else None
+
+
 def _specs(path: Path) -> list:
     """The run specs in the file `path`: one spec or a non-empty list."""
     specs = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(specs, dict) and "analysis" in specs:
+        raise ValueError(f"{path} selects the {specs['analysis']!r} analysis, not run specs")
     specs = specs if isinstance(specs, list) else [specs]
     if not specs:
         raise ValueError(f"{path} holds no run spec")

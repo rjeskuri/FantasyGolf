@@ -1585,3 +1585,109 @@ The report:
 - Two rows routed through one start share its simulated result; `p_route` defaults to 1.
 - The evaluation's season rows are `preseason`, the participation forecasts being made at the
   cutoff; the `capped` rule is `cap_week` itself, imported rather than restated.
+
+## Fixed-team replay (`fantasygolf.league_replay`)
+
+A fixed-team replay scores a frozen team (a registered run's picks, or an anonymous roster) under
+an explicit, versioned rule set, and checks it against observed league totals without fitting
+the replay to them. Missing evidence gives coverage gaps and bounds, never invented totals or
+ranks. The functions are pure; `fantasygolf backtest` runs them on registered runs.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `ReplayRules(version, basis, calendar, weights, missed_cut=None)` | A rule set: `basis` `historical` or `harmonized` (anything else raises ValueError), `calendar` event_id -> (phase `regular` \| `playoff`, event_class), `weights` KFGL points per eligible dollar by class (finite, >= 0; every calendar class needs one), `missed_cut` as `EventRules`. |
+| `FixedTeam(team_id, evidence, slots)` | An anonymous `team_id`, its `evidence` label (`real` \| `proxy`) and `slots` (slot -> player_id). |
+| `ReplayCoverage(opponents=None, field_size=None)` | The historical field: `opponents` (`team_id`, `phase`, `points`, NaN unknown) and how many opponent teams it has. |
+| `replay_fixed_team(team, event_outcomes, *, rules, coverage) -> ReplayResult` | The team's points per phase, coverage per calendar event and, when justified, its rank. |
+| `compare_replays(results) -> DataFrame` | Per phase and ordered pair of teams with the same `evidence`, `basis`, `rule_version` and `scope`: `team_id`, `versus`, `evidence`, `basis`, `rule_version`, `phase`, `diff` (points - versus points). |
+| `reconcile_envelope(result, observed: ObservedEnvelope) -> Reconciliation` | Checks a replay against an observed phase total and names every exception. |
+| `replay_runs(manifest, output_dir, report, *, offline)` | The `fixed_team_replay` analysis of `fantasygolf backtest` (below). |
+
+### Scoring: `replay_fixed_team`
+
+- `event_outcomes`: `event_id`, `player_id`, `kind` (`position` | `missed_cut` | `bonus`),
+  `official_usd` (NaN: unknown).
+- The same slots play both phases. A slot earns its player's eligible money at each calendar
+  event x the weight of the event's class, into the event's phase. Bonuses and events off the
+  calendar earn nothing; missed-cut money is eligible, ineligible, or (no rule, `None`) unknown
+  when paid. A rostered player without a row at an event with rows did not earn there.
+- `ReplayResult`: `team_id`, `evidence`, `basis`, `rule_version`, `scope` (always `weighted`:
+  the weighted league total over the calendar), `totals` (one row per calendar phase: `phase`,
+  `points`, `points_lo`, `points_hi`, `complete`, `rank`, `rank_reason`), `coverage` (one row per
+  calendar event: `phase`, `event_id`, `available`, `reason`), `slots` (`slot`, `player_id`,
+  `phase`, `points`) and `payments` (the rostered players' rows: `phase`, `event_id`,
+  `player_id`, `points`).
+- Bounds: a calendar event without outcome rows, or a rostered player's unknown payment there,
+  makes the event unavailable and its phase incomplete: `points` NaN, `points_lo` the known
+  points (money and weights are never negative), `points_hi` inf. A slot's points are NaN when
+  its phase lacks an event or its player's payment is unknown.
+- `rank` = 1 + the opponents with strictly more points in the phase, only when the phase is
+  complete, `field_size` is known and `opponents` holds exactly that many distinct teams with
+  known points in that phase. Otherwise `rank` is NaN and `rank_reason` says why (an incomplete
+  total, no opponent records, field size unknown, unknown or missing opponent totals). Regular
+  totals never rank the playoff contest.
+- `compare_replays` never pairs results across evidence labels, rule bases, rule versions or
+  scopes, and never pairs a team with itself: the same team under two labels is two results.
+
+### Reconciliation: `reconcile_envelope`
+
+`ObservedEnvelope(phase, scope, rule_version, window, points_lo, points_hi, payments=None,
+actions_complete=True)`: `scope` is `weighted` (a league total) or `pga_only` (a PGA-only
+subtotal), `window` the observed event_ids and `payments` itemized `event_id`, `player_id`,
+`points`. The `Reconciliation` has `points` (the replay's phase points, never adjusted),
+`within` and `exceptions` (`exception`, `event_id`, `player_id`, `detail`):
+
+| exception | when |
+|---|---|
+| `scope_mismatch` | the envelope's scope is not the replay's `weighted`: a PGA-only subtotal is never compared with a weighted league total, even when the numbers agree |
+| `rule_mismatch` | the envelope was observed under another rule version |
+| `window_mismatch` | an event is in the window but not in the phase's calendar, or the reverse (one row per event) |
+| `actions_missing` | the team's lineup actions are not all recorded, so the observed total may count players the frozen slots do not hold |
+| `unexplained_payment` | an itemized payment the replay values otherwise (to the cent), lacks, or cannot value; or a replay payment the itemization lacks (a missing item is 0) |
+| `outside_envelope` | the replay's bounds `points_lo`..`points_hi` lie outside the envelope |
+
+Assumptions: under a scope or rule mismatch nothing is compared by value (no payment or envelope
+check) and `within` is None, no verdict. Otherwise `within` is False with any exception, None
+when the replay is incomplete but its bounds overlap the envelope, and True only when nothing is
+excepted and the exact points lie in it.
+
+### `fantasygolf backtest` with `fixed_team_replay`
+
+A manifest object `{"analysis": "fixed_team_replay", "rules": [...], "runs": [...]}` selects the
+replay instead of the evaluation; run specs and their hashes are unchanged, so the runs register
+and replay as in Research runs. Each rule object has exactly `version`, `basis`, `calendar`
+(event_id -> `[phase, event_class]`), `weights` and `missed_cut`; versions and run_ids are
+distinct. `--reference` refuses an analysis manifest. For every run, `replay_runs` reads its
+registered `picks.csv` (the frozen team: group -> player_id; a group without a pick has no slot)
+and its season's audited payouts in the input root (`CUT` and `MC` are missed cuts, `DNS` rows are
+dropped) and replays it under every rule set with no opponent records. It writes to `--report`:
+
+- `fixed_team.csv`: `run_id`, `rule_version`, `basis`, `evidence`, `phase`, `group`, `player_id`,
+  `points`, `best` (the highest points among the group's resolved entry-form candidates under
+  the same rules, NaN when one is unknown) and `regret` = best - points.
+- `totals.csv`: `run_id`, `rule_version`, `basis`, `evidence`, `scope` and the `totals` columns.
+- `coverage.csv`: `run_id`, `rule_version`, `phase`, `event_id`, `available`, `reason`.
+
+Running it again reproduces the report byte for byte.
+
+### Output limits
+
+- The replay has no historical field: `rank` is always NaN in the backtest report, and a rank
+  needs every opponent's complete total under the same rules.
+- A playoff calendar event without payouts in the input root leaves the playoff phase incomplete;
+  its points are NaN with a lower bound, never zero.
+- A frozen team plays the same slots all season: no swaps, injuries or lineup actions. An
+  observed total with actions is reconciled with `actions_missing` when they are not recorded.
+- Rosters are anonymous `team_id`s; the replay reads and writes no participant identity.
+
+### Rulings
+
+- A replay is always `weighted`; a `pga_only` envelope is `scope_mismatch` with no verdict.
+- An incomplete phase reports `points_hi` as inf, not NaN: no justified upper bound exists.
+- A replay payment missing from an itemized observation is also an `unexplained_payment`, so a
+  partial itemization cannot reconcile.
+- The backtest replays each run under its own season's payouts only; an event of another season
+  in a rule calendar has no outcome rows and is unavailable.
+- Groups the registered run did not pick are left out of `fixed_team.csv`.
