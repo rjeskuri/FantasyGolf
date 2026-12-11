@@ -272,7 +272,7 @@ Each source:
 - A public source without its file is reported unavailable as `no recorded response at <file>:
   not acquired`.
 - A manifest `disposition` replaces either default, so the report says why in the source's own
-  terms (blocked, not structured, paid).
+  terms (blocked, not attempted, paid).
 
 ### Recorded file format
 
@@ -303,23 +303,37 @@ profile or an OWGR player page. A link is never inferred from a name.
 
 ### Real sources
 
-Checked 2026-12-11 with read-only requests for each site's `robots.txt` only (ten in all),
-under the project's User-Agent. None publishes structured results that can be read politely, so no real
-round has been acquired: `fantasygolf collect-international` reports every source below as
-unavailable with its disposition, and nothing reaches the snapshot store.
+Checked 2026-12-11 in two passes of read-only GET requests under a generic User-Agent
+(`fantasygolf-research/0.1`). The first requested each site's `robots.txt` and nothing else (ten
+requests). The second made seven, about five seconds apart: two to the Wikipedia API, the
+pga.org.au `robots.txt`, and four pages on jgto.org. "Not attempted" below means no results page
+was ever requested, so whether that source can be read is unknown.
 
-| circuit | source | status | disposition |
+One event is recorded: the ISPS HANDA Championship 2024 (25-28 April 2024, co-sanctioned by the
+JGTO and the DP World Tour), from jgto.org's server-rendered leaderboards. The recording,
+`data/raw/international/jgto_2024_isps_handa_championship.json`, holds 155 players and 442 scored
+rounds with JGTO player ids, plus the saved pages and their hashes under
+`data/raw/international/responses/`. Both are ignored, so a clean checkout reports the entry as
+having no recorded response until it is re-recorded. What it leaves out is explicit in the
+coverage report: no per-player round dates are published (round 2 was suspended for darkness and
+finished the next morning), so every date is empty; two withdrawals and one disqualification carry
+no score; the DP World Tour's id for the event is unknown, so `co_sanctioned_with` is empty. It has
+no verified publication date, so a decision sees it only from its retrieval on 2026-12-11. No
+identity-links file exists: no page that names both a JGTO id and a PGA Tour id has been recorded,
+so every round stays unresolved and the report flags JGTO as weakly connected (0 shared players).
+
+| circuit | source | status | what was requested on 2026-12-11, and what was seen |
 |---|---|---|---|
-| DPWT | europeantour.com | blocked | HTTP 403 Access Denied at the CDN for automated requests, even `robots.txt`; not bypassed |
-| HPT | europeantour.com/hotelplanner-tour | blocked | same host as the DP World Tour; not requested separately |
-| ASIA | asiantour.com | client-rendered | `robots.txt` returned the single-page app's shell; no documented results feed known |
-| SUN | sunshinetour.com | client-rendered | as the Asian Tour |
-| AUS | pga.org.au | no feed | `robots.txt` allows general crawlers, sets `Content-Signal: ai-train=no` and disallows AI crawlers; no documented results feed known |
-| JGTO | jgto.org | no feed | site answers (`robots.txt` is 404); results pages not requested |
-| LIV | livgolf.com | crawlers disallowed | `robots.txt` disallows AI and scraping crawlers; nothing requested beyond it |
-| OWGR | owgr.com | linkage only | `robots.txt` allows current pages; event pages give finishing positions and points across tours, not round scores: evidence for identity links |
-| DPWT | en.wikipedia.org | not probed | leaderboards with round scores for leading finishers only: partial, for hand recording |
-| DPWT | DataGolf historical data | paid | needs a paid subscription; never acquired |
+| JGTO | jgto.org | recorded | `robots.txt` was HTTP 404 (first pass); `/en/news/32735`, `/en/tournament/2920`, its `/leaderboard` and `/leaderboard?round=2` were HTTP 200 server-rendered HTML with every player's round scores; other events not attempted |
+| DPWT | europeantour.com | blocked | `robots.txt` only: HTTP 403 Access Denied at the CDN; no results page requested; not bypassed |
+| HPT | europeantour.com/hotelplanner-tour | not attempted | never requested; same host as the DP World Tour |
+| ASIA | asiantour.com | not attempted | the `robots.txt` request returned an HTML app shell; nothing else requested |
+| SUN | sunshinetour.com | not attempted | as the Asian Tour |
+| AUS | pga.org.au | AI agents disallowed | `robots.txt` (re-read) allows all agents but disallows ClaudeBot, Claude-Web and anthropic-ai among other AI crawlers, and sets `Content-Signal: search=yes,ai-train=no,use=reference`; this collection is run by an AI agent, so no results page was requested; a person may record by hand |
+| LIV | livgolf.com | crawlers disallowed | `robots.txt` (first pass, not re-read) disallows AI and scraping crawlers; nothing else requested |
+| OWGR | owgr.com | linkage only | `robots.txt` allows current pages; no page requested; that event pages carry positions and points rather than round scores is prior knowledge, not checked |
+| DPWT | en.wikipedia.org | no event articles | the MediaWiki API found no article for ten 2024 DP World Tour event titles, and a search for 2024 titles mentioning "DP World Tour" and "final round" found only season pages and two majors that pgatour.com covers |
+| DPWT | DataGolf historical data | paid | the round-level API needs a subscription (prior knowledge, not re-checked); a web search lists public past-results pages, not requested |
 
 ### Collecting
 

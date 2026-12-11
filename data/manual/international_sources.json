@@ -1,5 +1,5 @@
 {
-  "description": "Real public sources for international and DP World Tour rounds, checked 2026-12-11 (docs/data-source.md, International results). None is machine-accessible as structured public data, so none has a recorded file yet: each carries its disposition. To acquire an event, record its results in the round format under data/raw/international/, add one public entry per event with 'file' (relative to this manifest) and 'retrieved_at', and run 'fantasygolf collect-international'. Add 'identity_links' once a links file exists.",
+  "description": "Real public sources for international and DP World Tour rounds (docs/data-source.md, International results). On 2026-12-11 one event was recorded by hand from jgto.org: the ISPS HANDA Championship 2024, co-sanctioned by the JGTO and the DP World Tour, into the ignored data/raw/international/. A checkout without that recording reports it as having no recorded response. Every other entry says what was requested and when, and what was seen; 'not attempted' means no results page was ever requested, so whether that source is readable is unknown. To acquire an event, record its results in the round format under data/raw/international/, add one public entry per event with 'file' (relative to this manifest) and 'retrieved_at', and run 'fantasygolf collect-international'. There is no identity-links file yet: no public page naming both a circuit id and a PGA Tour id has been recorded, so nothing is linked; add 'identity_links' once one exists.",
   "min_shared_players": 10,
   "sources": [
     {
@@ -11,7 +11,7 @@
       "retrieved_at": null,
       "status": "blocked",
       "checked_at": "2026-12-11",
-      "disposition": "blocked: automated requests are refused at the CDN (HTTP 403 Access Denied, even for robots.txt, 2026-12-11); not bypassed; no structured public feed"
+      "disposition": "blocked: the only request, for robots.txt on 2026-12-11, got HTTP 403 Access Denied from the CDN; no results page requested; not bypassed. One co-sanctioned DP World Tour event is recorded from jgto.org instead (jgto-2024-isps-handa-championship)"
     },
     {
       "id": "hotelplanner-results",
@@ -20,9 +20,9 @@
       "url": "https://www.europeantour.com/hotelplanner-tour/",
       "file": null,
       "retrieved_at": null,
-      "status": "blocked",
-      "checked_at": "2026-12-11",
-      "disposition": "blocked: served from the same host as the DP World Tour, which refuses automated requests (HTTP 403, 2026-12-11); this path was not requested separately"
+      "status": "not-attempted",
+      "checked_at": null,
+      "disposition": "not attempted: never requested; it is served from europeantour.com, whose robots.txt got HTTP 403 on 2026-12-11"
     },
     {
       "id": "asia-results",
@@ -31,9 +31,9 @@
       "url": "https://www.asiantour.com/",
       "file": null,
       "retrieved_at": null,
-      "status": "client-rendered",
+      "status": "not-attempted",
       "checked_at": "2026-12-11",
-      "disposition": "not structured: the site is a client-rendered single-page app (robots.txt returned the app shell, 2026-12-11); no documented public results feed known; not scraped"
+      "disposition": "not attempted beyond robots.txt: on 2026-12-11 the robots.txt request returned the site's HTML app shell instead of a robots file; no results page or feed was requested, so whether results can be read is unknown"
     },
     {
       "id": "sun-results",
@@ -42,9 +42,9 @@
       "url": "https://sunshinetour.com/",
       "file": null,
       "retrieved_at": null,
-      "status": "client-rendered",
+      "status": "not-attempted",
       "checked_at": "2026-12-11",
-      "disposition": "not structured: robots.txt returned the client-rendered app shell (2026-12-11); no documented public results feed known; not scraped"
+      "disposition": "not attempted beyond robots.txt: on 2026-12-11 the robots.txt request returned the site's HTML app shell instead of a robots file; no results page or feed was requested, so whether results can be read is unknown"
     },
     {
       "id": "aus-results",
@@ -53,20 +53,19 @@
       "url": "https://www.pga.org.au/",
       "file": null,
       "retrieved_at": null,
-      "status": "no-feed",
+      "status": "ai-agents-disallowed",
       "checked_at": "2026-12-11",
-      "disposition": "not structured: robots.txt allows general crawlers but sets Content-Signal ai-train=no and disallows AI crawlers (2026-12-11); no documented public results feed known; not scraped"
+      "disposition": "not fetched: robots.txt (re-read 2026-12-11) allows all user agents but disallows Anthropic's agents by name (ClaudeBot, Claude-Web, anthropic-ai) among other AI crawlers, and sets Content-Signal search=yes, ai-train=no, use=reference; this collection is run by an AI agent, so no results page was requested, even under a generic User-Agent; whether results pages can be read is unknown; a person may record an event by hand"
     },
     {
-      "id": "jgto-results",
+      "id": "jgto-2024-isps-handa-championship",
       "circuit": "JGTO",
       "access": "public",
-      "url": "https://www.jgto.org/",
-      "file": null,
-      "retrieved_at": null,
-      "status": "no-feed",
-      "checked_at": "2026-12-11",
-      "disposition": "not structured: the site answers (robots.txt is HTTP 404, 2026-12-11); results pages were not requested; no documented public results feed known; not scraped"
+      "url": "https://www.jgto.org/en/tournament/2920/leaderboard",
+      "file": "../raw/international/jgto_2024_isps_handa_championship.json",
+      "retrieved_at": "2026-12-11T19:53:06+09:00",
+      "status": "recorded",
+      "checked_at": "2026-12-11"
     },
     {
       "id": "liv-results",
@@ -77,7 +76,7 @@
       "retrieved_at": null,
       "status": "crawlers-disallowed",
       "checked_at": "2026-12-11",
-      "disposition": "not acquired: robots.txt disallows AI and scraping crawlers (2026-12-11); no request beyond robots.txt; record by hand only"
+      "disposition": "not attempted beyond robots.txt: robots.txt read on 2026-12-11 disallows AI and scraping crawlers; no results page requested; record by hand only"
     },
     {
       "id": "owgr-events",
@@ -88,18 +87,18 @@
       "retrieved_at": null,
       "status": "linkage-only",
       "checked_at": "2026-12-11",
-      "disposition": "linkage evidence, not rounds: robots.txt allows current pages (2026-12-11); event pages list finishing positions and ranking points across tours, not round scores; candidate evidence_url for identity links"
+      "disposition": "not attempted beyond robots.txt: robots.txt allows current pages (2026-12-11); no event or player page was requested; that event pages give finishing positions and ranking points, not round scores, is prior knowledge, not checked; a candidate evidence_url for identity links"
     },
     {
       "id": "wikipedia-leaderboards",
       "circuit": "DPWT",
       "access": "public",
-      "url": "https://en.wikipedia.org/",
+      "url": "https://en.wikipedia.org/w/api.php",
       "file": null,
       "retrieved_at": null,
-      "status": "not-probed",
-      "checked_at": null,
-      "disposition": "not probed: tournament articles carry final leaderboards with round scores for leading finishers only; a partial candidate for hand recording"
+      "status": "no-event-articles",
+      "checked_at": "2026-12-11",
+      "disposition": "no round scores for 2024 international events: on 2026-12-11 the MediaWiki API found no article for ten 2024 DP World Tour event titles (among them the ISPS Handa Championship, BMW Australian PGA Championship, Australian Open, Dubai Desert Classic, DP World Tour Championship and BMW PGA Championship), and a search for 2024 titles mentioning 'DP World Tour' and 'final round' found only season pages and two majors that pgatour.com already covers; not recorded"
     },
     {
       "id": "datagolf-historical",
@@ -110,7 +109,7 @@
       "retrieved_at": null,
       "status": "paid",
       "checked_at": null,
-      "disposition": "paid: round-level history for the DP World Tour and other circuits needs a paid subscription (known, not re-checked); never acquired"
+      "disposition": "paid: round-level history through the API needs a subscription (prior knowledge, not re-checked); never requested. A web search on 2026-12-11 listed public past-results pages (datagolf.com/past-results/european-tour/...); not requested"
     }
   ]
 }
