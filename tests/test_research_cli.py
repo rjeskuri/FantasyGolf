@@ -1,0 +1,514 @@
+"""Registered research runs: `fantasygolf.research` and the `predict` / `backtest` commands.
+
+The contract these tests pin (docs/design.md documents it):
+
+Run spec, the JSON object in the file passed as `--manifest` (`run.json`):
+
+- `run_id` (str): the run's name in its registry.
+- `input_root` (str): an input root laid out like `data/`, read with
+  `research_inputs.load_inputs` and never written to; a relative path resolves against the
+  directory holding the spec file, never the working directory.
+- `method` (str): a `baseline_models` method, which carries its version (`earnings-lag1`,
+  `incumbent-v1`, ...).
+- `cutoff` (ISO date): the decision cutoff; the forecast `season` is the first season starting
+  after it (2027 for `2026-12-01`).
+- `seed` (int).
+- `scope`: `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`, the comparison
+  scope: the forecast season's events, purse assumptions and KFGL weights. The candidates are the
+  input root's entry-form candidates that resolve to a `player_id`.
+- `status` (optional): `"prospective"` asks for a prospective registration.
+
+`research.run(manifest, output_dir, *, offline) -> dict` and
+`fantasygolf predict --manifest RUN_JSON --output-dir DIR --offline` (exit 0, or nonzero on a
+refusal, never a traceback) register the run in the registry `DIR` as `DIR/<run_id>/` and write
+there:
+
+- `forecasts.csv`: one row per candidate `player_id`, with `expected_points`.
+- `picks.csv`: one row per entry-form group 1..20: `group`, `entry_name` (the form's spelling),
+  `player_id`, `expected_points`. Each group's pick is its candidate with the highest expected
+  points; equal expected points go to the lower `player_id` (string order), whatever the form's
+  order. A name that resolves to no player is never picked.
+- `manifest.json`: `run_id`, `method`, `cutoff`, `season`, `seed`, `scope`, `status`, `hashes`
+  (`inputs`, `model`, `rules`, `code`, `environment`: sha256 hex digests; `inputs` hashes the
+  input files' contents) and `outputs` (file name -> sha256 of its bytes, at least
+  `forecasts.csv` and `picks.csv`). `research.run` returns this object.
+
+Registration is immutable. `research.register_run(spec, root) -> Path` registers a spec (the
+`run.json` object) as `root/<run_id>/` and returns that directory; the same spec again returns it
+and rewrites nothing, and a different spec under a registered `run_id` raises `ValueError` and
+changes nothing. Running a registered `run_id` again replays it: with the same spec and input
+bytes it exits 0 and the outputs are byte-identical; a changed input file, method or seed exits
+nonzero (`research.run` raises `ValueError`) and leaves the registered run's files
+byte-identical. Under a new `run_id` the changed run registers with another identity
+(`hashes.inputs` or `hashes.model` differs).
+
+`status` is `exploratory` when the forecast season was already inspected: the input root holds
+payouts of that season, or a run in the same registry already registered the season as
+exploratory. Otherwise it is `prospective`. Asking for `prospective` on an inspected season exits
+nonzero and registers nothing, so replaying an inspected season never relabels it.
+
+Every run here is offline: tests/conftest.py closes the network.
+
+The fixture is synthetic. Twenty entry-form groups (20 labelled `20*`) of fictional players
+`pgatour:9GGKK` (group GG, candidate KK); group 5 also lists Wren Halvorsen, whom no player
+matches. One counted event per season (2025, 2026) pays every starter (a missed cut pays 0)
+before a playoff that marks the cut; its purse is the money paid. `earnings-lag1` therefore
+forecasts a candidate's 2026 money x scope budget / 2026 purse for 2027, so 2026 money orders
+every group. Groups 4 and 9 tie at the top (group 4 lists the higher id first) and group 12's
+candidates never started (0 each).
+"""
+
+# noqa: I001 until fantasygolf.research exists, ruff files it under third-party.
+from __future__ import annotations  # noqa: I001
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+import pytest
+
+from fantasygolf import research
+from fantasygolf.cli import main
+from test_research_inputs import write_workbook
+
+URL = "https://example.test"
+DOWNLOADED = "2026-11-01T00:00:00+00:00"
+OK = "winner and payout match"
+RUN_ID = "fixture-2027"
+HASHES = {"inputs", "model", "rules", "code", "environment"}
+OUTPUTS = ("forecasts.csv", "picks.csv")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+FIRST = [
+    "Ari", "Beau", "Cal", "Dov", "Eli", "Finn", "Gus", "Hal", "Ira", "Jem",
+    "Kip", "Lev", "Max", "Ned", "Oz", "Pax", "Rey", "Sol", "Tam", "Vik",
+]  # fmt: skip
+LAST = ["Quillon", "Marsden", "Ashby", "Brennan", "Calloway"]
+UNRESOLVED = "Wren Halvorsen"
+
+
+def pid(group: int, k: int) -> str:
+    return f"pgatour:9{group:02d}{k:02d}"
+
+
+def name_of(group: int, k: int) -> str:
+    return f"{FIRST[group - 1]} {LAST[k - 1]}"
+
+
+# group -> candidates in dropdown order: (k, 2026 money); None never started in 2026.
+FORM = {
+    1: [(1, 300_000), (2, 200_000), (3, 900_000)],  # the best is listed last
+    2: [(1, 800_000), (2, 100_000)],  # the best is listed first
+    3: [(2, None), (1, 50_000), (3, 400_000)],
+    4: [(3, 700_000), (1, 700_000), (2, 100_000)],  # tie: 01 wins, listed after 03
+    5: [(1, 150_000), (2, 250_000)],  # Wren Halvorsen is listed first
+    6: [(1, 120_000), (2, 610_000)],
+    7: [(2, 90_000), (1, 330_000), (3, 10_000)],
+    8: [(1, 0), (2, 75_000)],  # 01 missed the cut
+    9: [(1, 650_000), (2, 650_000), (3, 20_000)],  # tie: 01 wins, listed first
+    10: [(3, 510_000), (2, 505_000), (1, 500_000)],
+    11: [(1, 40_000), (2, None)],
+    12: [(2, None), (1, None)],  # nobody started: a tie at 0, 01 wins
+    13: [(1, 270_000), (2, 280_000)],
+    14: [(2, 1_200_000), (1, 60_000)],
+    15: [(1, 33_000), (2, 330_000), (3, 3_300)],
+    16: [(1, 445_000), (2, 455_000)],
+    17: [(2, 99_000), (1, 98_000)],
+    18: [(1, 0), (2, 0), (3, 5_000)],
+    19: [(3, 720_000), (1, 140_000), (2, 160_000)],
+    20: [(1, 52_000), (2, 410_000), (3, 47_000), (4, 380_000), (5, 405_000)],
+}
+NAME = {pid(g, k): name_of(g, k) for g, cands in FORM.items() for k, _ in cands}
+MONEY = {
+    2026: {pid(g, k): m for g, cands in FORM.items() for k, m in cands if m is not None},
+    # Only the season-2026 forecasts read 2025.
+    2025: {
+        pid(1, 1): 500_000,
+        pid(2, 2): 300_000,
+        pid(3, 3): 400_000,
+        pid(4, 2): 250_000,
+        pid(6, 1): 0,
+        pid(9, 3): 600_000,
+        pid(14, 1): 700_000,
+        pid(20, 4): 150_000,
+    },
+}
+PURSE = {season: sum(money.values()) for season, money in MONEY.items()}
+DATES = {2025: ("Jan 16 - 19", "Aug 14 - 17"), 2026: ("Jan 15 - 18", "Aug 13 - 16")}
+
+SCOPE_2027 = [  # the 2027 comparison scope: event, start, purse assumption, KFGL weight
+    {"event_id": "R2027001", "start_date": "2027-01-14", "purse": 9_000_000.0, "weight": 1.0},
+    {"event_id": "R2027011", "start_date": "2027-03-11", "purse": 25_000_000.0, "weight": 0.6},
+    {"event_id": "R2027014", "start_date": "2027-04-08", "purse": 20_000_000.0, "weight": 0.75},
+]
+BUDGET_2027 = 9_000_000.0 + 25_000_000.0 * 0.6 + 20_000_000.0 * 0.75
+SCOPE_2026 = [
+    {"event_id": "R2026001", "start_date": "2026-01-15", "purse": 8_000_000.0, "weight": 1.0}
+]
+
+
+# ---------------------------------------------------------------- builders
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def schedule_entry(event_id: str, name: str, season: int, display: str, purse: int, points: str):
+    return {
+        "tournamentId": event_id,
+        "name": name,
+        "year": str(season),
+        "displayDate": display,
+        "status": "COMPLETED",
+        "purse": f"${purse:,.0f}",
+        "standings": {"heading": "FEDEXCUP", "value": points},
+    }
+
+
+def board_rows(season: int) -> list[tuple]:
+    """Archive rows of the season's counted event: positions by money, a 0 is a missed cut."""
+    money = MONEY[season]
+    rows = []
+    for player, paid in sorted(money.items(), key=lambda item: (-item[1], item[0])):
+        ahead = sum(1 for other in money.values() if other > paid)
+        tied = sum(1 for other in money.values() if other == paid) > 1
+        pos = "CUT" if paid == 0 else f"{'T' if tied else ''}{ahead + 1}"
+        rows.append((season, f"R{season}001", NAME[player], pos, player, float(paid), OK))
+    return rows
+
+
+def build_inputs(root: Path, *, seasons=(2025, 2026)) -> Path:
+    """The synthetic input root: players and archived payouts in the database, the cached
+    schedules and the entry form."""
+    root.mkdir(parents=True)
+    con = duckdb.connect(str(root / "fantasygolf.duckdb"))
+    try:
+        con.execute(
+            """CREATE TABLE players (player_id TEXT, full_name TEXT, country TEXT,
+            birth_date DATE, turned_pro INTEGER)"""
+        )
+        con.execute("CREATE SCHEMA pga_archive")
+        con.execute(
+            """CREATE TABLE pga_archive.tournament_results (season BIGINT, event_id TEXT,
+            "Player" TEXT, "Position" TEXT, player_id TEXT, money_usd DOUBLE,
+            check_status TEXT)"""
+        )
+        con.execute(
+            """CREATE TABLE season_stats (player_id TEXT, season_label INTEGER, stat_id TEXT,
+            measure TEXT, value DOUBLE)"""
+        )
+        con.executemany(
+            "INSERT INTO players VALUES (?, ?, 'XYZ', NULL, NULL)", sorted(NAME.items())
+        )
+        for season in seasons:
+            con.executemany(
+                "INSERT INTO pga_archive.tournament_results VALUES (?, ?, ?, ?, ?, ?, ?)",
+                board_rows(season),
+            )
+            # A strokes-gained total (stat 02675) for the season's starters.
+            con.executemany(
+                "INSERT INTO season_stats VALUES (?, ?, '02675', ?, ?)",
+                [
+                    (player, season, measure, value)
+                    for player in sorted(MONEY[season])
+                    for measure, value in (("AVG", 0.25), ("MEASURED ROUNDS", 40.0))
+                ],
+            )
+    finally:
+        con.close()
+    for season in seasons:
+        counted, playoff = DATES[season]
+        entries = [
+            schedule_entry(
+                f"R{season}001", "Synthetic Open", season, counted, PURSE[season], "500 pts"
+            ),
+            schedule_entry(
+                f"R{season}027", "Synthetic Playoff", season, playoff, 20_000_000, "2000 pts"
+            ),
+        ]
+        write_json(
+            root / "raw" / "analytics-schedules" / f"{season}.json",
+            {"url": f"{URL}/schedule/{season}", "downloaded": DOWNLOADED, "data": entries},
+        )
+    groups = {g: [name_of(g, k) for k, _ in cands] for g, cands in FORM.items()}
+    groups[5] = [UNRESOLVED, *groups[5]]
+    write_workbook(root / "manual" / "entry_form.xlsx", groups, labels={20: "20*"})
+    return root
+
+
+def spec_of(**changes) -> dict:
+    spec = {
+        "run_id": RUN_ID,
+        "input_root": "inputs",
+        "method": "earnings-lag1",
+        "cutoff": "2026-12-01",
+        "seed": 11,
+        "scope": {"events": SCOPE_2027},
+    }
+    return {**spec, **changes}
+
+
+def write_spec(directory: Path, file: str = "run.json", **changes) -> Path:
+    path = directory / file
+    write_json(path, spec_of(**changes))
+    return path
+
+
+def predict(spec: Path, out: Path) -> int:
+    """`fantasygolf predict`'s exit code, whether main returns it or raises SystemExit."""
+    argv = ["predict", "--manifest", str(spec), "--output-dir", str(out), "--offline"]
+    try:
+        code = main(argv)
+    except SystemExit as exc:
+        code = exc.code
+    return 0 if code is None else code
+
+
+def tree(root: Path) -> dict[str, bytes]:
+    if not root.exists():
+        return {}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def manifest_of(out: Path, run_id: str = RUN_ID) -> dict:
+    return json.loads((out / run_id / "manifest.json").read_text(encoding="utf-8"))
+
+
+def expected_pick(group: int) -> str:
+    """The documented rule, from the fixture: most 2026 money, then the lower player id."""
+    money = MONEY[2026]
+    return min((pid(group, k) for k, _ in FORM[group]), key=lambda p: (-money.get(p, 0), p))
+
+
+@pytest.fixture
+def work(tmp_path, monkeypatch):
+    """The input root and spec directory; the working directory is an empty folder elsewhere."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    directory = tmp_path / "work"
+    build_inputs(directory / "inputs")
+    return directory
+
+
+# ---------------------------------------------------------------- tests
+
+
+def test_predict_fixture_writes_twenty_group_choices(work, tmp_path):
+    spec = write_spec(work)
+    out = tmp_path / "out"
+    inputs_before = tree(work / "inputs")
+
+    assert predict(spec, out) == 0
+
+    run_dir = out / RUN_ID
+    assert {"manifest.json", *OUTPUTS} <= set(tree(run_dir))
+    assert tree(work / "inputs") == inputs_before, "the input root was written to"
+    assert list((tmp_path / "cwd").iterdir()) == [], "the run wrote into the working directory"
+
+    forecasts = pd.read_csv(run_dir / "forecasts.csv", dtype={"player_id": str})
+    forecasts = forecasts.loc[forecasts["player_id"].notna()]
+    assert forecasts["player_id"].is_unique
+    assert set(forecasts["player_id"]) == set(NAME), "one forecast row per resolved candidate"
+    points = forecasts.set_index("player_id")["expected_points"].astype(float)
+    # earnings-lag1: the 2026 share of the 2026 purse, priced at the 2027 scope budget.
+    for player in (pid(1, 3), pid(14, 2), pid(20, 5), pid(8, 1), pid(12, 1)):
+        expected = MONEY[2026].get(player, 0) * BUDGET_2027 / PURSE[2026]
+        assert points[player] == pytest.approx(expected, rel=1e-6, abs=1e-6), player
+
+    picks = pd.read_csv(run_dir / "picks.csv", dtype={"player_id": str, "entry_name": str})
+    assert sorted(picks["group"].astype(int)) == list(range(1, 21)), "one choice per group"
+    chosen = picks.set_index(picks["group"].astype(int))
+    for group in range(1, 21):
+        row = chosen.loc[group]
+        candidates = [pid(group, k) for k, _ in FORM[group]]
+        assert row["player_id"] in candidates, f"group {group}: not one of its candidates"
+        assert row["entry_name"] == NAME[row["player_id"]], f"group {group}: not the form name"
+        assert float(row["expected_points"]) == pytest.approx(points[row["player_id"]])
+        assert float(row["expected_points"]) == pytest.approx(points[candidates].max())
+        assert row["player_id"] == expected_pick(group), f"group {group}"
+    # Equal forecasts go to the lower player id, wherever the form lists it.
+    assert chosen.loc[4, "player_id"] == pid(4, 1)
+    assert chosen.loc[9, "player_id"] == pid(9, 1)
+    assert chosen.loc[12, "player_id"] == pid(12, 1)
+    assert UNRESOLVED not in set(picks["entry_name"])
+
+    manifest = manifest_of(out)
+    assert manifest["run_id"] == RUN_ID
+    assert manifest["method"] == "earnings-lag1"
+    assert manifest["cutoff"] == "2026-12-01"
+    assert manifest["season"] == 2027
+    assert manifest["seed"] == 11
+    assert [e["event_id"] for e in manifest["scope"]["events"]] == [
+        e["event_id"] for e in SCOPE_2027
+    ]
+    assert manifest["status"] in {"exploratory", "prospective"}
+    assert set(manifest["hashes"]) >= HASHES
+    for key in HASHES:
+        assert SHA256.fullmatch(manifest["hashes"][key]), key
+    for file in OUTPUTS:
+        assert manifest["outputs"][file] == sha256(run_dir / file), file
+
+
+def test_offline_replay_reproduces_hashes(work, tmp_path):
+    spec = write_spec(work)
+    first_out, second_out = tmp_path / "out-1", tmp_path / "out-2"
+
+    assert predict(spec, first_out) == 0
+    first = manifest_of(first_out)
+    registered = tree(first_out / RUN_ID)
+
+    second = research.run(spec, second_out, offline=True)
+    assert second == manifest_of(second_out), "run returns the written manifest"
+    assert second["hashes"] == first["hashes"]
+    assert second["outputs"] == first["outputs"]
+    for file in OUTPUTS:
+        assert (second_out / RUN_ID / file).read_bytes() == (first_out / RUN_ID / file).read_bytes()
+        assert second["outputs"][file] == sha256(second_out / RUN_ID / file)
+
+    # Replaying the registered run in its own registry reproduces it and rewrites nothing.
+    assert predict(spec, first_out) == 0
+    again = research.run(spec, first_out, offline=True)
+    assert again["outputs"] == first["outputs"]
+    assert again["hashes"] == first["hashes"]
+    assert tree(first_out / RUN_ID) == registered
+
+
+def edit_purse(work: Path) -> None:
+    """Change one input file: the 2026 schedule's purse of the counted event."""
+    path = work / "inputs" / "raw" / "analytics-schedules" / "2026.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["data"][0]["purse"] = f"${PURSE[2026] + 250_000:,.0f}"
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+CHANGES = {
+    # name -> (what changes in the work directory, spec changes, the identity part that moves)
+    "input file": (edit_purse, {}, "inputs"),
+    "model version": (lambda work: None, {"method": "earnings-rolling"}, "model"),
+    "seed": (lambda work: None, {"seed": 12}, None),
+}
+
+
+@pytest.mark.parametrize("change", list(CHANGES))
+def test_registered_run_rejects_changed_inputs(work, tmp_path, change):
+    edit, spec_changes, moved = CHANGES[change]
+    out = tmp_path / "out"
+    assert predict(write_spec(work), out) == 0
+    base = manifest_of(out)
+    registered = tree(out / RUN_ID)
+
+    edit(work)
+    changed = write_spec(work, "changed.json", **spec_changes)
+    assert predict(changed, out) != 0, f"a changed {change} reused run id {RUN_ID}"
+    assert tree(out / RUN_ID) == registered, "the registered run changed"
+    with pytest.raises(ValueError):
+        research.run(changed, out, offline=True)
+    assert tree(out / RUN_ID) == registered, "the registered run changed"
+
+    # Under a new run id the change registers, with another identity.
+    renamed = write_spec(work, "renamed.json", run_id="fixture-2027-b", **spec_changes)
+    assert predict(renamed, out) == 0
+    other = manifest_of(out, "fixture-2027-b")
+    assert tree(out / RUN_ID) == registered
+    if moved == "inputs":
+        assert other["hashes"]["inputs"] != base["hashes"]["inputs"]
+        assert other["hashes"]["model"] == base["hashes"]["model"]
+        assert other["outputs"]["forecasts.csv"] != base["outputs"]["forecasts.csv"]
+    elif moved == "model":
+        assert other["method"] == "earnings-rolling"
+        assert other["hashes"]["model"] != base["hashes"]["model"]
+        assert other["hashes"]["inputs"] == base["hashes"]["inputs"]
+    else:
+        assert (other["seed"], base["seed"]) == (12, 11)
+        assert other["hashes"]["inputs"] == base["hashes"]["inputs"]
+
+
+def test_register_run_is_immutable(work, tmp_path):
+    root = tmp_path / "registry"
+    spec = spec_of(input_root=str(work / "inputs"))
+
+    path = research.register_run(spec, root)
+    assert Path(path) == root / RUN_ID
+    assert Path(path).is_dir()
+    registered = tree(root / RUN_ID)
+    assert registered, "registration wrote nothing"
+
+    assert Path(research.register_run(json.loads(json.dumps(spec)), root)) == root / RUN_ID
+    assert tree(root / RUN_ID) == registered
+
+    with pytest.raises(ValueError):
+        research.register_run({**spec, "method": "earnings-rolling"}, root)
+    with pytest.raises(ValueError):
+        research.register_run({**spec, "cutoff": "2025-12-01"}, root)
+    assert tree(root / RUN_ID) == registered
+
+    other = research.register_run({**spec, "run_id": "other", "seed": 12}, root)
+    assert Path(other) == root / "other"
+    assert tree(root / RUN_ID) == registered
+
+
+def test_manifest_separates_trial_from_prospective_validation(work, tmp_path):
+    out = tmp_path / "out"
+    build_inputs(work / "inputs-2025", seasons=(2025,))  # 2026's outcomes left out
+    season_2026 = {"cutoff": "2025-12-01", "scope": {"events": SCOPE_2026}}
+
+    # The inputs hold 2026's payouts: a 2026 forecast is a trial on an inspected season.
+    trial = write_spec(work, "trial.json", run_id="trial-2026", **season_2026)
+    assert predict(trial, out) == 0
+    assert manifest_of(out, "trial-2026")["season"] == 2026
+    assert manifest_of(out, "trial-2026")["status"] == "exploratory"
+    registered = tree(out / "trial-2026")
+
+    refused = {
+        "the same run": ("trial-2026", "inputs"),
+        "a new run id": ("trial-2026-b", "inputs"),
+        "inputs without 2026 outcomes": ("trial-2026-c", "inputs-2025"),
+    }
+    for case, (run_id, inputs) in refused.items():
+        relabel = write_spec(
+            work,
+            f"{run_id}.json",
+            run_id=run_id,
+            input_root=inputs,
+            status="prospective",
+            **season_2026,
+        )
+        assert predict(relabel, out) != 0, f"{case}: an inspected season relabelled prospective"
+        assert tree(out / "trial-2026") == registered, case
+        if run_id != "trial-2026":
+            assert not (out / run_id).exists(), f"{case}: the refused run was registered"
+
+    # Replayed from inputs without its outcomes, the season stays exploratory in this registry.
+    replay = write_spec(
+        work, "replay.json", run_id="replay-2026", input_root="inputs-2025", **season_2026
+    )
+    assert predict(replay, out) == 0
+    assert manifest_of(out, "replay-2026")["status"] == "exploratory"
+
+    # Control: the 2027 season has no outcomes in the inputs and was never inspected.
+    future = write_spec(work, "future.json", run_id="season-2027", status="prospective")
+    assert predict(future, out) == 0
+    assert manifest_of(out, "season-2027")["status"] == "prospective"
+    unasked = write_spec(work, "unasked.json", run_id="season-2027-b")
+    assert predict(unasked, out) == 0
+    assert manifest_of(out, "season-2027-b")["status"] == "prospective"
+
+
+@pytest.mark.parametrize("command", ["predict", "backtest"])
+def test_research_commands_are_registered(command, capsys):
+    with pytest.raises(SystemExit) as info:
+        main([command, "--help"])
+    assert info.value.code == 0
+    usage = capsys.readouterr().out
+    for option in ("--manifest", "--output-dir", "--offline"):
+        assert option in usage, f"{command} --help lacks {option}"

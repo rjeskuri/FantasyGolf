@@ -14,9 +14,34 @@ Run with `uv run fantasygolf ...`.
 | `fantasygolf reconcile` | planned | Reconcile player names across sources. |
 | `fantasygolf build-features` | planned | Build model features in DuckDB. |
 | `fantasygolf tiers` | planned | Compute the league tiers. |
-| `fantasygolf backtest` | planned | Score past projections. |
-| `fantasygolf predict` | planned | Project next-year earnings. |
+| `fantasygolf backtest --manifest RUN_JSON --output-dir DIR --offline --reference DIR` | available | Replay runs of past seasons and check their forecasts and picks against frozen reference reports in a discrepancy ledger. |
+| `fantasygolf predict --manifest RUN_JSON --output-dir DIR --offline` | available | Register (or replay) a run: per-player expected points and one pick per entry-form group. |
 | `fantasygolf trade-check` | planned | Compare a proposed trade. |
+
+## Research runs
+
+A run spec names the input root (relative to the spec's folder), the method, the cutoff, the seed
+and the season's events with purse assumptions and KFGL weights:
+
+```json
+{"run_id": "incumbent-2027", "input_root": "../data", "method": "incumbent-v1",
+ "cutoff": "2026-12-01", "seed": 0,
+ "scope": {"events": [{"event_id": "R2027006", "start_date": "2027-01-15",
+                       "purse": 9200000, "weight": 1.0}]}}
+```
+
+```sh
+uv run fantasygolf predict --manifest runs/incumbent-2027.json --output-dir reports/runs --offline
+```
+
+The run registers as `reports/runs/incumbent-2027/` with `forecasts.csv`, `picks.csv` (equal
+forecasts go to the lower `player_id`) and `manifest.json` (input, model, rule, code and
+environment hashes, output hashes, and `exploratory` or `prospective` status). Running it again
+replays it and must reproduce the same bytes; a changed spec, input file or method needs a new
+`run_id`. `backtest` takes a list of specs and `--reference DIR` with the frozen
+`kfgl_form_player_forecasts.csv` and `kfgl_form_picks.csv`, and writes `ledger.csv` and
+`summary.json` to `reports/reproduction` (`--ledger` to change it). `docs/design.md` (Research
+runs) has the schemas.
 
 ## Access evidence
 
