@@ -1691,3 +1691,88 @@ Running it again reproduces the report byte for byte.
 - The backtest replays each run under its own season's payouts only; an event of another season
   in a rule calendar has no outcome rows and is unavailable.
 - Groups the registered run did not pick are left out of `fixed_team.csv`.
+
+## Plackett-Luce challenger (`fantasygolf.pl_forecast`)
+
+A cheap full-field challenger: each draw of an event is one Plackett-Luce (PL) finishing order
+over its entrants from frozen prior-only strengths, turned into finishes by explicit withdrawal,
+tie and cut approximations and settled by the shared kernel (`event_scoring.settle_event`). Rank
+and earnings distributions come from the same draws, so they agree by construction. The module is
+pure; `research.SIMULATORS` registers `simulate_pl` under `ORDERING_VERSION` for comparisons.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `ORDERING_VERSION` | `"plackett-luce-v1"`: the version of the PL ordering, written on every row as `ordering_version`; never a mechanism version. |
+| `EventSetup(*, rules, paid_schedule, cut=None, p_withdraw=0.0, p_tie=0.0, mechanism_version)` | One event: the kernel's `EventRules` and paid schedule, `cut` (the top `cut` positions and ties make it; None for a no-cut event), `p_withdraw` (each entrant withdraws independently), `p_tie` (each adjacent pair of the PL order is declared tied) and `mechanism_version`, the version of those three approximations. ValueError on a cut that is not a positive integer, a probability outside [0, 1] or an empty version. |
+| `simulate_pl(fields, strengths, event_rules, *, seed: int) -> EventDraws` | Simulates every draw and event of `fields` (below). ValueError on a repeated `draw_id`, `event_id`, `player_id` row, a field player without a strength, a strength that is not finite and positive, or an event without an `EventSetup`. |
+| `EventDraws` | Holds `results`, one row per `fields` row. |
+
+`fields` holds `draw_id`, `event_id`, `player_id` (and `week`, carried over, when it comes from
+`weekly_choice.sample_fields`). An actual-field diagnostic repeats the event's real field in every
+draw; a preseason run passes `sample_fields`' joint fields. Either way only those entrants are
+simulated, under their own `draw_id`, so a draw's scenario key (`draw_id`, `event_id`,
+`player_id`) is shared with every other model run on the same fields. `strengths` holds
+`player_id`, `strength`: PL worths fitted by the caller on observations before the forecast's
+cutoff only, as are each event's `p_withdraw` and `p_tie`. `event_rules` maps event_id to
+`EventSetup`.
+
+### Per draw and event
+
+1. Withdrawals: each entrant withdraws with `p_withdraw`. A withdrawn entrant has no order, no
+   position and no money.
+2. Ordering: one PL order over the active entrants, `order` 1 .. n_active with no repeats. A
+   player is next with probability strength / (sum of the remaining strengths); the sampler is
+   the exponential race (each active entrant's time is Exp(1) / strength, earliest first), which
+   is exactly PL. Equal strengths give every order the same probability.
+3. Ties: each adjacent pair of the order is declared tied with `p_tie`. Ties merge adjacent orders
+   into blocks; every member's `position` is the block's best order, so a tie of c players at p
+   occupies orders p .. p+c-1, as the kernel pools it.
+4. Cut: blocks whose position is at most `cut` finish; the rest are `cut`. A tie across the cut
+   line makes the cut (top `cut` and ties). No cut keeps every active entrant.
+5. Settlement: the draw's finishes (`player_id`, `position`, `status`) go through `settle_event`
+   with the event's paid schedule and rules: pooled tie payouts, missed-cut payments and their
+   rule, bonuses and weights all come from the kernel. No player's payout is sampled on its own.
+
+Each row draws its withdrawal, race time and tie numbers from one generator seeded by `seed`, in
+`draw_id`, `event_id`, `player_id` order, whatever the mechanisms: the same seed and inputs give
+the same results, and the paid schedules consume no randomness, so a purse change keeps every
+draw's finishes.
+
+### Results
+
+`EventDraws.results` columns: `draw_id`, `event_id`, `player_id` (`week` when given), `status`
+(`finished` | `cut` | `withdrawn`), `order` (NaN when withdrawn), `position` (finished players
+only, else NaN), `official_usd`, `eligible_usd`, `points` (each summed over the kernel's rows for
+the player, NaN when any of them is unknown), `available` (all of the player's kernel rows),
+`reason` (the kernel's), `rule_version` (the kernel's), `mechanism_version` and
+`ordering_version`. A withdrawn entrant earns 0 official and eligible dollars and 0 points (NaN
+when the kernel cannot score the event). Rows keep the order of `fields`.
+
+An event the kernel cannot score (an unsupported format such as match play, an event class
+without a weight) keeps a row per entrant with `available` False, NaN money or points and the
+kernel's own `reason`, so the challenger and every other model settled by the kernel report it
+alike; it is never a fabricated result or a dropped row. A `team` event is unavailable too, with
+a reason naming `ORDERING_VERSION`: PL orders individuals, and partners must share one finish.
+
+### Not a round-score simulator
+
+PL draws finishing orders directly from one strength per player; it simulates no scores. So it
+has no course, round or weather effects and no score-based cut line or ties: the cut is a fixed
+count of positions plus ties, and ties are a per-pair chance, both approximations versioned by
+`mechanism_version`, apart from the ordering. A round-score simulator (#47) derives order, ties
+and the cut from simulated round scores and carries player form across a season; this challenger
+draws every event independently given the strengths. Both return `EventDraws` keyed the same way
+and settle through `settle_event`, so they compare on identical keys.
+
+### Rulings
+
+- Withdrawals come before the order and the cut; ties are declared over the active order before
+  the cut, so a tie across the cut line makes the cut.
+- A withdrawn entrant goes to the kernel as a finisher without a position (0 money), so the
+  kernel decides whether the event is supported even when every entrant withdrew; a bonus paid
+  to a withdrawn entrant is not counted.
+- The challenger fits nothing: strengths, `p_withdraw` and `p_tie` are inputs the caller fits
+  before the cutoff.
+- The kernel runs once per draw and event; its cost (about 2 ms a call) dominates a run.
