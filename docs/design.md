@@ -374,3 +374,85 @@ Gains compare against the previous outputs in `output_root`, read before they ar
 `new_players` counts members whose cohort and source player ID `members.json` did not have, and
 `new_rounds` counts observed member rounds (by player, event and round) that `rounds.json` did not
 have as observed. A rerun on the same responses gains nothing and duplicates nothing.
+
+## Event scoring (`fantasygolf.event_scoring`)
+
+One pure kernel settles every event the same way. It is meant to be the single place where
+projections, backtests and trade checks score money; wiring them to it is follow-up work. It takes
+data frames and returns data frames: no I/O, no network, no local analytics imports. The rule
+values in the test fixture (`tests/fixtures/scoring/payouts.json`) are synthetic: the actual KFGL
+missed-cut treatment and the regular and playoff weights are not yet sourced. Only the major
+(0.75) and Signature (0.60) weights follow the league example (100 eligible dollars make 75 major
+or 60 Signature points).
+
+### Rules
+
+`EventRules(version, event_class, weights, format, tours, missed_cut)` holds the versioned league
+rules and the event's facts. `version` is copied onto every settled row as `rule_version`, so two
+treatments of an open question (missed-cut payments, say) are two rule versions side by side,
+never one silently chosen. `weights` maps event class (`regular`, `signature`, `major`,
+`playoff`, ...) to KFGL points per eligible dollar; there are no built-in weights.
+
+### Settlement: `settle_event(finishes, paid_schedule, rules)`
+
+The paid schedule is the documented one (`kind` `position` | `missed_cut` | `bonus`, `amount_usd`,
+`evidence`), not a percentage table applied to the advertised purse. The result has one or more
+rows per player:
+
+| column | meaning |
+|---|---|
+| `player_id` | the player |
+| `kind` | `position`, `missed_cut` or `bonus`; None on an unsupported event |
+| `position` | the (tied) finishing position, NaN for missed cuts and bonuses |
+| `official_usd` | money paid, whatever its eligibility |
+| `eligible_usd` | the KFGL-eligible part |
+| `points` | `eligible_usd * weights[event_class]` |
+| `available` | False when the row cannot be scored as is |
+| `reason` | why a row is unavailable; empty otherwise |
+| `rule_version` | `rules.version` |
+| `evidence` | the schedule documents behind a paid amount |
+
+- Ties: n players (or teams) tied at position p occupy p .. p+n-1; they pool the documented
+  amounts of those positions and split them evenly. Positions past the end of the schedule pool
+  as 0.
+- Teams: the documented amounts are per partner. A tie is counted in teams, and each partner
+  receives the per-partner share once; the amount is never divided between partners again.
+- Bonuses (payments outside the purse, by `player_id`) keep their paid amount in `official_usd`
+  and earn no eligible dollars.
+- Missed cuts follow `rules.missed_cut`: `eligible` counts the payment, `ineligible` makes it 0
+  eligible. With no documented rule (None) a paid missed-cut row stays unresolved
+  (`available=False`, NaN `eligible_usd` and `points`, a `reason` naming the rule version); an
+  unpaid missed cut settles at 0.
+- Unavailable events, one rule for common comparison filtering (drop `available=False`):
+  an unsupported format (anything but `individual` and `team`, e.g. match play) returns a row per
+  finisher with NaN money and points; an event class without a weight keeps the money and has NaN
+  points; an event whose tours exclude `pga` (DP World Tour only) keeps the money with 0
+  eligible dollars and 0 points. Each carries a `reason` naming the format, class or tours. None
+  of them raises, and none returns silent zeros as if scored.
+
+### Reconciliation: `audit_payouts(results, documented_total)`
+
+Returns `Audit(ok, paid_usd, documented_usd, difference_usd, unexplained, unsettled)`. `paid_usd`
+sums `official_usd`; `difference_usd` is paid minus documented. `ok` needs the paid total to equal
+the documented paid total to the cent, every non-zero paid row to carry evidence (`unexplained`
+lists the player_ids that do not) and every row to have known money (`unsettled`). There is no
+percentage tolerance and no comparison with the advertised purse: payments outside the canonical
+purse (extra finishers paid, bonus pools) are fine when the documented total includes them.
+
+### Purses as of a decision: `purse_as_of(schedule, history, decision_at)`
+
+Publications with `published_at` after `decision_at` (both ISO 8601 with an offset; equal counts)
+and publications without a purse are dropped first, so no later or realized purse reaches any
+value. Each event then keeps its latest remaining publication. One row per target event:
+`event_id`, `purse_usd`, `source` and `basis` (the event_ids the value came from), taking the
+first that applies:
+
+1. `published`: the target event's own latest publication.
+2. `prior_event`: the same `event_key` in the same `event_class`, latest earlier season.
+3. `prior_class_mean`: the mean purse of the class's events in the latest earlier season that
+   has any. Only that season: purses move season to season (Signature events were created and
+   re-priced), so older seasons would bias the mean toward a superseded level.
+4. `unavailable`: NaN, never 0.
+
+An event that changed class (a regular event promoted to Signature) does not reuse its own prior
+purse; it takes the class mean.

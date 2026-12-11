@@ -1,0 +1,36 @@
+{
+  "about": "Synthetic payout schedules and a synthetic KFGL rule set for tests/test_event_scoring.py. Amounts are small round dollars, not real purses. The major (0.75) and Signature (0.60) weights follow the ticket's example (100 eligible dollars make 75 major or 60 Signature points); the regular and playoff weights are synthetic, chosen only to differ from each other and from the others.",
+  "rules": {
+    "version": "kfgl-synthetic-1",
+    "weights": {"regular": 1.0, "signature": 0.6, "major": 0.75, "playoff": 0.4}
+  },
+  "schedules": {
+    "sixty_thirty_ten": {
+      "advertised_purse_usd": 100,
+      "rows": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 60, "evidence": "synthetic purse breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 30, "evidence": "synthetic purse breakdown, 2nd"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 10, "evidence": "synthetic purse breakdown, 3rd"}
+      ]
+    },
+    "over_purse": {
+      "advertised_purse_usd": 100,
+      "rows": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 60, "evidence": "synthetic purse breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 30, "evidence": "synthetic purse breakdown, 2nd"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 10, "evidence": "synthetic purse breakdown, 3rd"},
+        {"kind": "position", "position": 4, "player_id": null, "amount_usd": 2, "evidence": "synthetic purse breakdown, 4th: an extra finisher paid beyond the advertised purse"}
+      ]
+    },
+    "team_per_partner": {
+      "advertised_purse_usd": 200,
+      "rows": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 60, "evidence": "synthetic team breakdown, 1st, each partner"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 30, "evidence": "synthetic team breakdown, 2nd, each partner"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 10, "evidence": "synthetic team breakdown, 3rd, each partner"},
+        {"kind": "missed_cut", "position": null, "player_id": null, "amount_usd": 5, "evidence": "synthetic missed-cut payment, each professional"},
+        {"kind": "bonus", "position": null, "player_id": "a1", "amount_usd": 3, "evidence": "synthetic bonus pool payment outside the purse"}
+      ]
+    }
+  }
+}
