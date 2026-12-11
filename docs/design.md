@@ -1113,3 +1113,115 @@ Its expected points and starts are sums of marginals; it gives no variance or qu
   `separate`; the reference's order on a tie was unspecified.
 - The event models count past events with `baseline_features`' counted-event rules, so the
   benchmarks and the features read the same events.
+
+## Research runs (`fantasygolf.research`)
+
+A forecast is evidence only when it can be traced to its inputs and reproduced. A research run
+registers one method's forecast of one season, from one input root, under a `run_id`, and writes
+its per-player forecasts and one pick per entry-form group. `fantasygolf predict` and
+`fantasygolf backtest` drive it; both read only the input root (they never fetch) and write only
+the registry and, for `backtest`, the ledger.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `run(manifest: Path, output_dir: Path, *, offline: bool) -> dict` | Registers the spec in the file `manifest` in the registry `output_dir` as `output_dir/<run_id>/`, or replays it when it is registered, and returns the run's manifest. `offline=False` raises `ValueError`: runs never fetch. |
+| `register_run(spec: dict, root: Path) -> Path` | Registers a spec (its `input_root` absolute) without forecasting: `root/<run_id>/manifest.json` with empty `outputs`, which the first `run` fills. Returns the directory. |
+| `reproduce(manifest, output_dir, reference, ledger, *, offline) -> dict` | Runs every spec in `manifest` (one spec or a list) as `run` does and compares each run with the frozen reports in `reference` (below). |
+
+### Run spec (`run.json`)
+
+| key | holds |
+|---|---|
+| `run_id` | the run's name in its registry: letters, digits, `.`, `_`, `-` |
+| `input_root` | an input root laid out like `data/` (Portable baseline inputs), read with `load_inputs` and never written to; a relative path resolves against the spec file's folder, never the working directory |
+| `method` | a `baseline_models` method, which names its version (`incumbent-v1`, `earnings-lag1`, ...) |
+| `cutoff` | ISO date; the season is the first starting on or after it (2027 for `2026-12-01`), as `forecast` reads `fit_before`; the features are `build_features(..., decision_at=cutoff)` in `incumbent-v1` mode |
+| `seed` | integer, passed to `forecast` |
+| `scope` | `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`: the season's events, purse assumptions and KFGL weights, the `ForecastScope` events |
+| `status` | optional: `prospective` or `exploratory` asks for that status (below) |
+
+Any other key, a missing key or an unknown method raises `ValueError` before anything is read.
+The candidates are the entry form's names that resolve to a `player_id`, sorted by id.
+
+### Outputs (`<output-dir>/<run_id>/`)
+
+- `forecasts.csv`: one row per candidate, sorted by `player_id`: `player_id`, `expected_points`,
+  `expected_starts`, `reason` (`forecast`'s `players`; a missing value has its reason).
+- `picks.csv`: one row per group 1..20: `group`, `entry_name` (the form's spelling), `player_id`,
+  `expected_points`. The pick is the group's candidate with the highest expected points; equal
+  forecasts go to the lower `player_id` (string order), whatever the form's order, through
+  `picks.rank_tiers` on the candidates sorted by id. A name that resolves to no player is never
+  picked; a group with no forecast candidate keeps its row with the other columns blank.
+- `manifest.json`: `run_id`, `method`, `cutoff`, `season`, `seed`, `scope`, `status`, `hashes`,
+  `outputs` (file name -> sha256 of its bytes) and `spec` (the spec as given).
+
+CSVs are UTF-8 with `\n` line ends and pandas' shortest round-trip floats, so identical forecasts
+give identical bytes.
+
+| hash | sha256 of (canonical JSON, sorted keys) |
+|---|---|
+| `inputs` | every file `load_inputs` read, path -> sha256 of its bytes (its `inventory`) |
+| `model` | the method, the feature mode and the sources of `baseline_features` and `baseline_models` |
+| `rules` | the season, the scope and the pick rule |
+| `code` | every `.py` file of the installed `fantasygolf` package |
+| `environment` | the Python implementation and version, platform and the versions of duckdb, numpy, pandas, scikit-learn and scipy |
+
+### Registration and replay
+
+A registered run never changes. Running its `run_id` again compares the spec and the `inputs`,
+`model` and `rules` hashes with the registered ones: any difference raises `ValueError` (the
+CLI exits 1) naming what changed, and the change registers only under a new `run_id`. With all
+equal the run replays: it forecasts again and must reproduce the registered output hashes byte
+for byte, else `ValueError`; it rewrites nothing either way. `code` and `environment` record the
+provenance and do not block a replay: a run reproduces across code and environment changes only
+when its outputs come out identical.
+
+### Exploratory and prospective status
+
+A run is `exploratory` when its season was already inspected: the input root holds payouts of
+that season, or a run in the same registry registered the season as `exploratory`. Otherwise it
+is `prospective`, a forecast made before its outcomes could be seen. Asking for `prospective` on
+an inspected season raises `ValueError` and registers nothing, so a replay from inputs without
+the outcomes cannot relabel an inspected season. A registered run keeps the status it registered
+with. Asking for `exploratory` registers a trial even for an uninspected season, which marks the
+season inspected in that registry.
+
+### Reproduction ledger (`fantasygolf backtest`)
+
+`backtest` runs every spec of its `--manifest` and compares each run with the frozen reports in
+`--reference` (`kfgl_form_player_forecasts.csv`, `kfgl_form_picks.csv`, read only; local and
+private, never fixtures). It writes `ledger.csv` and `summary.json` to `--ledger` (default
+`reports/reproduction`, ignored); it never changes the reports or a registered run to make them
+agree.
+
+- Each frozen forecast row of the run's season is compared with the run's forecast of its
+  `player_id`, in the reference column's unit: `earnings-lag1` against
+  `lag1_share_bps_forecast_purse_bps`, `earnings-rolling` against
+  `rolling_share_bps_forecast_purse_bps`, `incumbent-v1` against the column of the season model
+  the reference selected that season (`season_model_selected_before_draft`), each a share of the
+  scope budget in basis points (expected points x 1e4 / sum(purse x weight)), and
+  `event-base-v1` against `event_base_forecast_points` in points. A method without a reference
+  column compares nothing.
+- Each frozen pick of that season and reference method is compared with the run's pick of the
+  group by entry name.
+- `ledger.csv` has a row per comparison: `run_id`, `season`, `method`, `kind` (`forecast` or
+  `pick`), `group`, `entry_name`, `player_id`, `reference`, `reproduced`, `difference`, `status`:
+  `match` within tolerance (|difference| <= 1e-6 + 1e-6 x |reference|; picks: the same name),
+  `discrepancy`, or `missing` when the run has no value.
+- `summary.json` gives the tolerance, the frozen rows and how many were checked, per-run counts
+  and the largest difference, and the reference columns no run compared.
+
+The reports forecast each season's own entry form, so a reproduction spec per season points at
+an input root whose `manual/entry_form.xlsx` is that season's form.
+
+### Rulings
+
+- `code` and `environment` are provenance, not identity: a replay under changed code or
+  packages passes only when its outputs reproduce byte for byte.
+- A registered run keeps its status; status is decided once, at registration.
+- `register_run` refuses a relative `input_root`: a spec object has no folder to resolve it
+  against.
+- `backtest` is the reproduction check against frozen reports, not #14's walk-forward strategy
+  backtest, which no landed ticket defines yet.
