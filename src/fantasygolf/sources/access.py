@@ -85,7 +85,10 @@ def main(argv: list[str] | None = None) -> int:
         help="the cutoff, ISO 8601 with a UTC offset, e.g. 2027-01-17T12:00:00-05:00",
     )
     refresh.add_argument("--output-root", type=Path, required=True, help="the evidence store")
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as stop:  # a usage error (2) or --help (0), returned like any exit code
+        return stop.code if isinstance(stop.code, int) else 2
     try:
         sources = load_manifest(args.manifest)
     except ManifestError as error:

@@ -17,6 +17,17 @@ Run with `uv run fantasygolf ...`.
 | `fantasygolf predict` | planned | Project next-year earnings. |
 | `fantasygolf trade-check` | planned | Compare a proposed trade. |
 
+## Access evidence
+
+Dated field lists, alternates, the priority ranking, qualification routes and purses are captured into an append-only store, selected at an explicit cutoff and frozen:
+
+```sh
+uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+    --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
+```
+
+The cutoff needs a UTC offset. Recorded responses replay offline; sources without them are fetched live from pgatour.com, one page at a time and at least 2 s apart. Each run writes `coverage/` and `access/` CSVs next to the store. `docs/data-source.md` describes acquisition and the January 17 refresh, `docs/design.md` the evidence contracts.
+
 ## Configuration
 
-Paths default under the working directory: `data/fantasygolf.duckdb`, `data/raw`, `reports`. Override with `FANTASYGOLF_DB`, `FANTASYGOLF_CACHE`, `FANTASYGOLF_REPORTS`.
+Paths default under the working directory: `data/fantasygolf.duckdb`, `data/raw`, `reports`; access evidence goes to `data/evidence` (ignored). Override with `FANTASYGOLF_DB`, `FANTASYGOLF_CACHE`, `FANTASYGOLF_REPORTS`.

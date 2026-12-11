@@ -198,6 +198,89 @@ age, height, weight, turnedPro, school, careerEarnings, exemptions ...). The que
 drops the bio's family, personal, birthplace, residence and playsFrom fields: they are personal
 info the model does not need, so do not add them back.
 
+## Access evidence: public pages
+
+`fantasygolf.sources.access` (contracts in `docs/design.md`) reads www.pgatour.com's public
+pages, not the GraphQL API, so it needs no API key. Each page embeds its data as a Next.js
+`__NEXT_DATA__` script; the refresh takes `props.pageProps.dehydratedState.queries` and stores
+only the queries the source's kind reads. Everything else on the page is dropped before capture,
+including `requestMetadata` (the visitor's IP address) and the 1.8 MB `playerDirectory` on the
+ranking page.
+
+| kind | page | query kept | what it holds |
+|---|---|---|---|
+| `field` | `/tournaments/{season}/{slug}/{id}/field` | `field` | `players` (the published field) and `alternates`, `lastUpdated`, `message`; the slug is ignored by the site |
+| `leaderboard` | the event's field page | `leaderboard` | `players[].scoringData` (`position`, `rounds[].display`); `null` before the event |
+| `membership` | `/players/priority-rankings` | `priorityRankings` | `tourCode`, `year`, `throughText`, ordered `categories[].players[].playerId` |
+| `purse` | `/schedule/{season}` | `schedule` | `tournaments[].purse`: `"$0"` until announced, which is `absent`, never 0 |
+
+Qualification routes and hard exclusions have no page to parse: they are documented by hand as
+recorded responses (`replay`) naming the rule and its source URL. A routes source configured with
+`"replay": []` reports `missing` until an official publication is recorded.
+
+**Politeness.** One request at a time, at least 2 s apart, each URL fetched once per run (the 36
+purse sources share one schedule page), up to 3 tries with 2 and 4 s backoff on 429 and 5xx, and
+the fetcher's generic User-Agent. A full draft refresh is 38 requests and about 80 s.
+
+**Publication times.** A field page says: "The players have until 5 p.m. ET on the Friday of the
+week preceding the tournament to officially commit to playing. The field is released and
+published after 5 p.m. ET on that Friday." The deadline is not modelled: a capture before the
+release is `absent`, and a capture is available from its `retrieved_at`. A `published_at` moves
+evidence earlier only with `publication_verified` (an independent archive), never from this text.
+
+### The draft manifest
+
+`data/manual/access_sources.json` (tracked) holds 109 sources for the 2027 season, built from the
+2027 schedule page: a live `field` and a live `purse` source for each of the 36 events, the live
+PGA TOUR priority ranking (`tour` `R`, `year` 2027, so the 2026 ranking still on the page on
+2026-12-11 is `absent` for 2027), and a `routes` source per event with `"replay": []`, its URL the
+event's official site from the schedule (`tournamentSiteUrl`) or its pgatour.com page.
+
+### Local captures (backfill)
+
+`data/evidence/inputs/local_captures.json` (ignored, generated 2026-12-11) replays earlier local
+captures read-only, each with its true retrieval time:
+
+- `data/raw/entry-archive/R*.json`: 304 final field pages for 2018 to 2026 events (downloaded
+  2026-12-03), already parsed into `listed`, `alternates` and `started`. One `field` and one
+  `leaderboard` source per file, `url` the file's page URL, replay
+  `[{"retrieved_at": <downloaded>, "status": 200, "file": "../../raw/entry-archive/<id>.json"}]`.
+- `data/raw/analytics-schedules/2027.json`: the 2027 schedule downloaded 2026-12-02, one `purse`
+  source per event with the live schedule URL, so it is an earlier version of the same source.
+
+A cache file of that shape (`{"url", "downloaded", "data"}`) is parsed from its `data`. Use the
+file's `downloaded` as `retrieved_at` (else its mtime); never the event date.
+
+### Refresh procedure
+
+```sh
+# Local captures, labelled at each season's draft cutoff (all retrospective: captured in 2026).
+uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/local_captures.json \
+    --decision-at 2026-01-17T12:00:00-05:00 --output-root data/evidence   # and 2018 ... 2025
+
+# The draft refresh: the same command now and on the day, only the cutoff changes.
+uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+    --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
+```
+
+A cutoff's selection is frozen by its first run. Rerunning a cutoff that has passed is safe (new
+captures are retrospective). Rerunning one that is still ahead captures newer evidence before it,
+which changes the selection: the run exits 1 and keeps the frozen file. So run the January 17 refresh once, shortly before the draft, with the
+draft's start as the cutoff (2027-01-17T12:00:00-05:00 unless the draft time changes), and use
+a later cutoff for any further refresh. To rehearse it now, point `--output-root` at a scratch
+folder.
+
+### First run (2026-12-11)
+
+`--decision-at 2026-12-11T06:30:00-05:00` (captures 10:46 to 10:48 UTC): 73 `absent` (36
+fields not yet published, 36 purses at `$0` in both the 2026-12-02 and 2026-12-11 versions, the
+2027 priority ranking not yet published) and 36 `missing` routes; no 404, failure or conflict. The
+access report at that cutoff holds 42,972 rows from the archived 2018 to 2026 fields (started
+37,686, listed 2,809, alternate 2,477). At each 2018 to 2026 draft cutoff all 644 local-capture
+sources are `retrospective`. Not acquired: any event's qualification criteria or exclusions,
+and any field version from before an event (no pre-decision archive such as the Wayback Machine
+was searched).
+
 ## Fixtures
 
 Recorded responses live in `tests/fixtures/pgatour/`, each listed in `manifest.json` with the
