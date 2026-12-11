@@ -1,7 +1,11 @@
 # Data source: the pgatour.com API
 
-Everything the pipeline ingests comes from the GraphQL API behind www.pgatour.com. It was
-probed on 2026-11-24; this page records what was found. `src/fantasygolf/sources/pgatour/endpoints.py`
+Everything the pipeline ingests comes from the GraphQL API behind www.pgatour.com, except the
+access evidence read from pgatour.com's public pages (see
+[Access evidence](#access-evidence-public-pages)), the recorded international results (see
+[International results](#international-results)) and the amateur, college and feeder cohort
+sources (see [Cohort sources](#cohort-sources)). The API was probed on 2026-11-24; this page
+records what was found. `src/fantasygolf/sources/pgatour/endpoints.py`
 holds the registry (`ENDPOINTS`, `OFFICIAL_MONEY_STAT_ID`, `ParseError`) and is the
 authoritative copy of every GraphQL document.
 
@@ -198,6 +202,93 @@ age, height, weight, turnedPro, school, careerEarnings, exemptions ...). The que
 drops the bio's family, personal, birthplace, residence and playsFrom fields: they are personal
 info the model does not need, so do not add them back.
 
+## Access evidence: public pages
+
+`fantasygolf.sources.access` (contracts in `docs/design.md`) reads www.pgatour.com's public
+pages, not the GraphQL API, so it needs no API key. Each page embeds its data as a Next.js
+`__NEXT_DATA__` script; the refresh takes `props.pageProps.dehydratedState.queries` and stores
+only the queries the source's kind reads. Everything else on the page is dropped before capture,
+including `requestMetadata` (the visitor's IP address) and the 1.8 MB `playerDirectory` on the
+ranking page.
+
+| kind | page | query kept | what it holds |
+|---|---|---|---|
+| `field` | `/tournaments/{season}/{slug}/{id}/field` | `field` | `players` (the published field) and `alternates`, `lastUpdated`, `message`; the slug is ignored by the site |
+| `leaderboard` | the event's field page | `leaderboard` | `players[].scoringData` (`position`, `rounds[].display`); `null` before the event |
+| `membership` | `/players/priority-rankings` | `priorityRankings` | `tourCode`, `year`, `throughText`, ordered `categories[].players[].playerId` |
+| `purse` | `/schedule/{season}` | `schedule` | `tournaments[].purse`: `"$0"` until announced, which is `absent`, never 0 |
+
+Qualification routes and hard exclusions have no page to parse: they are documented by hand as
+recorded responses (`replay`) naming the rule and its source URL. A routes source configured with
+`"replay": []` reports `missing` until an official publication is recorded.
+
+**Politeness.** One request at a time, at least 2 s apart, each URL fetched once per run (the 36
+purse sources share one schedule page), up to 3 tries with 2 and 4 s backoff on 429 and 5xx, and
+the fetcher's generic User-Agent. A full draft refresh is 38 requests and about 80 s.
+
+**Publication times.** A field page says: "The players have until 5 p.m. ET on the Friday of the
+week preceding the tournament to officially commit to playing. The field is released and
+published after 5 p.m. ET on that Friday." The deadline is not modelled: a capture before the
+release is `absent`, and a capture is available from its `retrieved_at`. A `published_at` moves
+evidence earlier only with `publication_verified` (an independent archive), never from this text.
+
+### The draft manifest
+
+`data/manual/access_sources.json` (tracked) holds 109 sources for the 2027 season, built from the
+2027 schedule page: a live `field` and a live `purse` source for each of the 36 events, the live
+PGA TOUR priority ranking (`tour` `R`, `year` 2027, so the 2026 ranking still on the page on
+2026-12-11 is `absent` for 2027), and a `routes` source per event with `"replay": []`, its URL the
+event's official site from the schedule (`tournamentSiteUrl`) or its pgatour.com page.
+
+### Local captures (backfill)
+
+`data/evidence/inputs/local_captures.json` (ignored, generated 2026-12-11) replays earlier local
+captures read-only, each with its true retrieval time:
+
+- `data/raw/entry-archive/R*.json`: 304 final field pages for 2018 to 2026 events (downloaded
+  2026-12-03), already parsed into `listed`, `alternates` and `started`. One `field` and one
+  `leaderboard` source per file, `url` the file's page URL, replay
+  `[{"retrieved_at": <downloaded>, "status": 200, "file": "../../raw/entry-archive/<id>.json"}]`.
+- `data/raw/analytics-schedules/2027.json`: the 2027 schedule downloaded 2026-12-02, one `purse`
+  source per event with the live schedule URL, so it is an earlier version of the same source.
+
+A cache file of that shape (`{"url", "downloaded", "data"}`) is parsed from its `data`. Use the
+file's `downloaded` as `retrieved_at` (else its mtime); never the event date.
+
+### Refresh procedure
+
+```sh
+# Local captures, labelled at each season's draft cutoff (all retrospective: captured in 2026).
+uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/local_captures.json \
+    --decision-at 2026-01-17T12:00:00-05:00 --output-root data/evidence   # and 2018 ... 2025
+
+# The draft refresh: the same command now and on the day, only the cutoff changes.
+uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+    --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
+```
+
+Until a cutoff has passed (by the wall clock at the run), its frozen selection is provisional:
+each rerun captures newer evidence before it and replaces the selection and the cutoff's
+`coverage/` and `access/` reports. So run the January 17 refresh now, rerun it as often as needed
+before the draft (on the morning of the day, after a late withdrawal or a newly published purse),
+always with the draft's start as the cutoff (2027-01-17T12:00:00-05:00 unless the draft time
+changes): the last run before the cutoff is the decision record. Once the cutoff has passed the
+selection is final. Rerunning it is safe (new captures are retrospective) unless a verified
+backdated publication would change it; then the run exits 1, keeps the frozen file and its
+reports, and a later cutoff is needed. To rehearse it without touching the real store, point
+`--output-root` at a scratch folder.
+
+### First run (2026-12-11)
+
+`--decision-at 2026-12-11T06:30:00-05:00` (captures 10:46 to 10:48 UTC): 73 `absent` (36
+fields not yet published, 36 purses at `$0` in both the 2026-12-02 and 2026-12-11 versions, the
+2027 priority ranking not yet published) and 36 `missing` routes; no 404, failure or conflict. The
+access report at that cutoff holds 42,972 rows from the archived 2018 to 2026 fields (started
+37,686, listed 2,809, alternate 2,477). At each 2018 to 2026 draft cutoff all 644 local-capture
+sources are `retrospective`. Not acquired: any event's qualification criteria or exclusions,
+and any field version from before an event (no pre-decision archive such as the Wayback Machine
+was searched).
+
 ## Fixtures
 
 Recorded responses live in `tests/fixtures/pgatour/`, each listed in `manifest.json` with the
@@ -229,9 +320,10 @@ results, the catalog and the bio are whole.
 
 ## International results
 
-The pgatour.com API covers PGA Tour events only. A player who enters majors without PGA Tour
-starts (or plays most of a season elsewhere) needs results from the DP World Tour and other
-circuits. `src/fantasygolf/sources/international.py` reads them from recorded responses listed in
+The pgatour.com API covers PGA Tour events and its own feeder tours such as the Korn Ferry Tour
+(see [Cohort sources](#cohort-sources)), not other circuits. A player who enters majors without
+PGA Tour starts (or plays most of a season elsewhere) needs results from the DP World Tour and
+other circuits. `src/fantasygolf/sources/international.py` reads them from recorded responses listed in
 a source manifest and never fetches anything itself; docs/design.md describes the round schema,
 the linkage and the deduplication. Public sporting sources only: no paid feeds, no logins, no
 bypassing bot protection, nobody contacted. International earnings are research features and
@@ -346,6 +438,105 @@ Snapshots default to `<FANTASYGOLF_CACHE>/snapshots` and the report to
 `<FANTASYGOLF_REPORTS>/international/international_coverage.json`. Collecting again is safe:
 the same recordings capture the same snapshots. The command is manual, like the pgatour.com
 scrape; tests and CI never run it against real sources.
+
+## Cohort sources
+
+`fantasygolf.sources.cohorts` collects whole amateur, college and feeder cohorts from public
+sporting records: entry lists and class rosters, event results (including Korn Ferry and other
+results on this API, through `event_results`), links to PGA TOUR player IDs, and the money list.
+A JSON manifest lists them; each is one request through the polite client: a `GET` of its `url`,
+or for `pgatour_past_results` one `POST` built from `ENDPOINTS["event_results"]`. No paid sources,
+no outside contact. Cohorts can include minors, so only public sporting evidence needed for
+linkage and modeling is kept: no contact details, private profiles or birth dates reach any file,
+snapshots included. docs/design.md describes the view built from it.
+
+The live backfill against a real manifest is a manual run by the owner, like the live scrape;
+tests run only on the recordings in `tests/fixtures/cohorts/` and `tests/fixtures/pgatour/`.
+
+### Manifest
+
+```json
+{"as_of": "2025-06-30",
+ "extreme_rookies": ["pgatour:90002"],
+ "sources": [
+   {"id": "college-class-2024", "kind": "entries", "cohort": "college-2024",
+    "circuit": "college", "url": "https://..."},
+   {"id": "college-regional-2024", "kind": "rounds", "circuit": "college", "url": "https://..."},
+   {"id": "identity-links", "kind": "identity", "url": "https://..."},
+   {"id": "pga-earnings-2026", "kind": "earnings", "url": "https://..."},
+   {"id": "masters-2024", "kind": "pgatour_past_results", "tournament_id": "R2024014",
+    "year": 20240, "known_on": "2024-04-14", "circuit": "major"},
+   {"id": "college-results-site", "kind": "golfstat_results", "url": "https://..."}]}
+```
+
+- `as_of`: the view's cutoff date, inclusive.
+- `extreme_rookies`: a private selection of PGA TOUR IDs. The report counts them per cohort and
+  never names them; no output that names players depends on it.
+- `sources`: `id` (unique), `kind`, `url`, `cohort` (required for `entries`) and `circuit`
+  (`entries`, `rounds`, `pgatour_past_results`). A `pgatour_past_results` source has no `url`:
+  `tournament_id` (any id of the tournament), `year` (the API's integer season, `20240`; see
+  Seasons) and `known_on` (the event's closing date, which dates its rounds) are required. A
+  bad manifest raises `ValueError` before anything is fetched.
+- A `kind` with no adapter (anything but `entries`, `rounds`, `identity`, `earnings` and
+  `pgatour_past_results`, e.g. a college results site) needs only an `id`: it is never fetched
+  and is reported `unsupported`, so the gap stays visible.
+
+With no `client`, `pgatour_past_results` sources need `PGATOUR_API_KEY` (a `RuntimeError` before
+anything is fetched otherwise); a manifest without them never reads it, and the key is sent only
+to this API, never to the other sources.
+
+### Payloads
+
+| kind | payload | used for |
+|---|---|---|
+| `entries` | `{"known_on", "players": [{"id", "name", ...}]}` | members of `cohort` once `known_on <= as_of` |
+| `rounds` | `{"event": {"id", "name", "course"}, "players": [{"id", "name", "rounds": [{"round", "date", "score"}]}]}` | normalized rounds dated on or before `as_of` |
+| `identity` | `{"links": [{"source_player_id", "pgatour_id", "status": "confirmed" or "candidate", "known_on"}]}` | link states, from links known on or before `as_of` |
+| `earnings` | `{"season", "players": [{"pgatour_id", "earnings"}]}` | later outcomes: acquired and stored, never used for membership or rounds |
+| `pgatour_past_results` | the `event_results` response: `{"data": {"tournamentPastResults": {"id", "players": [{"player": {"id"}, "rounds": [{"score"}]}]}}}` | normalized rounds: player `pgatour:<player.id>`, event the response `id` (the edition, `R1995014`), round the 1-based position, date the source's `known_on`, course null |
+
+Parsing is strict on structure (objects, lists, IDs, ISO dates, positive integer round numbers,
+link status). Before anything is stored, a payload is cut down to the fields above (for rounds,
+the player `name` too goes: rows carry IDs); anything else it carries (team, club, birth date,
+email, phone, hometown; for past results money, points, country, par-relative scores, seasons,
+winners and `teams`) is dropped. A team event (`players` empty, `teams` listed) is acquired with
+no individual rounds. A score is a whole number from 45 to 110, a numeric string included;
+anything else (null, `"WD"`, `"-"`, 0) is missing, never zero.
+
+### Dispositions
+
+Every manifest source gets one per run, in `coverage.json` with its `status`, `hash` (the
+snapshot this run stored), `evidence_hash` (the snapshot the view reads) and `retrieved_at`.
+
+| disposition | when | snapshot stored |
+|---|---|---|
+| `acquired` | the fetch returns a payload that parses for its kind | the minimized response, state `observed`; `value` `{"disposition", "raw_sha256"}` |
+| `unavailable` | the fetch fails (`FetchError`: 404, a 5xx after retries, a transport error, GraphQL `errors`); `status` is its HTTP status, null without a response | no body, state `unavailable`, the status in `value` |
+| `malformed` | the fetch returns a payload that does not parse for its kind | no body (`response` null), state `unavailable`; `value` holds `raw_sha256` and the parse error |
+| `unsupported` | the kind has no adapter | none: never fetched; `status` and `hash` null |
+
+`raw_sha256` is the sha256 of the payload as served, in canonical JSON (`json.dumps(payload,
+sort_keys=True, separators=(",", ":"), ensure_ascii=False)`, UTF-8): it identifies the full
+response without keeping it.
+
+Neither failure contributes or erases anything: the view reads each source's latest `observed`
+snapshot, so a source that fails now keeps the rows an earlier run stored, still pointing at that
+snapshot's hash. For an `entries` source it reads the latest `observed` snapshot whose roster is
+dated on or before `as_of`, so a roster re-dated past the cutoff never erases the membership an
+earlier snapshot showed. None of these kinds carries a publication time and the client returns
+only the body, so snapshots leave `published_at` null.
+
+### Where it lands
+
+- `snapshot_root`: the snapshot store (docs/design.md) with every retrieval, each response
+  minimized as above: no field the parsers do not read is stored. Snapshot keys are
+  `cohorts/<kind>/<url>`, or `cohorts/pgatour_past_results/<tournament_id>/<year>`. With no
+  `client`, the default `PoliteClient`s keep no raw cache at all (no full body is written
+  anywhere) and ask the server again on every run. Keep it under `data/raw/`, which git ignores.
+- `output_root`: `members.json` (names, IDs and links: an identity review file), `rounds.json` and
+  `coverage.json`. Keep it under `reports/` or `data/raw/`, which git ignores.
+
+Nothing is written anywhere else.
 
 ## Portable baseline inputs
 
@@ -471,3 +662,17 @@ query PlayerDirectory($tourCode: TourCode!, $active: Boolean) { playerDirectory(
 ```graphql
 query Player($playerId: ID!) { player(id: $playerId) { id firstName lastName displayName country countryFlag owgr rank { rank statName } playerBio { heightImperial heightMeters weightImperial weightKilograms age born turnedPro school degree graduationYear careerEarnings pronunciation exemptions { tour description expirationDate } deceased deceasedDate primaryTour } } }
 ```
+
+## Paid schedules and documented totals
+
+Event scoring (docs/design.md, Event scoring) settles money from a documented paid schedule, not
+from the advertised purse: per-position amounts (per partner for a team event), the missed-cut
+payment and payments outside the purse (bonus pools), each with the document it comes from in
+`evidence`. The audit checks the settled money against the documented paid total for the event,
+which can exceed the advertised purse when extra finishers or professionals outside the purse are
+paid. Purses for target events come from the publication history at the decision cutoff (the
+`purse` source above), falling back to the prior same event and then the prior class mean.
+
+Not yet sourced: real paid schedules, the KFGL treatment of missed-cut payments and the regular
+and playoff weights. Until they are, the only paid schedules and rule values are the synthetic
+ones in `tests/fixtures/scoring/payouts.json`, and a missing missed-cut rule stays unresolved.

@@ -1,0 +1,22 @@
+{
+  "known_on": "2024-09-01",
+  "players": [
+    {
+      "id": "ncaa:1001",
+      "name": "Avery Quill",
+      "team": "North Ridge",
+      "birth_date": "2005-02-11",
+      "email": "avery.quill@example.test",
+      "phone": "+1-555-0101"
+    },
+    {"id": "ncaa:1002", "name": "Blake Fenwick", "team": "North Ridge"},
+    {
+      "id": "ncaa:1003",
+      "name": "Casey Morrow",
+      "team": "Lakeshore State",
+      "hometown": "Cedar Falls Synthetic"
+    },
+    {"id": "ncaa:1004", "name": "Devon Ashby", "team": "Lakeshore State"},
+    {"id": "ncaa:1005", "name": "Emery Lund", "team": "Granite Tech", "birth_date": "2005-11-30"}
+  ]
+}

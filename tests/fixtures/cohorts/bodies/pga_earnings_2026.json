@@ -1,0 +1,8 @@
+{
+  "season": 2026,
+  "players": [
+    {"pgatour_id": "pgatour:90001", "earnings": 1250000},
+    {"pgatour_id": "pgatour:90002", "earnings": 0},
+    {"pgatour_id": "pgatour:90031", "earnings": 310000}
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "event": {"id": "am-2024", "name": "Synthetic Amateur Championship", "course": "Harbor Links"},
+  "players": [
+    {
+      "id": "usga:2001",
+      "name": "Finley Oakes",
+      "rounds": [
+        {"round": 1, "date": "2024-08-12", "score": 72},
+        {"round": 2, "date": "2024-08-13", "score": 70}
+      ]
+    },
+    {
+      "id": "usga:2002",
+      "name": "Gray Tolland",
+      "rounds": [
+        {"round": 1, "date": "2024-08-12", "score": 79},
+        {"round": 2, "date": "2024-08-13", "score": null}
+      ]
+    }
+  ]
+}

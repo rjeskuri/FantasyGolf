@@ -1,0 +1,73 @@
+{
+  "as_of": "2025-06-30",
+  "extreme_rookies": ["pgatour:90002", "pgatour:90003", "pgatour:90031"],
+  "sources": [
+    {
+      "id": "college-class-2024",
+      "kind": "entries",
+      "cohort": "college-2024",
+      "circuit": "college",
+      "url": "https://records.example.test/college/rosters/class-2024"
+    },
+    {
+      "id": "college-regional-2024",
+      "kind": "rounds",
+      "circuit": "college",
+      "url": "https://records.example.test/college/results/cr-2024"
+    },
+    {
+      "id": "college-final-2024",
+      "kind": "rounds",
+      "circuit": "college",
+      "url": "https://records.example.test/college/results/cr-2024-b"
+    },
+    {
+      "id": "amateur-entries-2024",
+      "kind": "entries",
+      "cohort": "amateur-2024",
+      "circuit": "amateur",
+      "url": "https://records.example.test/amateur/entries/2024"
+    },
+    {
+      "id": "amateur-championship-2024",
+      "kind": "rounds",
+      "circuit": "amateur",
+      "url": "https://records.example.test/amateur/results/am-2024"
+    },
+    {
+      "id": "amateur-qualifier-2024",
+      "kind": "rounds",
+      "circuit": "amateur",
+      "url": "https://records.example.test/amateur/results/aq-2024"
+    },
+    {
+      "id": "feeder-entries-2025",
+      "kind": "entries",
+      "cohort": "feeder-2025",
+      "circuit": "feeder",
+      "url": "https://records.example.test/feeder/entries/2025"
+    },
+    {
+      "id": "feeder-open-2025",
+      "kind": "rounds",
+      "circuit": "feeder",
+      "url": "https://records.example.test/feeder/results/fd-2025-a"
+    },
+    {
+      "id": "feeder-classic-2025",
+      "kind": "rounds",
+      "circuit": "feeder",
+      "url": "https://records.example.test/feeder/results/fd-2025-b"
+    },
+    {
+      "id": "identity-links",
+      "kind": "identity",
+      "url": "https://records.example.test/identity/links"
+    },
+    {
+      "id": "pga-earnings-2026",
+      "kind": "earnings",
+      "url": "https://records.example.test/pga/earnings/2026"
+    }
+  ]
+}
