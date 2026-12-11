@@ -1,0 +1,696 @@
+{
+  "about": "2027 KFGL draft refresh: live pgatour.com field lists, alternates, the priority ranking and schedule purses for every 2027 event; qualification routes are documented by hand (replay) and stay missing until an official publication is recorded. Draft cutoff: uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence. docs/data-source.md describes it.",
+  "sources": [
+    {
+      "source": "pga-priority-ranking-2027",
+      "kind": "membership",
+      "tour": "R",
+      "year": 2027,
+      "url": "https://www.pgatour.com/players/priority-rankings"
+    },
+    {
+      "source": "pga-field-R2027002",
+      "kind": "field",
+      "event": "R2027002",
+      "url": "https://www.pgatour.com/tournaments/2027/the-american-express/R2027002/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027002",
+      "kind": "purse",
+      "event": "R2027002",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027002",
+      "kind": "routes",
+      "event": "R2027002",
+      "url": "https://www.theamexgolf.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027004",
+      "kind": "field",
+      "event": "R2027004",
+      "url": "https://www.pgatour.com/tournaments/2027/the-sentry/R2027004/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027004",
+      "kind": "purse",
+      "event": "R2027004",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027004",
+      "kind": "routes",
+      "event": "R2027004",
+      "url": "https://www.pgatour.com/tournaments/2027/the-sentry/R2027004",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027005",
+      "kind": "field",
+      "event": "R2027005",
+      "url": "https://www.pgatour.com/tournaments/2027/att-pebble-beach-pro-am/R2027005/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027005",
+      "kind": "purse",
+      "event": "R2027005",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027005",
+      "kind": "routes",
+      "event": "R2027005",
+      "url": "https://www.attpbgolf.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027003",
+      "kind": "field",
+      "event": "R2027003",
+      "url": "https://www.pgatour.com/tournaments/2027/wm-phoenix-open/R2027003/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027003",
+      "kind": "purse",
+      "event": "R2027003",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027003",
+      "kind": "routes",
+      "event": "R2027003",
+      "url": "https://wmphoenixopen.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027007",
+      "kind": "field",
+      "event": "R2027007",
+      "url": "https://www.pgatour.com/tournaments/2027/the-genesis-invitational/R2027007/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027007",
+      "kind": "purse",
+      "event": "R2027007",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027007",
+      "kind": "routes",
+      "event": "R2027007",
+      "url": "https://genesisinvitational.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027560",
+      "kind": "field",
+      "event": "R2027560",
+      "url": "https://www.pgatour.com/tournaments/2027/tbd-additional-event/R2027560/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027560",
+      "kind": "purse",
+      "event": "R2027560",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027560",
+      "kind": "routes",
+      "event": "R2027560",
+      "url": "https://www.pgatour.com/tournaments/2027/tbd-additional-event/R2027560",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027010",
+      "kind": "field",
+      "event": "R2027010",
+      "url": "https://www.pgatour.com/tournaments/2027/cognizant-classic-in-the-palm-beaches/R2027010/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027010",
+      "kind": "purse",
+      "event": "R2027010",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027010",
+      "kind": "routes",
+      "event": "R2027010",
+      "url": "https://thecognizantclassic.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027556",
+      "kind": "field",
+      "event": "R2027556",
+      "url": "https://www.pgatour.com/tournaments/2027/cadillac-championship/R2027556/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027556",
+      "kind": "purse",
+      "event": "R2027556",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027556",
+      "kind": "routes",
+      "event": "R2027556",
+      "url": "https://www.cadillacchampionship.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027011",
+      "kind": "field",
+      "event": "R2027011",
+      "url": "https://www.pgatour.com/tournaments/2027/the-players-championship/R2027011/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027011",
+      "kind": "purse",
+      "event": "R2027011",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027011",
+      "kind": "routes",
+      "event": "R2027011",
+      "url": "https://www.theplayers.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027009",
+      "kind": "field",
+      "event": "R2027009",
+      "url": "https://www.pgatour.com/tournaments/2027/arnold-palmer-invitational-presented-by-mastercard/R2027009/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027009",
+      "kind": "purse",
+      "event": "R2027009",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027009",
+      "kind": "routes",
+      "event": "R2027009",
+      "url": "https://arnoldpalmerinvitational.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027020",
+      "kind": "field",
+      "event": "R2027020",
+      "url": "https://www.pgatour.com/tournaments/2027/texas-childrens-houston-open/R2027020/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027020",
+      "kind": "purse",
+      "event": "R2027020",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027020",
+      "kind": "routes",
+      "event": "R2027020",
+      "url": "https://www.tchouopen.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027041",
+      "kind": "field",
+      "event": "R2027041",
+      "url": "https://www.pgatour.com/tournaments/2027/valero-texas-open/R2027041/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027041",
+      "kind": "purse",
+      "event": "R2027041",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027041",
+      "kind": "routes",
+      "event": "R2027041",
+      "url": "https://valerotexasopen.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027014",
+      "kind": "field",
+      "event": "R2027014",
+      "url": "https://www.pgatour.com/tournaments/2027/masters-tournament/R2027014/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027014",
+      "kind": "purse",
+      "event": "R2027014",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027014",
+      "kind": "routes",
+      "event": "R2027014",
+      "url": "https://www.pgatour.com/tournaments/2027/masters-tournament/R2027014",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027012",
+      "kind": "field",
+      "event": "R2027012",
+      "url": "https://www.pgatour.com/tournaments/2027/rbc-heritage/R2027012/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027012",
+      "kind": "purse",
+      "event": "R2027012",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027012",
+      "kind": "routes",
+      "event": "R2027012",
+      "url": "https://rbcheritage.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027018",
+      "kind": "field",
+      "event": "R2027018",
+      "url": "https://www.pgatour.com/tournaments/2027/zurich-classic-of-new-orleans/R2027018/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027018",
+      "kind": "purse",
+      "event": "R2027018",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027018",
+      "kind": "routes",
+      "event": "R2027018",
+      "url": "https://zurichgolfclassic.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027019",
+      "kind": "field",
+      "event": "R2027019",
+      "url": "https://www.pgatour.com/tournaments/2027/the-cj-cup-byron-nelson/R2027019/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027019",
+      "kind": "purse",
+      "event": "R2027019",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027019",
+      "kind": "routes",
+      "event": "R2027019",
+      "url": "https://thecjcupbyronnelson.org/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027475",
+      "kind": "field",
+      "event": "R2027475",
+      "url": "https://www.pgatour.com/tournaments/2027/valspar-championship/R2027475/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027475",
+      "kind": "purse",
+      "event": "R2027475",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027475",
+      "kind": "routes",
+      "event": "R2027475",
+      "url": "https://valsparchampionship.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027480",
+      "kind": "field",
+      "event": "R2027480",
+      "url": "https://www.pgatour.com/tournaments/2027/truist-championship/R2027480/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027480",
+      "kind": "purse",
+      "event": "R2027480",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027480",
+      "kind": "routes",
+      "event": "R2027480",
+      "url": "https://www.truistchampionship.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027553",
+      "kind": "field",
+      "event": "R2027553",
+      "url": "https://www.pgatour.com/tournaments/2027/myrtle-beach-classic/R2027553/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027553",
+      "kind": "purse",
+      "event": "R2027553",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027553",
+      "kind": "routes",
+      "event": "R2027553",
+      "url": "https://myrtlebeachclassic.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027033",
+      "kind": "field",
+      "event": "R2027033",
+      "url": "https://www.pgatour.com/tournaments/2027/pga-championship/R2027033/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027033",
+      "kind": "purse",
+      "event": "R2027033",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027033",
+      "kind": "routes",
+      "event": "R2027033",
+      "url": "https://www.pgatour.com/tournaments/2027/pga-championship/R2027033",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027021",
+      "kind": "field",
+      "event": "R2027021",
+      "url": "https://www.pgatour.com/tournaments/2027/charles-schwab-challenge/R2027021/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027021",
+      "kind": "purse",
+      "event": "R2027021",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027021",
+      "kind": "routes",
+      "event": "R2027021",
+      "url": "https://www.charlesschwabchallenge.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027023",
+      "kind": "field",
+      "event": "R2027023",
+      "url": "https://www.pgatour.com/tournaments/2027/the-memorial-tournament-presented-by-workday/R2027023/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027023",
+      "kind": "purse",
+      "event": "R2027023",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027023",
+      "kind": "routes",
+      "event": "R2027023",
+      "url": "https://www.thememorialtournament.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027032",
+      "kind": "field",
+      "event": "R2027032",
+      "url": "https://www.pgatour.com/tournaments/2027/rbc-canadian-open/R2027032/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027032",
+      "kind": "purse",
+      "event": "R2027032",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027032",
+      "kind": "routes",
+      "event": "R2027032",
+      "url": "https://www.rbccanadianopen.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027026",
+      "kind": "field",
+      "event": "R2027026",
+      "url": "https://www.pgatour.com/tournaments/2027/us-open/R2027026/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027026",
+      "kind": "purse",
+      "event": "R2027026",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027026",
+      "kind": "routes",
+      "event": "R2027026",
+      "url": "https://www.pgatour.com/tournaments/2027/us-open/R2027026",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027034",
+      "kind": "field",
+      "event": "R2027034",
+      "url": "https://www.pgatour.com/tournaments/2027/travelers-championship/R2027034/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027034",
+      "kind": "purse",
+      "event": "R2027034",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027034",
+      "kind": "routes",
+      "event": "R2027034",
+      "url": "https://travelerschampionship.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027030",
+      "kind": "field",
+      "event": "R2027030",
+      "url": "https://www.pgatour.com/tournaments/2027/john-deere-classic/R2027030/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027030",
+      "kind": "purse",
+      "event": "R2027030",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027030",
+      "kind": "routes",
+      "event": "R2027030",
+      "url": "https://johndeereclassic.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027541",
+      "kind": "field",
+      "event": "R2027541",
+      "url": "https://www.pgatour.com/tournaments/2027/genesis-scottish-open/R2027541/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027541",
+      "kind": "purse",
+      "event": "R2027541",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027541",
+      "kind": "routes",
+      "event": "R2027541",
+      "url": "https://www.europeantour.com/dpworld-tour/genesis-scottish-open-2025/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027518",
+      "kind": "field",
+      "event": "R2027518",
+      "url": "https://www.pgatour.com/tournaments/2027/isco-championship/R2027518/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027518",
+      "kind": "purse",
+      "event": "R2027518",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027518",
+      "kind": "routes",
+      "event": "R2027518",
+      "url": "https://iscochampionship.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027100",
+      "kind": "field",
+      "event": "R2027100",
+      "url": "https://www.pgatour.com/tournaments/2027/the-open-championship/R2027100/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027100",
+      "kind": "purse",
+      "event": "R2027100",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027100",
+      "kind": "routes",
+      "event": "R2027100",
+      "url": "https://www.pgatour.com/tournaments/2027/the-open-championship/R2027100",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027522",
+      "kind": "field",
+      "event": "R2027522",
+      "url": "https://www.pgatour.com/tournaments/2027/corales-puntacana-championship/R2027522/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027522",
+      "kind": "purse",
+      "event": "R2027522",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027522",
+      "kind": "routes",
+      "event": "R2027522",
+      "url": "https://www.puntacana.com/en/golf/corales-championship",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027525",
+      "kind": "field",
+      "event": "R2027525",
+      "url": "https://www.pgatour.com/tournaments/2027/3m-open/R2027525/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027525",
+      "kind": "purse",
+      "event": "R2027525",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027525",
+      "kind": "routes",
+      "event": "R2027525",
+      "url": "https://3mopen.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027559",
+      "kind": "field",
+      "event": "R2027559",
+      "url": "https://www.pgatour.com/tournaments/2027/sompo-championship/R2027559/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027559",
+      "kind": "purse",
+      "event": "R2027559",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027559",
+      "kind": "routes",
+      "event": "R2027559",
+      "url": "https://www.pgatour.com/tournaments/2027/sompo-championship/R2027559",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027013",
+      "kind": "field",
+      "event": "R2027013",
+      "url": "https://www.pgatour.com/tournaments/2027/go-by-raymond-james/R2027013/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027013",
+      "kind": "purse",
+      "event": "R2027013",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027013",
+      "kind": "routes",
+      "event": "R2027013",
+      "url": "https://www.wyndhamchampionship.com",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027027",
+      "kind": "field",
+      "event": "R2027027",
+      "url": "https://www.pgatour.com/tournaments/2027/fedex-st-jude-championship/R2027027/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027027",
+      "kind": "purse",
+      "event": "R2027027",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027027",
+      "kind": "routes",
+      "event": "R2027027",
+      "url": "https://www.fedexchampionship.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027028",
+      "kind": "field",
+      "event": "R2027028",
+      "url": "https://www.pgatour.com/tournaments/2027/bmw-championship/R2027028/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027028",
+      "kind": "purse",
+      "event": "R2027028",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027028",
+      "kind": "routes",
+      "event": "R2027028",
+      "url": "https://bmwchampionship.com/",
+      "replay": []
+    },
+    {
+      "source": "pga-field-R2027060",
+      "kind": "field",
+      "event": "R2027060",
+      "url": "https://www.pgatour.com/tournaments/2027/tour-championship/R2027060/field"
+    },
+    {
+      "source": "pga-schedule-purse-R2027060",
+      "kind": "purse",
+      "event": "R2027060",
+      "url": "https://www.pgatour.com/schedule/2027"
+    },
+    {
+      "source": "routes-R2027060",
+      "kind": "routes",
+      "event": "R2027060",
+      "url": "https://www.tourchampionship.com/",
+      "replay": []
+    }
+  ]
+}

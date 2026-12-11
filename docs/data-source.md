@@ -1,8 +1,11 @@
 # Data source: the pgatour.com API
 
 Everything the pipeline ingests comes from the GraphQL API behind www.pgatour.com, except the
-amateur, college and feeder cohort sources (see [Cohort sources](#cohort-sources)). It was
-probed on 2026-11-24; this page records what was found. `src/fantasygolf/sources/pgatour/endpoints.py`
+access evidence read from pgatour.com's public pages (see
+[Access evidence](#access-evidence-public-pages)), the recorded international results (see
+[International results](#international-results)) and the amateur, college and feeder cohort
+sources (see [Cohort sources](#cohort-sources)). The API was probed on 2026-11-24; this page
+records what was found. `src/fantasygolf/sources/pgatour/endpoints.py`
 holds the registry (`ENDPOINTS`, `OFFICIAL_MONEY_STAT_ID`, `ParseError`) and is the
 authoritative copy of every GraphQL document.
 
@@ -199,6 +202,93 @@ age, height, weight, turnedPro, school, careerEarnings, exemptions ...). The que
 drops the bio's family, personal, birthplace, residence and playsFrom fields: they are personal
 info the model does not need, so do not add them back.
 
+## Access evidence: public pages
+
+`fantasygolf.sources.access` (contracts in `docs/design.md`) reads www.pgatour.com's public
+pages, not the GraphQL API, so it needs no API key. Each page embeds its data as a Next.js
+`__NEXT_DATA__` script; the refresh takes `props.pageProps.dehydratedState.queries` and stores
+only the queries the source's kind reads. Everything else on the page is dropped before capture,
+including `requestMetadata` (the visitor's IP address) and the 1.8 MB `playerDirectory` on the
+ranking page.
+
+| kind | page | query kept | what it holds |
+|---|---|---|---|
+| `field` | `/tournaments/{season}/{slug}/{id}/field` | `field` | `players` (the published field) and `alternates`, `lastUpdated`, `message`; the slug is ignored by the site |
+| `leaderboard` | the event's field page | `leaderboard` | `players[].scoringData` (`position`, `rounds[].display`); `null` before the event |
+| `membership` | `/players/priority-rankings` | `priorityRankings` | `tourCode`, `year`, `throughText`, ordered `categories[].players[].playerId` |
+| `purse` | `/schedule/{season}` | `schedule` | `tournaments[].purse`: `"$0"` until announced, which is `absent`, never 0 |
+
+Qualification routes and hard exclusions have no page to parse: they are documented by hand as
+recorded responses (`replay`) naming the rule and its source URL. A routes source configured with
+`"replay": []` reports `missing` until an official publication is recorded.
+
+**Politeness.** One request at a time, at least 2 s apart, each URL fetched once per run (the 36
+purse sources share one schedule page), up to 3 tries with 2 and 4 s backoff on 429 and 5xx, and
+the fetcher's generic User-Agent. A full draft refresh is 38 requests and about 80 s.
+
+**Publication times.** A field page says: "The players have until 5 p.m. ET on the Friday of the
+week preceding the tournament to officially commit to playing. The field is released and
+published after 5 p.m. ET on that Friday." The deadline is not modelled: a capture before the
+release is `absent`, and a capture is available from its `retrieved_at`. A `published_at` moves
+evidence earlier only with `publication_verified` (an independent archive), never from this text.
+
+### The draft manifest
+
+`data/manual/access_sources.json` (tracked) holds 109 sources for the 2027 season, built from the
+2027 schedule page: a live `field` and a live `purse` source for each of the 36 events, the live
+PGA TOUR priority ranking (`tour` `R`, `year` 2027, so the 2026 ranking still on the page on
+2026-12-11 is `absent` for 2027), and a `routes` source per event with `"replay": []`, its URL the
+event's official site from the schedule (`tournamentSiteUrl`) or its pgatour.com page.
+
+### Local captures (backfill)
+
+`data/evidence/inputs/local_captures.json` (ignored, generated 2026-12-11) replays earlier local
+captures read-only, each with its true retrieval time:
+
+- `data/raw/entry-archive/R*.json`: 304 final field pages for 2018 to 2026 events (downloaded
+  2026-12-03), already parsed into `listed`, `alternates` and `started`. One `field` and one
+  `leaderboard` source per file, `url` the file's page URL, replay
+  `[{"retrieved_at": <downloaded>, "status": 200, "file": "../../raw/entry-archive/<id>.json"}]`.
+- `data/raw/analytics-schedules/2027.json`: the 2027 schedule downloaded 2026-12-02, one `purse`
+  source per event with the live schedule URL, so it is an earlier version of the same source.
+
+A cache file of that shape (`{"url", "downloaded", "data"}`) is parsed from its `data`. Use the
+file's `downloaded` as `retrieved_at` (else its mtime); never the event date.
+
+### Refresh procedure
+
+```sh
+# Local captures, labelled at each season's draft cutoff (all retrospective: captured in 2026).
+uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/local_captures.json \
+    --decision-at 2026-01-17T12:00:00-05:00 --output-root data/evidence   # and 2018 ... 2025
+
+# The draft refresh: the same command now and on the day, only the cutoff changes.
+uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+    --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
+```
+
+Until a cutoff has passed (by the wall clock at the run), its frozen selection is provisional:
+each rerun captures newer evidence before it and replaces the selection and the cutoff's
+`coverage/` and `access/` reports. So run the January 17 refresh now, rerun it as often as needed
+before the draft (on the morning of the day, after a late withdrawal or a newly published purse),
+always with the draft's start as the cutoff (2027-01-17T12:00:00-05:00 unless the draft time
+changes): the last run before the cutoff is the decision record. Once the cutoff has passed the
+selection is final. Rerunning it is safe (new captures are retrospective) unless a verified
+backdated publication would change it; then the run exits 1, keeps the frozen file and its
+reports, and a later cutoff is needed. To rehearse it without touching the real store, point
+`--output-root` at a scratch folder.
+
+### First run (2026-12-11)
+
+`--decision-at 2026-12-11T06:30:00-05:00` (captures 10:46 to 10:48 UTC): 73 `absent` (36
+fields not yet published, 36 purses at `$0` in both the 2026-12-02 and 2026-12-11 versions, the
+2027 priority ranking not yet published) and 36 `missing` routes; no 404, failure or conflict. The
+access report at that cutoff holds 42,972 rows from the archived 2018 to 2026 fields (started
+37,686, listed 2,809, alternate 2,477). At each 2018 to 2026 draft cutoff all 644 local-capture
+sources are `retrospective`. Not acquired: any event's qualification criteria or exclusions,
+and any field version from before an event (no pre-decision archive such as the Wayback Machine
+was searched).
+
 ## Fixtures
 
 Recorded responses live in `tests/fixtures/pgatour/`, each listed in `manifest.json` with the
@@ -227,6 +317,127 @@ results, the catalog and the bio are whole.
 | `owgr/owgr_186_2024.json` | owgr | OWGR at the end of 2024 (998 rows live) |
 | `player_list/player_directory_R.json` | player_list | the PGA TOUR directory (219 players live) |
 | `player_bio/player_46046_scottie_scheffler.json` | player_bio | one player's bio |
+
+## International results
+
+The pgatour.com API covers PGA Tour events and its own feeder tours such as the Korn Ferry Tour
+(see [Cohort sources](#cohort-sources)), not other circuits. A player who enters majors without
+PGA Tour starts (or plays most of a season elsewhere) needs results from the DP World Tour and
+other circuits. `src/fantasygolf/sources/international.py` reads them from recorded responses listed in
+a source manifest and never fetches anything itself; docs/design.md describes the round schema,
+the linkage and the deduplication. Public sporting sources only: no paid feeds, no logins, no
+bypassing bot protection, nobody contacted. International earnings are research features and
+outcomes, never league points.
+
+### Source manifest
+
+JSON. The real one is tracked at `data/manual/international_sources.json`; the tests use
+`tests/fixtures/international/manifest.json` (fictional players).
+
+| field | meaning |
+|---|---|
+| `min_shared_players` | required: a circuit with fewer linked players than this is reported as weakly connected |
+| `identity_links` | the links file, relative to the manifest; optional, and without it nothing is linked |
+| `sources` | one entry per results document (one event as one circuit published it) |
+
+Each source:
+
+| field | meaning |
+|---|---|
+| `id` | the manifest's name for the source; the coverage report uses it |
+| `circuit` | the publishing circuit: `DPWT`, `HPT`, `ASIA`, `SUN`, `AUS`, `JGTO`, `LIV`, ... |
+| `access` | `public`, or what keeps it from being public (`paid`, `login`) |
+| `url` | the public page the results come from; stored as the snapshot's `source_url` |
+| `file` | the recorded response, relative to the manifest; `null` until recorded |
+| `retrieved_at` | when the response was recorded, ISO 8601 with an offset; required once `file` is set |
+| `published_at`, `publication_verified` | optional, with the snapshot store's meaning |
+| `disposition` | why the source is not acquired; reported instead of the default reason |
+| `status`, `checked_at` | notes for people (`blocked`, `client-rendered`, `paid`, ...); the adapter ignores them |
+
+### Access and dispositions
+
+- A source is acquired only when `access` is `public` and its `file` exists. Acquiring captures
+  one `observed` snapshot (`fantasygolf.sources.snapshots`) holding the recorded body as
+  `response` and the parsed rounds as `value`.
+- Any other `access` is never acquired, even with a file on disk: it is reported unavailable as
+  `<access> access: never acquired; only public sources are collected`.
+- A public source without its file is reported unavailable as `no recorded response at <file>:
+  not acquired`.
+- A manifest `disposition` replaces either default, so the report says why in the source's own
+  terms (blocked, not attempted, paid).
+
+### Recorded file format
+
+Circuit-local event and player ids, scores in strokes. Recordings of real events belong under
+`data/raw/international/` (ignored); the manifest's `file` points there, e.g.
+`../raw/international/dpwt_2024_desert_classic.json`.
+
+```json
+{
+  "event": {"id": "E2024-011", "name": "Highveld Open", "start_date": "2024-03-07",
+            "co_sanctioned_with": [{"circuit": "SUN", "event_id": "SS-24-07"}]},
+  "rounds": [{"player": {"id": "dp-1001", "name": "Arlo Fennimore"},
+              "round": 1, "date": "2024-03-07", "score": 72}]
+}
+```
+
+`co_sanctioned_with` names the same event in the other circuits' ids. A round whose `player.id`,
+`round` or `score` is missing or empty is not an observation; a missing `name` or `date` leaves
+that cell empty. Either way the coverage report lists it under `incomplete_records`.
+
+### Identity links
+
+`{"links": [...]}`, each `{circuit, source_player_id, player_id, evidence_url, retrieved_at,
+published_at, publication_verified}`: a circuit-local player id, the canonical (PGA Tour) player
+id, the public page that ties them together, and when that page was retrieved or verifiably
+published. Good evidence names both identities, such as a tour profile linking the PGA Tour
+profile or an OWGR player page. A link is never inferred from a name.
+
+### Real sources
+
+Checked 2026-12-11 in two passes of read-only GET requests under a generic User-Agent
+(`fantasygolf-research/0.1`). The first requested each site's `robots.txt` and nothing else (ten
+requests). The second made seven, about five seconds apart: two to the Wikipedia API, the
+pga.org.au `robots.txt`, and four pages on jgto.org. "Not attempted" below means no results page
+was ever requested, so whether that source can be read is unknown.
+
+One event is recorded: the ISPS HANDA Championship 2024 (25-28 April 2024, co-sanctioned by the
+JGTO and the DP World Tour), from jgto.org's server-rendered leaderboards. The recording,
+`data/raw/international/jgto_2024_isps_handa_championship.json`, holds 155 players and 442 scored
+rounds with JGTO player ids, plus the saved pages and their hashes under
+`data/raw/international/responses/`. Both are ignored, so a clean checkout reports the entry as
+having no recorded response until it is re-recorded. What it leaves out is explicit in the
+coverage report: no per-player round dates are published (round 2 was suspended for darkness and
+finished the next morning), so every date is empty; two withdrawals and one disqualification carry
+no score; the DP World Tour's id for the event is unknown, so `co_sanctioned_with` is empty. It has
+no verified publication date, so a decision sees it only from its retrieval on 2026-12-11. No
+identity-links file exists: no page that names both a JGTO id and a PGA Tour id has been recorded,
+so every round stays unresolved and the report flags JGTO as weakly connected (0 shared players).
+
+| circuit | source | status | what was requested on 2026-12-11, and what was seen |
+|---|---|---|---|
+| JGTO | jgto.org | recorded | `robots.txt` was HTTP 404 (first pass); `/en/news/32735`, `/en/tournament/2920`, its `/leaderboard` and `/leaderboard?round=2` were HTTP 200 server-rendered HTML with every player's round scores; other events not attempted |
+| DPWT | europeantour.com | blocked | `robots.txt` only: HTTP 403 Access Denied at the CDN; no results page requested; not bypassed |
+| HPT | europeantour.com/hotelplanner-tour | not attempted | never requested; same host as the DP World Tour |
+| ASIA | asiantour.com | not attempted | the `robots.txt` request returned an HTML app shell; nothing else requested |
+| SUN | sunshinetour.com | not attempted | as the Asian Tour |
+| AUS | pga.org.au | AI agents disallowed | `robots.txt` (re-read) allows all agents but disallows ClaudeBot, Claude-Web and anthropic-ai among other AI crawlers, and sets `Content-Signal: search=yes,ai-train=no,use=reference`; this collection is run by an AI agent, so no results page was requested; a person may record by hand |
+| LIV | livgolf.com | crawlers disallowed | `robots.txt` (first pass, not re-read) disallows AI and scraping crawlers; nothing else requested |
+| OWGR | owgr.com | linkage only | `robots.txt` allows current pages; no page requested; that event pages carry positions and points rather than round scores is prior knowledge, not checked |
+| DPWT | en.wikipedia.org | no event articles | the MediaWiki API found no article for ten 2024 DP World Tour event titles, and a search for 2024 titles mentioning "DP World Tour" and "final round" found only season pages and two majors that pgatour.com covers |
+| DPWT | DataGolf historical data | paid | the round-level API needs a subscription (prior knowledge, not re-checked); a web search lists public past-results pages, not requested |
+
+### Collecting
+
+```sh
+uv run fantasygolf collect-international [--manifest data/manual/international_sources.json] \
+    [--snapshots data/raw/snapshots] [--out reports/international]
+```
+
+Snapshots default to `<FANTASYGOLF_CACHE>/snapshots` and the report to
+`<FANTASYGOLF_REPORTS>/international/international_coverage.json`. Collecting again is safe:
+the same recordings capture the same snapshots. The command is manual, like the pgatour.com
+scrape; tests and CI never run it against real sources.
 
 ## Cohort sources
 
