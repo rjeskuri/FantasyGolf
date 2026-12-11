@@ -1,0 +1,434 @@
+"""Incumbent preseason features: the frozen baseline panel rebuilt from normalized inputs.
+
+`build_features` rebuilds the reference checkout's preseason panel (`analytics.make_panel`, with
+`annual_outcomes`, `schedules` and `payout_audit`) and its pathway design
+(`pathways.pathway_features` and `design`) from an `InputBundle`, as of a decision date. Features,
+labels and evidence masks come back as separate tables keyed by `year` and `player_id`.
+docs/design.md (Baseline features) documents the formulas, the compatibility assumptions and the
+strict-as-of mode.
+
+This module imports nothing local beyond `fantasygolf.research_inputs`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+import numpy as np
+import pandas as pd
+
+from fantasygolf.research_inputs import InputBundle
+
+INCUMBENT = "incumbent-v1"
+STRICT = "strict-as-of"
+MODES = (INCUMBENT, STRICT)
+KEY = ["year", "player_id"]
+
+# incumbent-v1 event rules, frozen from the reference `schedules` and `payout_audit`.
+MAJORS = {"014", "026", "033", "100"}
+THE_PLAYERS = "011"
+DESIGNATED_2023 = {"003", "007", "009", "012", "016", "023", "034", "470", "480"}
+# The TOUR assigned separate edition ids to the second staging in its 2020-21 season.
+HISTORICAL_SERIES = {"R2021535": "026", "R2021536": "014", "R2021534": "522"}
+PLAYOFF = "027"  # the season's first event of this series ends its counted events
+UNPOINTED = {"027", "028", "060"}  # kept although no FedEx points are published
+MAJOR_WEIGHT, SIGNATURE_WEIGHT = 0.75, 0.6
+RECONCILED = (0.97, 1.03)  # paid total over purse
+UNAUDITED_SEASON = 2026  # the reference counted this season's boards without the purse check
+VERIFIED_SOURCE = "reviewed board"  # reconciled to the cent against its edition on loading
+MISSED_CUT = {"CUT", "MC", "MISSED CUT"}
+
+# incumbent-v1 panel and pathway constants, frozen from `make_panel` and `pathway_features`.
+PRIOR_ROUNDS = 25  # rounds of field-average strokes gained every skill prior starts from
+AGE_CENTER, AGE_KNEE = 32, 36
+RESTRICTED = {
+    "suspended",
+    "resigned",
+    "removed_from_eligibility_list",
+    "joined_other_tour",
+    "retired",
+    "left_full_time_touring",
+    "deceased",
+}
+QSCHOOL = ("kft_qschool", "pga_qschool")
+# From 2025 only five cards; for 2026 the fifth went to the T5 who won the playoff.
+FIFTH_CARD = (2026, "pgatour:54783")
+
+LAGGED = ["exposure", "share_bps", "starts", "major_starts", "unweighted_money"]
+COMPONENTS = ["ott", "approach", "around_green", "putting", "total"]
+OUTCOMES = ["exposure", "share_bps", "starts", "major_starts", "points", "conditional_bps"]
+LABELS = [*OUTCOMES, "target_sg"]
+LAGS = [f"lag{lag}_{name}" for lag in (1, 2) for name in LAGGED]
+# The reference `design` fills these with 0; every other missing value it leaves missing.
+CORE = [
+    "age_centered",
+    "age_after_36",
+    "ranked_seasons_capped",
+    "recent_rounds",
+    "prior_total",
+    "sg_observed",
+    "lag1_exposure",
+    "lag2_exposure",
+    "recent_share",
+    "older_share",
+    "restricted",
+    "known_graduate",
+    "q_card",
+    "established",
+]
+FEEDER = [
+    "kft_starts_log",
+    "kft_schedule_fraction",
+    "kft_scoring",
+    "kft_top10",
+    "kft_finish",
+    "previous_kft_scoring",
+    "pga_qschool",
+    "kft_qschool",
+    "q_finish",
+    "college_strength",
+    "graduate_strength",
+]
+VARY = [
+    "recent_share",
+    "recent_rounds",
+    "prior_total",
+    "kft_scoring",
+    "kft_finish",
+    "kft_starts_log",
+    "college_strength",
+    "age_centered",
+    "q_finish",
+]
+# No input in the bundle observes these: no college table and no PGA TOUR Q-school route.
+UNSOURCED = ["college_strength", "pga_qschool", "q_card"]
+FEATURES = [
+    "known_graduate",
+    *LAGS,
+    "rolling_share_bps",
+    *(f"prior_{c}" for c in COMPONENTS),
+    "evidence_rounds",
+    "last_sg",
+    "sg_observed",
+    "ranked_seasons",
+    "prior_activity",
+    "age",
+    "age_missing",
+    "age_centered",
+    "age_after_36",
+    "last_status",
+    "restricted",
+    "kft_starts",
+    "kft_schedule_fraction",
+    "kft_rounds",
+    "kft_scoring",
+    "kft_top10s",
+    "kft_top10",
+    "kft_finish",
+    "previous_kft_scoring",
+    "kft_qschool",
+    "pga_qschool",
+    "q_finish",
+    "q_card",
+    "graduate_strength",
+    "college_strength",
+    "recent_feeder",
+    "established",
+    "cohort",
+    "ranked_seasons_capped",
+    "recent_share",
+    "older_share",
+    "recent_rounds",
+    "kft_starts_log",
+    *(f"limited_{c}" for c in VARY),
+]
+
+
+@dataclass(frozen=True)
+class FeatureBundle:
+    """Three tables with the same rows, one per cohort member and season, keyed by `year` (the
+    season forecast) and `player_id`: preseason `features`, realized `labels`, and `evidence`
+    (True where a feature rests on observed inputs, a documented zero included)."""
+
+    features: pd.DataFrame
+    labels: pd.DataFrame
+    evidence: pd.DataFrame
+
+
+def build_features(
+    bundle: InputBundle, *, decision_at: str, mode: str = INCUMBENT
+) -> FeatureBundle:
+    """The preseason rows of every season up to the first one after `decision_at` (an ISO date),
+    each built from what was known by min(1 January of its season, `decision_at`)."""
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    decided = pd.Timestamp(date.fromisoformat(decision_at))
+    inputs = _Inputs.from_bundle(bundle)
+    last = decided.year + 1
+    first = last if inputs.first is None else min(inputs.first, last)
+    frames = [_season(inputs, year, decided) for year in range(first, last + 1)]
+    base = pd.concat([f for f in frames if len(f)] or frames[-1:], ignore_index=True)
+    observed = _design(base, impute=False)
+    features = _design(base, impute=True) if mode == INCUMBENT else observed
+    evidence = pd.concat([base[KEY], observed[FEATURES].notna()], axis=1)
+    return FeatureBundle(features=features, labels=base[[*KEY, *LABELS]], evidence=evidence)
+
+
+def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFrame:
+    """The events incumbent-v1 counts, with `year`, `event_id`, `series`, `weight` and
+    `weighted_purse`: completed, before the season's first playoff event, and reconciled."""
+    s = schedules.loc[
+        schedules["status"].eq("COMPLETED") & schedules["start_date"].dt.year.eq(schedules["year"])
+    ]
+    s = s.assign(
+        series=[HISTORICAL_SERIES.get(e, str(e)[-3:]) for e in s["event_id"]],
+        fedex=s["fedex_points"].fillna("").astype(str),
+        additional=s["name"].fillna("").astype(str).str.contains("Additional Event", regex=False),
+    )
+    s = s.loc[
+        s["fedex"].ne("") | s["series"].isin(UNPOINTED) | (s["year"].eq(2027) & s["additional"])
+    ]
+    signature = (
+        s["series"].eq(THE_PLAYERS)
+        | (s["year"].eq(2023) & s["series"].isin(DESIGNATED_2023))
+        | (s["year"].ge(2024) & s["fedex"].eq("700 pts"))
+    )
+    s = s.assign(
+        weight=np.select(
+            [s["series"].isin(MAJORS), signature], [MAJOR_WEIGHT, SIGNATURE_WEIGHT], default=1.0
+        )
+    )
+    # A season without a playoff event has no cut, so none of its events count.
+    playoff = s["start_date"].where(s["series"].eq(PLAYOFF)).groupby(s["year"]).transform("min")
+    s = s.loc[s["start_date"] < playoff]
+    paid = payouts.assign(
+        unmapped=payouts["player_id"].isna() & payouts["money"].gt(0),
+        unpaid=payouts["money"].isna(),
+        duplicate=payouts["player_id"].notna()
+        & payouts.duplicated(["event_id", "player_id"], keep=False),
+        verified=payouts["source"].eq(VERIFIED_SOURCE),
+    )
+    audit = paid.groupby("event_id").agg(
+        paid=("money", "sum"),
+        unmapped=("unmapped", "sum"),
+        unpaid=("unpaid", "sum"),
+        duplicate=("duplicate", "sum"),
+        verified=("verified", "all"),
+    )
+    s = s.join(audit, on="event_id")
+    reconciled = (
+        s["verified"].eq(True)
+        | s["year"].eq(UNAUDITED_SEASON)
+        | (s["paid"] / s["purse"]).between(*RECONCILED)
+    )
+    clean = s[["unmapped", "unpaid", "duplicate"]].eq(0).all(axis=1)
+    s = s.loc[reconciled & clean & s["purse"].gt(0)]
+    s = s.assign(weighted_purse=s["purse"] * s["weight"])
+    return s[["year", "event_id", "series", "weight", "weighted_purse"]].reset_index(drop=True)
+
+
+def _annual_outcomes(payouts: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+    """Per season and player over the counted events: `points`, `started_purse`, `starts`,
+    `major_starts`, `unweighted_money`, `exposure`, `share_bps` and `conditional_bps`."""
+    data = payouts.drop(columns="year").merge(events, on="event_id")
+    missed = data["pos"].astype(str).str.strip().str.upper().isin(MISSED_CUT)
+    data = data.assign(kfgl=data["money"].mask(missed, 0))
+    data = data.assign(points=data["kfgl"] * data["weight"])
+    data = data.loc[data["pos"].ne("DNS") & data["player_id"].notna()]
+    data = data.assign(major_start=data["series"].isin(MAJORS).astype(int))
+    totals = data.groupby(["year", "player_id"], as_index=False).agg(
+        points=("points", "sum"),
+        started_purse=("weighted_purse", "sum"),
+        starts=("event_id", "nunique"),
+        major_starts=("major_start", "sum"),
+        unweighted_money=("kfgl", "sum"),
+    )
+    budget = totals["year"].map(events.groupby("year")["weighted_purse"].sum())
+    return totals.assign(
+        exposure=totals["started_purse"] / budget,
+        share_bps=1e4 * totals["points"] / budget,
+        conditional_bps=1e4 * totals["points"] / totals["started_purse"],
+    )
+
+
+@dataclass(frozen=True)
+class _Inputs:
+    annual: pd.DataFrame
+    covered: frozenset  # seasons with at least one counted event: their outcomes are known
+    skill: pd.DataFrame
+    births: pd.Series
+    status: pd.DataFrame
+    graduates: pd.DataFrame
+    developmental: pd.DataFrame
+    candidates: frozenset
+    first: int | None  # the earliest season any input names
+
+    @classmethod
+    def from_bundle(cls, bundle: InputBundle) -> _Inputs:
+        def known(table: pd.DataFrame) -> pd.DataFrame:
+            return table.loc[table["player_id"].notna()]
+
+        features, payouts = bundle.features, bundle.labels["payouts"]
+        events = _counted_events(features["schedules"], payouts)
+        skill = known(features["skill"]).astype({"year": int})
+        players = known(features["players"]).drop_duplicates("player_id")
+        graduates = known(features["graduates"])
+        results = known(features["developmental"])
+        # A scored finisher without a numeric place (a missed cut) is at the bottom.
+        percentile = 1 - (results["finish"] - 1) / (results["field"] - 1)
+        seasons = (features["schedules"]["year"], payouts["year"], skill["year"])
+        years = [int(y) for s in (*seasons, graduates["season"]) for y in s.dropna()]
+        return cls(
+            annual=_annual_outcomes(payouts, events),
+            covered=frozenset(events["year"]),
+            skill=skill,
+            births=pd.to_datetime(players.set_index("player_id")["birth_date"]),
+            status=known(features["status"]),
+            graduates=graduates,
+            developmental=results.assign(
+                percentile=percentile.where(results["finish"].notna(), 0.0)
+            ),
+            candidates=frozenset(bundle.groups["player_id"].dropna()),
+            first=min(years, default=None),
+        )
+
+
+def _season(inputs: _Inputs, year: int, decided: pd.Timestamp) -> pd.DataFrame:
+    """Season `year`'s cohort with its unfilled features (lags of a season with counted events
+    hold documented zeros), the third lag's share and the season's labels."""
+    start = pd.Timestamp(year, 1, 1)
+    known_by = min(start, decided)
+    decision = year == decided.year + 1
+    annual, skill = inputs.annual, inputs.skill
+    past = annual.loc[annual["year"].between(year - 3, year - 1)]
+    sg = skill.loc[skill["year"].between(year - 3, year - 1)]
+    graduates = inputs.graduates
+    promoted = (
+        graduates.loc[graduates["season"].eq(year) & graduates["known_on"].le(known_by)]
+        .sort_values("known_on", kind="stable")
+        .drop_duplicates("player_id", keep="last")
+        .set_index("player_id")
+    )
+    players = set(past["player_id"]) | set(sg["player_id"]) | set(promoted.index)
+    if decision:
+        players |= inputs.candidates
+    # Every column is reindexed to the cohort: pandas would give an empty frame the index of the
+    # first Series assigned to it, letting an outcome choose a cohort member.
+    cohort = pd.Index(sorted(players), name="player_id")
+    d = pd.DataFrame(index=cohort)
+    d["known_graduate"] = d.index.isin(promoted.index).astype(int)
+    for lag in (1, 2, 3):
+        last = annual.loc[annual["year"].eq(year - lag)].set_index("player_id")
+        for name in LAGGED if lag < 3 else ["share_bps"]:
+            values = last[name].reindex(d.index)
+            # In a season with counted events, a player without a start has a documented zero.
+            d[f"lag{lag}_{name}"] = values.fillna(0) if year - lag in inputs.covered else values
+    # Round-weighted evidence, with a one-season half-life and 25 prior rounds at field average.
+    sg = sg.assign(n=sg["rounds"].fillna(0) * 0.5 ** (year - 1 - sg["year"]))
+    for component in COMPONENTS:
+        valid = sg.dropna(subset=[component])
+        weighted = (valid[component] * valid["n"]).groupby(valid["player_id"]).sum()
+        prior = weighted / (valid.groupby("player_id")["n"].sum() + PRIOR_ROUNDS)
+        d[f"prior_{component}"] = prior.reindex(cohort)
+    d["evidence_rounds"] = sg.groupby("player_id")["n"].sum().reindex(cohort)
+    d["last_sg"] = sg.loc[sg["year"].eq(year - 1)].set_index("player_id")["total"].reindex(cohort)
+    d["sg_observed"] = d["last_sg"].notna().astype(int)
+    ranked = skill.loc[skill["year"].lt(year) & skill["total"].notna()]
+    d["ranked_seasons"] = ranked.groupby("player_id")["year"].nunique().reindex(d.index).fillna(0)
+    d["prior_activity"] = d.index.isin(set(past["player_id"]) | set(sg["player_id"])).astype(int)
+    d["age"] = (start - inputs.births.reindex(d.index)).dt.days / 365.2425
+    d["age_missing"] = d["age"].isna().astype(int)
+    status = inputs.status
+    dated = (
+        status.loc[status["known_on"].le(known_by) & status["effective_on"].le(start)]
+        .sort_values(["effective_on", "known_on"], kind="stable")
+        .drop_duplicates("player_id", keep="last")
+        .set_index("player_id")
+    )
+    d["last_status"] = dated["event"].reindex(d.index)
+    d["restricted"] = d["last_status"].isin(RESTRICTED).astype(int)
+    feeder = _feeder(inputs.developmental, year, known_by)
+    d = d.join(feeder)
+    d["graduate_strength"] = ((31 - promoted["class_rank"]) / 30).clip(0, 1).reindex(cohort)
+    d["college_strength"] = np.nan
+    d["recent_feeder"] = (d.index.isin(feeder.index) | d.index.isin(promoted.index)).astype(int)
+    target = skill.loc[skill["year"].eq(year)].set_index("player_id")["total"]
+    d["target_sg"] = target.reindex(cohort)
+    actual = annual.loc[annual["year"].eq(year)].set_index("player_id")
+    # A finished season with counted events documents every absence; the decision season does not.
+    documented = not decision and year in inputs.covered
+    for name in OUTCOMES:
+        values = actual[name].reindex(d.index)
+        d[name] = values.fillna(0) if documented and name != "conditional_bps" else values
+    d.insert(0, "year", year)
+    return d.reset_index()
+
+
+def _feeder(results: pd.DataFrame, year: int, known_by: pd.Timestamp) -> pd.DataFrame:
+    """Korn Ferry and Q-school features of the players with a result in `year - 1`."""
+    history = results.loc[
+        results["known_on"].lt(pd.Timestamp(year, 1, 1)) & results["known_on"].le(known_by)
+    ]
+    last = history.loc[history["known_on"].ge(pd.Timestamp(year - 1, 1, 1))]
+    current = last.loc[last["route"].eq("kft")]
+    by = current.groupby("player_id")
+    f = pd.DataFrame(index=pd.Index(last["player_id"].unique(), name="player_id"))
+    f["kft_starts"] = by.size()
+    f["kft_schedule_fraction"] = f["kft_starts"] / max(1, current["event_id"].nunique())
+    f["kft_rounds"] = by["rounds"].sum()
+    # Positive is strokes better than the golfers playing the same round.
+    f["kft_scoring"] = by["relative_strokes"].sum() / (f["kft_rounds"] + 20)
+    f["kft_top10s"] = current["finish"].le(10).groupby(current["player_id"]).sum()
+    f["kft_top10"] = f["kft_top10s"] / (f["kft_starts"] + 3)
+    f["kft_finish"] = by["percentile"].mean()
+    two_back = history["known_on"].between(
+        pd.Timestamp(year - 2, 1, 1), pd.Timestamp(year - 2, 12, 31)
+    )
+    older = history.loc[history["route"].eq("kft") & two_back].groupby("player_id")
+    previous = older["relative_strokes"].sum() / (older["rounds"].sum() + 20)
+    f["previous_kft_scoring"] = previous.reindex(f.index)  # not the index of an empty frame
+    q = (
+        last.loc[last["route"].isin(QSCHOOL)]
+        .sort_values("known_on", kind="stable")
+        .drop_duplicates("player_id", keep="last")
+        .set_index("player_id")
+    )
+    for route in QSCHOOL:
+        f[route] = q["route"].eq(route).astype(float)
+    f["q_finish"] = q["percentile"]
+    fifth = q["finish"].eq(5) & ((year != FIFTH_CARD[0]) | (q.index == FIFTH_CARD[1]))
+    f["q_card"] = (q["route"].eq("pga_qschool") & (q["finish"].lt(5) | fifth)).astype(float)
+    return f
+
+
+def _design(base: pd.DataFrame, *, impute: bool) -> pd.DataFrame:
+    """The derived columns of the reference `design`; `impute` applies its fills."""
+    d = base.copy()
+    if impute:
+        lagged = [*LAGS, "lag3_share_bps"]
+        d[lagged] = d[lagged].fillna(0)
+    d["rolling_share_bps"] = (
+        4 * d["lag1_share_bps"] + 2 * d["lag2_share_bps"] + d["lag3_share_bps"]
+    ) / 7
+    age = d["age"].fillna(AGE_CENTER) if impute else d["age"]
+    d["age_centered"] = age - AGE_CENTER
+    d["age_after_36"] = (age - AGE_KNEE).clip(lower=0)
+    d["established"] = d["ranked_seasons"].ge(2).astype(int)
+    d["cohort"] = np.select(
+        [d["established"].eq(1), d["recent_feeder"].eq(1)],
+        ["established", "limited with feeder"],
+        default="limited other",
+    )
+    d["ranked_seasons_capped"] = d["ranked_seasons"].clip(upper=8)
+    d["recent_share"] = np.log1p(d["lag1_share_bps"])
+    d["older_share"] = np.log1p(d["lag2_share_bps"])
+    d["recent_rounds"] = np.log1p(d["evidence_rounds"])
+    d["kft_starts_log"] = np.log1p(d["kft_starts"])
+    if impute:
+        d[CORE + FEEDER] = d[CORE + FEEDER].fillna(0)
+    else:
+        d[UNSOURCED] = np.nan
+    for name in VARY:
+        d[f"limited_{name}"] = d[name] * (1 - d["established"])
+    return d[[*KEY, *FEATURES]]
