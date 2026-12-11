@@ -14,7 +14,7 @@ Run with `uv run fantasygolf ...`.
 | `fantasygolf reconcile` | planned | Reconcile player names across sources. |
 | `fantasygolf build-features` | planned | Build model features in DuckDB. |
 | `fantasygolf tiers` | planned | Compute the league tiers. |
-| `fantasygolf backtest --manifest RUN_JSON --output-dir DIR --offline --reference DIR` | available | Replay runs of past seasons and check their forecasts and picks against frozen reference reports in a discrepancy ledger. |
+| `fantasygolf backtest --manifest RUN_JSON --output-dir DIR --offline [--reference DIR]` | available | Score runs of past seasons against their outcomes (probability and payout metrics, paired picks with season-block errors, the common candidate set); with `--reference`, check their forecasts and picks against frozen reference reports in a discrepancy ledger instead. |
 | `fantasygolf predict --manifest RUN_JSON --output-dir DIR --offline` | available | Register (or replay) a run: per-player expected points and one pick per entry-form group. |
 | `fantasygolf trade-check` | planned | Compare a proposed trade. |
 
@@ -36,12 +36,54 @@ uv run fantasygolf predict --manifest runs/incumbent-2027.json --output-dir repo
 
 The run registers as `reports/runs/incumbent-2027/` with `forecasts.csv`, `picks.csv` (equal
 forecasts go to the lower `player_id`) and `manifest.json` (input, model, rule, code and
-environment hashes, output hashes, and `exploratory` or `prospective` status). Running it again
-replays it and must reproduce the same bytes; a changed spec, input file or method needs a new
-`run_id`. `backtest` takes a list of specs and `--reference DIR` with the frozen
-`kfgl_form_player_forecasts.csv` and `kfgl_form_picks.csv`, and writes `ledger.csv` and
+environment hashes, output hashes, `exploratory` or `prospective` status, the `timing` and
+`evidence` labels and the `comparison_key`). Running it again replays it and must reproduce the
+same bytes; a changed spec, input file or method needs a new `run_id`. Optional spec keys label
+the run: `"timing"` is `"preseason"` (the default: forecast at the cutoff) or `"diagnostic"`
+(made with hindsight, such as the realized purses), and `"evidence"` is `"proxy"` (the default)
+or `"real"` when the input root's `manual/entry_form.xlsx` is that season's actual form.
+
+### Backtest
+
+`backtest` takes a list of specs, runs each one (registering or replaying it) and scores every
+run whose season has payouts in its input root, on that season's scope events:
+
+```sh
+uv run fantasygolf backtest --manifest runs/backtest.json --output-dir reports/runs --offline
+```
+
+It writes `scores.csv`, `probabilities.csv`, `reliability.csv`, `decisions.csv`,
+`common_set.csv`, `summary.csv`, `pairs.csv` and `evaluation.json` to `reports/backtest`
+(`--report` to change it):
+
+- Metrics: Brier score, log loss and a reliability table for every entry, cut, win, top-5 and
+  top-10 probability a method gives; a missing probability is `unsupported`, never a zero. The
+  registered methods forecast season points only, so their probabilities are all unsupported.
+  Payout MAE and RMSE of the season points against the realized KFGL points (money x weight at
+  the scope events), and interval coverage when a method gives an interval, over the same
+  candidates as the paired picks (those every compared method forecasts).
+- Top-k targets: win is top 1; the registered tie rule is `inclusive_position` (a T5 is in the
+  top 5, as the frozen benchmarks counted it); `fractional_slot` shares the slots among the tied
+  players instead. Forecasts targeting another rule are refused, never mixed.
+- Paired picks: each method's pick per group (highest forecast, equal forecasts to the lower
+  `player_id`) on the candidates every compared method forecasts, its realized points and regret
+  against the group's best. The unit is the season: means and standard errors are over season
+  totals, never over groups or candidates, so three seasons are three draws however many groups
+  they hold.
+- Matching: methods compared in one season, timing and evidence label must share the comparison
+  key (season, events, purse assumptions and weights, entry form, scoring and availability
+  rules), else the command exits 1; a candidate one method cannot forecast is dropped for all and
+  listed in `common_set.csv` with the methods that lack him.
+- Frozen folds: a run is scored only on its own season, the first starting after its cutoff, and
+  its models read only earlier seasons, so each scored season is an expanding-window fold.
+- Evidence: a season whose payouts were in the inputs is `exploratory`; few seasons have an
+  actual entry form (`evidence: real`), so the results describe exploratory evidence, not a
+  validated edge.
+
+With `--reference DIR` (the frozen `kfgl_form_player_forecasts.csv` and `kfgl_form_picks.csv`),
+`backtest` checks the runs against those reports instead, and writes `ledger.csv` and
 `summary.json` to `reports/reproduction` (`--ledger` to change it). `docs/design.md` (Research
-runs) has the schemas.
+runs, Backtest evaluation) has the schemas.
 
 ## Access evidence
 

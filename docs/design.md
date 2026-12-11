@@ -1120,7 +1120,7 @@ A forecast is evidence only when it can be traced to its inputs and reproduced. 
 registers one method's forecast of one season, from one input root, under a `run_id`, and writes
 its per-player forecasts and one pick per entry-form group. `fantasygolf predict` and
 `fantasygolf backtest` drive it; both read only the input root (they never fetch) and write only
-the registry and, for `backtest`, the ledger.
+the registry and, for `backtest`, the ledger or the evaluation report.
 
 ### Public interface
 
@@ -1129,6 +1129,7 @@ the registry and, for `backtest`, the ledger.
 | `run(manifest: Path, output_dir: Path, *, offline: bool) -> dict` | Registers the spec in the file `manifest` in the registry `output_dir` as `output_dir/<run_id>/`, or replays it when it is registered, and returns the run's manifest. `offline=False` raises `ValueError`: runs never fetch. |
 | `register_run(spec: dict, root: Path) -> Path` | Registers a spec (its `input_root` absolute) without forecasting: `root/<run_id>/manifest.json` with empty `outputs`, which the first `run` fills. Returns the directory. |
 | `reproduce(manifest, output_dir, reference, ledger, *, offline) -> dict` | Runs every spec in `manifest` (one spec or a list) as `run` does and compares each run with the frozen reports in `reference` (below). |
+| `evaluate_runs(manifest, output_dir, report, *, offline) -> dict` | Runs every spec in `manifest` as `run` does and scores the runs against their seasons' outcomes with `research_evaluation.evaluate` (Backtest evaluation). |
 
 ### Run spec (`run.json`)
 
@@ -1141,6 +1142,8 @@ the registry and, for `backtest`, the ledger.
 | `seed` | integer, passed to `forecast` |
 | `scope` | `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`: the season's events, purse assumptions and KFGL weights, the `ForecastScope` events |
 | `status` | optional: `prospective` or `exploratory` asks for that status (below) |
+| `timing` | optional: `preseason` (default), a forecast made at the cutoff, or `diagnostic`, one made with hindsight (realized purses, a declared field) |
+| `evidence` | optional: `proxy` (default) or `real`, when the input root's entry form is the season's actual form |
 
 Any other key, a missing key or an unknown method raises `ValueError` before anything is read.
 The candidates are the entry form's names that resolve to a `player_id`, sorted by id.
@@ -1154,8 +1157,14 @@ The candidates are the entry form's names that resolve to a `player_id`, sorted 
   forecasts go to the lower `player_id` (string order), whatever the form's order, through
   `picks.rank_tiers` on the candidates sorted by id. A name that resolves to no player is never
   picked; a group with no forecast candidate keeps its row with the other columns blank.
-- `manifest.json`: `run_id`, `method`, `cutoff`, `season`, `seed`, `scope`, `status`, `hashes`,
-  `outputs` (file name -> sha256 of its bytes) and `spec` (the spec as given).
+- `manifest.json`: `run_id`, `method`, `cutoff`, `season`, `seed`, `scope`, `status`, `timing`,
+  `evidence`, `hashes`, `comparison_key`, `outputs` (file name -> sha256 of its bytes) and `spec`
+  (the spec as given).
+- `comparison_key`: sha256 of the canonical JSON of what methods must share to be compared: the
+  season, the scope events sorted by `event_id` (purse assumptions and weights included), the
+  entry form's resolved `(group, player_id)` pairs and the scoring and availability rules. It
+  never reads the method, seed, `run_id` or labels, so methods on one scope share it. It is not
+  identity: a run registered before it existed replays unchanged, and the backtest recomputes it.
 
 CSVs are UTF-8 with `\n` line ends and pandas' shortest round-trip floats, so identical forecasts
 give identical bytes.
@@ -1223,8 +1232,134 @@ an input root whose `manual/entry_form.xlsx` is that season's form.
 - A registered run keeps its status; status is decided once, at registration.
 - `register_run` refuses a relative `input_root`: a spec object has no folder to resolve it
   against.
-- `backtest` is the reproduction check against frozen reports, not #14's walk-forward strategy
-  backtest, which no landed ticket defines yet.
+- `backtest --reference` is the reproduction check against frozen reports; without
+  `--reference`, `backtest` is the evaluation (Backtest evaluation).
+- `timing` and `evidence` are optional with conservative-for-claims defaults: `preseason`,
+  because a run's features and fits are as of its cutoff by construction, and `proxy`, because
+  claiming the season's actual entry form must be explicit. They are kept out of the spec when
+  absent, so specs and runs registered before the labels existed replay unchanged.
+
+## Backtest evaluation (`fantasygolf.research_evaluation`)
+
+A backtest scores frozen forecasts against what happened, on matched comparison sets, with the
+season as the unit of variation. `evaluate` is a pure function of its frames; `fantasygolf
+backtest` (without `--reference`) feeds it the registered runs through `research.evaluate_runs`.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `evaluate(forecasts, outcomes, groups, *, protocol: dict) -> EvaluationReport` | Scores the forecasts' probabilities and season points and every method's pick per group; ValueError on an unknown tie rule, kind or probability outside [0, 1], forecasts declaring another tie rule, or methods of one timing, evidence and season under different `comparison_key`s. |
+| `EvaluationReport` | dataclass: `protocol`, `scores`, `probabilities`, `reliability`, `decisions`, `common_set`, `summary`, `pairs` (below). |
+
+### Inputs
+
+- `forecasts`: one row per `method`, `timing`, `evidence`, `season`, `event_id`, `player_id`,
+  with `comparison_key`; `kind` is `learned` (default) or `uniform_rank`. A season row (no
+  `event_id`) has `expected_points` and optionally `points_lo`, `points_hi`; an event row has
+  `p_entry`, `p_cut`, `p_win`, `p_top5`, `p_top10`. A missing value or column is unsupported and
+  never scored; 0 is a forecast and is scored. An optional `top_k_ties` declares the rule the
+  method's top-k probabilities target.
+- `outcomes`: one row per `season`, `event_id`, `player_id`: `entered`, `made_cut`, `finish`
+  (tied players share the tie's best position; missing when he did not finish) and `points`. A
+  player's realized season value is the sum of his `points` over the season's events, 0 when he
+  has none. Seasons and events without outcome rows are not scored.
+- `groups`: `season`, `evidence`, `group`, `player_id`: the entry form of that label. A
+  candidate listed twice is one candidate; rows without a `player_id` are ignored.
+
+### Protocol and top-k targets
+
+`protocol["top_k_ties"]` is required: `inclusive_position` or `fractional_slot`. Win is top 1.
+Inclusive: the top-k label is 1 when `finish <= k`. Fractional: the `t` players tied at `finish`
+share the slots of the top k they occupy, label = min(max(k - finish + 1, 0), t) / t (three tied
+for 4th each get 2/3 of a top-5). Entry and cut labels are `entered` and `made_cut`. A player
+forecast at an event with outcomes but without his own row did not enter.
+
+### Rules
+
+- Uniform rank: a `uniform_rank` method's event rows declare each event's field; each of its n
+  distinct entrants gets p_win = 1/n, p_top5 = min(5, n)/n, p_top10 = min(10, n)/n. Its p_entry
+  and p_cut are unsupported: ranking uniformly within a declared field is conditional on that
+  field, not a participation model.
+- Labels: rows with different `timing` or `evidence` are never pooled; every table keys on both.
+  `preseason` is made at the draft cutoff, `diagnostic` conditional on hindsight; `real` scores
+  the season's actual entry form, `proxy` another one.
+- Common set: in each timing, evidence and season, the methods with season rows are compared on
+  the group candidates every one of them forecasts. A candidate one lacks is dropped for all and
+  listed with the methods that lack him.
+- Decision: per method and group, the kept candidate with the highest `expected_points`, equal
+  forecasts to the lower `player_id`; `points` is his realized season value, `best` the highest
+  among the kept candidates and `regret` = best - points. On one common set `best` is shared, so
+  a regret difference is minus the points difference.
+- Season blocks: a method's season total sums its decisions of the season. Means and standard
+  errors are over season totals: se = sample standard deviation (ddof 1) / sqrt(seasons), NaN
+  for one season. Groups and candidates are never units: twenty picks of one season are one
+  draw, so a few seasons give wide errors whatever the candidate count.
+
+### Report
+
+- `scores`: `method`, `kind`, `timing`, `evidence`, `target`, `metric`, `value`, `n`, `status`.
+  Probability targets have `brier` (mean (p - y)^2) and `log_loss` (mean -(y ln p + (1 - y)
+  ln(1 - p)), infinite for a 0 or 1 that missed); `points` has `mae`, `rmse` (the season rows of
+  the common set's included candidates against the realized value) and `coverage` (share of those
+  rows with an interval holding it), so every method's points metrics and `n` cover the same
+  players; a forecast of a player in no group is not scored. With no value `status` is
+  `unsupported`, `value` NaN and `n` 0.
+- `probabilities`: every scored probability with its `forecast` and `label`.
+- `reliability`: per method, labels and target, the forecasts binned by tenths (`bin_low` 0.0 to
+  0.9, 1.0 in the top bin): `n`, `forecast_mean`, `label_mean`.
+- `decisions`: `method`, `timing`, `evidence`, `season`, `group`, `player_id`, `points`, `best`,
+  `regret`, `candidates` (kept).
+- `common_set`: `timing`, `evidence`, `season`, `group`, `player_id`, `included`, `reason`.
+- `summary`: per method and labels, `seasons`, `points_mean`, `points_se`, `regret_mean`,
+  `regret_se`.
+- `pairs`: per labels and ordered pair `method` != `versus`, their common `seasons`,
+  `points_diff_mean` and `points_diff_se` of the season-total differences.
+
+### `fantasygolf backtest`
+
+`research.evaluate_runs` runs every spec of `--manifest` as `run` does (registering or
+replaying), then builds the frames from the registry and each run's input root:
+
+- forecasts: the run's `forecasts.csv` as season rows, `kind` `learned`, with the run's `method`,
+  `season`, `timing`, `evidence` and `comparison_key`. Registered runs carry no event rows, so
+  every probability target is reported `unsupported`.
+- outcomes: the input root's payouts of the run's season at its scope events: `points` = money x
+  the scope weight, `entered` unless `DNS`, `finish` the numbered position (`T4` is 4), `made_cut`
+  when there is one.
+- groups: the input root's entry form, resolved candidates only, under the run's `evidence`.
+
+A run whose season has no payouts at its scope events is listed with `scored: false`. The command
+refuses (exit 1) two scored runs of one method, season and labels, runs of one season with other
+scope events or weights, other entry forms under one evidence label, or other outcomes. It writes
+the report's tables as CSV and `evaluation.json` (`protocol`, `runs`: each run's `run_id`,
+`method`, `cutoff`, `season`, `timing`, `evidence`, `comparison_key`, `status`, `events`,
+`events_with_outcomes` and `scored`; `season_blocks`: the seasons decided per timing and evidence)
+to `--report` (default `reports/backtest`). The protocol is `inclusive_position`.
+
+### Frozen folds and evidence limits
+
+- Each run is scored only on its own season, the first starting after its cutoff; its features
+  are as of the cutoff and its models fit on earlier seasons (Baseline models, Fit cutoffs and
+  folds). A list of runs with cutoffs a season apart is an expanding-window backtest whose folds
+  were frozen when they registered.
+- A season whose payouts are in the input root registers `exploratory`, so a backtest is a trial
+  on inspected seasons, not prospective validation. A `prospective` run's input root lacks its
+  season's outcomes, so it is listed unscored.
+- Only seasons with an actual entry form can be `real`; the rest are proxies. The number of
+  seasons in `summary` and `season_blocks` bounds every claim: with two or three real seasons a
+  standard error is a rough guide and a pair's sign is not established.
+
+### Rulings
+
+- The evaluation is the default mode of `backtest`; `--reference` selects the reproduction
+  ledger, so one command does not run every spec twice.
+- The protocol of the registered runs is `inclusive_position`, the convention of the frozen
+  benchmarks (`T1` wins, `pos <= 5`); none of them forecasts a top-k probability yet.
+- Methods are compared per timing, evidence and season, so a method missing one season drops out
+  of that season only; `pairs` use the seasons both methods have.
+- Seasons and events without outcome rows are skipped rather than scored as zeros, and a
+  candidate without an outcome row in a scored season realized 0.
 
 ## League intake (`fantasygolf.league_intake`)
 
