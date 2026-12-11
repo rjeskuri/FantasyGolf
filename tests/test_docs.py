@@ -28,3 +28,17 @@ def test_design_documents_roster_contract():
     section = match.group(1)
     for name in ("apply_action", "begin_playoffs", "RosterState", "Action", "UnresolvedRule"):
         assert name in section, f"roster section does not document {name}"
+
+
+def test_design_documents_weekly_choice_contract():
+    text = (ROOT / "docs" / "design.md").read_text()
+    match = re.search(
+        r"^## [^\n]*`fantasygolf\.weekly_choice`[^\n]*\n(.*?)(?=^## |\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match, "docs/design.md has no section for fantasygolf.weekly_choice"
+    section = match.group(1)
+    names = ("fit_choice", "predict_choices", "sample_fields", "compare_participation", "NO_START")
+    for name in names:
+        assert name in section, f"weekly choice section does not document {name}"

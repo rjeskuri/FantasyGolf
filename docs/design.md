@@ -1442,3 +1442,146 @@ record. Two people with one name share one id; split them by hand in `entrants.c
 - A record path may climb out of the manifest's directory (`../../manual/...`), so a local-only
   manifest under `data/private/league/` can list workbooks in place; the output root still may
   not lie in the manifest's directory or hold a record.
+
+## Weekly choice (`fantasygolf.weekly_choice`)
+
+A player plays at most one event a week, and a week he skips is a choice too. The module fits that
+weekly choice over his possible events plus no start, turns it into one probability vector per
+player and week, samples joint fields that respect weekly exclusivity, field capacities and
+conditional qualification routes, and compares the learned participation with the base and capped
+benchmarks under one conditional performance forecast. It imports `baseline_models.cap_week` and
+`research_evaluation.evaluate` and otherwise only numpy and pandas.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `NO_START` | `"NO_START"`: the `event_id` of the no-start outcome in every probability frame. |
+| `fit_choice(history, *, fit_before: str) -> ChoiceModel` | Fits the model below on the `history` rows whose `week` is strictly before `fit_before`. ValueError on an event class outside `major`, `signature`, `regular` or a player-week with two starts. |
+| `predict_choices(model, candidates, evidence) -> DataFrame` | One row per `candidates` row (`player_id`, `week`, `event_id`, `event_class`) plus one `NO_START` row per player and week: `player_id`, `week` (as given), `event_id`, `probability`; each player-week sums to one. `evidence` is `player_id`, `event_id`, `status` (as `access/<cutoff>.csv`); a missing row is unknown access. |
+| `sample_fields(probabilities, capacities, *, seed: int, draws: int) -> DataFrame` | The starts of every draw: `draw_id` (0 to `draws - 1`), `week`, `event_id`, `player_id`, at most one row per draw, week and player and at most `capacity` players per event (`capacities`: `event_id`, `capacity`; an event without a row is uncapped). Same seed, same frame. |
+| `compare_participation(base, learned, performance, outcomes, groups, cohorts, *, season: int) -> ParticipationReport` | Scores the `base`, `capped` and `learned` variants (below); ValueError on a participation row without a `performance` row. |
+
+`ChoiceModel` holds `fit_before`, `intercept`, `classes` and `statuses` (name -> effect),
+`players` (player_id -> pooled effect) and `player_weeks` (the training player-weeks).
+`ParticipationReport` holds `forecasts`, `count_calibration` and `evaluation` (an
+`EvaluationReport`).
+
+### Model
+
+A multinomial logit per player-week. No start has utility 0; a possible event `e` of player `j`
+has `u = intercept + class(e) + status(j, e) + player(j)`, and its probability is `exp(u) / (1 +
+sum of exp(u) over his open events)`, no start taking `1 / (1 + ...)`. Adding an event to a week
+draws probability from no start and from the week's other events alike, so a week with a major
+and its opposite field has a higher start probability than a week with one event.
+
+- `class`: `major`, `signature` or `regular`, each a deviation from the intercept, so a class
+  without training rows gets the intercept.
+- `status`: the access status known at the decision, `listed`, `alternate` or `possible`; no row
+  and any other status (`started` included) are unknown access with effect 0.
+- `player`: the partial pooling. Every player effect has the prior N(0, 1): a short history is
+  pulled toward the population, a long one is believed, and a player without history gets 0,
+  the population's choice. With the test fixture, one start in one week moves a player's effect
+  to 0.40, while 11 starts in 12 weeks give 1.31.
+
+The fit is the posterior mode (MAP) under the priors below: Newton's method with step halving on
+the log posterior, which is concave. A week holds one player, so the player block of the Hessian
+is diagonal and each step solves only the seven global effects through their Schur complement.
+It stops when no parameter moves by more than `TOL` or after `MAX_ITER` steps.
+
+| constant | default | role |
+|---|---|---|
+| `PRIOR_SD["player"]` | 1.0 logit | the pooling: a player's start propensity around the population |
+| `PRIOR_SD["class"]` | 1.0 logit | a class around the intercept |
+| `PRIOR_SD["status"]` | 1.0 logit | a status around unknown access |
+| `PRIOR_SD["intercept"]` | 10.0 logit | nearly free |
+| `MAX_ITER` | 100 | Newton steps |
+| `TOL` | 1e-10 | largest parameter change counted as converged |
+
+### Fit and cutoff
+
+- `history` has one row per player, week (`YYYY-MM-DD`, the Monday of the Monday-Sunday week) and
+  event he could have played (his choice set), with `event_class`, `status` (optional) and
+  `started`. A player-week without a start is a no start.
+- Only rows with `week` strictly before `fit_before` are read, before anything else is derived,
+  so a row on or after the cutoff changes nothing.
+- An `excluded` row is no choice and leaves the choice set (unless he started there anyway); a
+  player-week left without rows says nothing and drops out.
+
+### Access evidence
+
+Only an `excluded` row sets an event's probability to exactly 0, and only for that player at that
+event: its weight is removed and the rest of his week renormalizes. Missing tour membership,
+absence from a published field, a `possible` route and an `alternate` (an unconfirmed commitment)
+never do, so a major keeps a positive probability for a player the evidence does not exclude.
+
+### Field sampler
+
+`sample_fields` walks the weeks in date order, every draw at once:
+
+1. Routes: a row with a `route_event` is open only in a draw where its player started
+   `route_event` in an earlier week and that start earned the route. One uniform per draw, player
+   and route event is the simulated result; it earns a row's route when below the row's
+   `p_route` (missing: 1), so two rows routed through one start share the result. A route event
+   in the same or a later week is not decided yet and never opens the row. A closed row's weight
+   is 0 in that draw.
+2. Choice: each player-week draws one row from its open weights and its no-start weight (the
+   `NO_START` row's probability, or 1 minus the event rows' sum when there is none), renormalized.
+   A row's `probability` is therefore his choice given that its route is open.
+3. Capacity: when more players choose a capped event than it has room for, a random priority per
+   draw seats as many as fit, so who gets the slots varies between draws, never by player order.
+   The event is then full in that draw, and the players it turned away choose again from their
+   other open options, no start included, until no event is oversubscribed.
+
+The frame holds starts only; a player-week without a row did not start. Without capacities or
+routes each player-week is one draw from its vector, so a row's sampled share approaches its
+probability. With them the sampled marginals differ from the predicted probabilities, and by
+design: a full field seats fewer players than chose it and pushes the rest to their opposite
+field or to no start (the capped event's share falls, the others' rise), and a routed row's
+sampled share is its probability times the share of draws that opened the route (P(start at the
+route event earlier) x `p_route`). Players are otherwise independent within a draw.
+
+### Variant comparison
+
+`compare_participation` holds the conditional performance, the rules and the comparison set fixed
+and changes only participation:
+
+- `base`: event-base-v1's marginal starts (`player_id`, `week`, `event_id`, `p_start`), events
+  independent, so a week may sum above one.
+- `capped`: `base` through `cap_week` (Baseline models), the opportunity-capped-v1 rule. It
+  keeps the reference `opportunity.py` rescaling of marginal starts as a benchmark only: the
+  rescaled probabilities say nothing about which event a player chose and carry no dated
+  commitment evidence (The capped benchmark's limits).
+- `learned`: `predict_choices`' frame; an event row's `probability` is its `p_start`, its
+  `NO_START` rows are no start and never appear in the report.
+
+The report:
+
+- `forecasts`: one row per `method`, `player_id`, `week` and `event_id`: `season`, `p_start`,
+  `points_if_started` (the `performance` frame's), `expected_points` = p_start x
+  points_if_started, and `comparison_key`: a SHA-256 of the season, the performance events,
+  the season's entry-form groups (`evidence`, `group`, `player_id`) and the conditional
+  performance. The participation frames are never in it, so the three variants of a report share
+  one key and a change of payout or groups changes it.
+- `count_calibration`: one row per `method` and `cohort` (the `cohorts` frame's `player_id`,
+  `cohort`; a player may sit in several): `players` (members with forecasts), `expected_starts`
+  (their summed `p_start`) and `realized_starts` (their `outcomes` rows of the season with
+  `entered`; a DNS is no start).
+- `evaluation`: `evaluate` on each method's season rows (a player's `expected_points` summed over
+  events) and event rows (`p_entry` = `p_start`, so the evaluator's Brier score, log loss and
+  reliability measure participation), `timing` `preseason`, once per `evidence` label of the
+  season's groups (`real` when there are none), under `inclusive_position`. Its `decisions`,
+  `common_set` and `pairs` are the group picks and the paired season-total differences of the
+  variants.
+
+### Rulings
+
+- `NO_START` is the string `"NO_START"`; `sample_fields` writes no `NO_START` rows.
+- Status is an effect in the learned model, not a filter: `listed` raises a start's odds and
+  `possible` may lower them, but only `excluded` removes an event.
+- A player turned away by a full field chooses again rather than defaulting to no start, and
+  seating within an oversubscribed field is a uniform random priority: the sampler has no
+  ranking of alternates.
+- Two rows routed through one start share its simulated result; `p_route` defaults to 1.
+- The evaluation's season rows are `preseason`, the participation forecasts being made at the
+  cutoff; the `capped` rule is `cap_week` itself, imported rather than restated.
