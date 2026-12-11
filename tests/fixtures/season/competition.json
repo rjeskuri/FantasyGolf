@@ -1,0 +1,138 @@
+{
+  "about": "Synthetic competitions for tests/test_season_simulation.py: formats, documented paid schedules and advertised purses. Amounts are small round dollars, not real purses. Several schedules pay more than the advertised purse on purpose (extra finishers paid beyond it), and bonus rows are payments outside the purse. The regular (0.5) weight is synthetic; signature (0.6) and major (0.75) follow the league example used in tests/fixtures/scoring/payouts.json.",
+  "rules": {
+    "version": "kfgl-synthetic-sim-1",
+    "weights": {"regular": 0.5, "signature": 0.6, "major": 0.75}
+  },
+  "events": {
+    "exact_cut": {
+      "format": "individual",
+      "event_class": "regular",
+      "missed_cut": "ineligible",
+      "format_version": "stroke72-cut-v1",
+      "rounds": 4,
+      "cut": {"after_round": 2, "top": 5},
+      "advertised_purse_usd": 2400,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 1000, "evidence": "synthetic breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 600, "evidence": "synthetic breakdown, 2nd"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 400, "evidence": "synthetic breakdown, 3rd"},
+        {"kind": "position", "position": 4, "player_id": null, "amount_usd": 250, "evidence": "synthetic breakdown, 4th"},
+        {"kind": "position", "position": 5, "player_id": null, "amount_usd": 150, "evidence": "synthetic breakdown, 5th"},
+        {"kind": "position", "position": 6, "player_id": null, "amount_usd": 100, "evidence": "synthetic breakdown, 6th: an extra finisher paid beyond the advertised purse"},
+        {"kind": "position", "position": 7, "player_id": null, "amount_usd": 80, "evidence": "synthetic breakdown, 7th: an extra finisher paid beyond the advertised purse"},
+        {"kind": "missed_cut", "position": null, "player_id": null, "amount_usd": 20, "evidence": "synthetic missed-cut payment, each professional"},
+        {"kind": "bonus", "position": null, "player_id": "d", "amount_usd": 50, "evidence": "synthetic bonus outside the purse"}
+      ]
+    },
+    "no_cut_signature": {
+      "format": "individual",
+      "event_class": "signature",
+      "missed_cut": null,
+      "format_version": "stroke72-nocut-v1",
+      "rounds": 4,
+      "cut": null,
+      "advertised_purse_usd": 1000,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 500, "evidence": "synthetic breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 300, "evidence": "synthetic breakdown, 2nd"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 200, "evidence": "synthetic breakdown, 3rd"},
+        {"kind": "position", "position": 4, "player_id": null, "amount_usd": 100, "evidence": "synthetic breakdown, 4th"}
+      ]
+    },
+    "team_classic": {
+      "format": "team",
+      "event_class": "regular",
+      "missed_cut": null,
+      "format_version": "team72-nocut-v1",
+      "rounds": 4,
+      "cut": null,
+      "advertised_purse_usd": 1500,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 400, "evidence": "synthetic team breakdown, 1st, each partner"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 250, "evidence": "synthetic team breakdown, 2nd, each partner"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 150, "evidence": "synthetic team breakdown, 3rd, each partner"},
+        {"kind": "position", "position": 4, "player_id": null, "amount_usd": 80, "evidence": "synthetic team breakdown, 4th, each partner"}
+      ]
+    },
+    "withdrawn_open": {
+      "format": "individual",
+      "event_class": "regular",
+      "missed_cut": null,
+      "format_version": "stroke72-nocut-v1",
+      "rounds": 4,
+      "cut": null,
+      "advertised_purse_usd": 300,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 200, "evidence": "synthetic breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 100, "evidence": "synthetic breakdown, 2nd"}
+      ]
+    },
+    "season_cut": {
+      "format": "individual",
+      "event_class": "regular",
+      "missed_cut": "eligible",
+      "format_version": "stroke72-cut-v1",
+      "rounds": 4,
+      "cut": {"after_round": 2, "top": 5},
+      "advertised_purse_usd": 1500,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 500, "evidence": "synthetic breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 300, "evidence": "synthetic breakdown, 2nd"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 200, "evidence": "synthetic breakdown, 3rd"},
+        {"kind": "position", "position": 4, "player_id": null, "amount_usd": 150, "evidence": "synthetic breakdown, 4th"},
+        {"kind": "position", "position": 5, "player_id": null, "amount_usd": 120, "evidence": "synthetic breakdown, 5th"},
+        {"kind": "position", "position": 6, "player_id": null, "amount_usd": 100, "evidence": "synthetic breakdown, 6th"},
+        {"kind": "position", "position": 7, "player_id": null, "amount_usd": 80, "evidence": "synthetic breakdown, 7th"},
+        {"kind": "position", "position": 8, "player_id": null, "amount_usd": 60, "evidence": "synthetic breakdown, 8th"},
+        {"kind": "missed_cut", "position": null, "player_id": null, "amount_usd": 15, "evidence": "synthetic missed-cut payment, each professional"}
+      ]
+    },
+    "season_opposite": {
+      "format": "individual",
+      "event_class": "regular",
+      "missed_cut": null,
+      "format_version": "stroke72-nocut-v1",
+      "rounds": 4,
+      "cut": null,
+      "advertised_purse_usd": 400,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 200, "evidence": "synthetic breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 120, "evidence": "synthetic breakdown, 2nd"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 80, "evidence": "synthetic breakdown, 3rd"}
+      ]
+    },
+    "season_signature": {
+      "format": "individual",
+      "event_class": "signature",
+      "missed_cut": null,
+      "format_version": "stroke72-nocut-v1",
+      "rounds": 4,
+      "cut": null,
+      "advertised_purse_usd": 1000,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 450, "evidence": "synthetic breakdown, 1st"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 250, "evidence": "synthetic breakdown, 2nd"},
+        {"kind": "position", "position": 3, "player_id": null, "amount_usd": 150, "evidence": "synthetic breakdown, 3rd"},
+        {"kind": "position", "position": 4, "player_id": null, "amount_usd": 100, "evidence": "synthetic breakdown, 4th"},
+        {"kind": "position", "position": 5, "player_id": null, "amount_usd": 80, "evidence": "synthetic breakdown, 5th"},
+        {"kind": "position", "position": 6, "player_id": null, "amount_usd": 60, "evidence": "synthetic breakdown, 6th: an extra finisher paid beyond the advertised purse"},
+        {"kind": "position", "position": 7, "player_id": null, "amount_usd": 40, "evidence": "synthetic breakdown, 7th: an extra finisher paid beyond the advertised purse"},
+        {"kind": "bonus", "position": null, "player_id": "p03", "amount_usd": 25, "evidence": "synthetic bonus outside the purse"}
+      ]
+    },
+    "season_match_play": {
+      "format": "match_play",
+      "event_class": "regular",
+      "missed_cut": null,
+      "format_version": "match-play-v1",
+      "rounds": 4,
+      "cut": null,
+      "advertised_purse_usd": 500,
+      "schedule": [
+        {"kind": "position", "position": 1, "player_id": null, "amount_usd": 300, "evidence": "synthetic breakdown, winner"},
+        {"kind": "position", "position": 2, "player_id": null, "amount_usd": 200, "evidence": "synthetic breakdown, runner-up"}
+      ]
+    }
+  }
+}
