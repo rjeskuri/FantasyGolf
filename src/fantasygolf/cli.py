@@ -109,7 +109,7 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
 
 
 def _backtest(args: argparse.Namespace) -> int:
-    from fantasygolf import league_replay, research
+    from fantasygolf import league_replay, policy_replay, research
 
     paths = Paths.from_env()
     ledger = args.ledger or paths.reports / "reproduction"
@@ -119,9 +119,12 @@ def _backtest(args: argparse.Namespace) -> int:
         if analysis is not None:
             if args.reference is not None:
                 raise ValueError(f"--reference checks run specs, not the {analysis!r} analysis")
-            summary = league_replay.replay_runs(
-                args.manifest, args.output_dir, report, offline=args.offline
+            replay = (
+                policy_replay.backtest_policies
+                if analysis == policy_replay.ANALYSIS
+                else league_replay.replay_runs
             )
+            summary = replay(args.manifest, args.output_dir, report, offline=args.offline)
         elif args.reference is None:
             summary = research.evaluate_runs(
                 args.manifest, args.output_dir, report, offline=args.offline
@@ -133,6 +136,13 @@ def _backtest(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"fantasygolf backtest: {exc}", file=sys.stderr)
         return 1
+    if analysis == policy_replay.ANALYSIS:
+        labels = ", ".join(f"{s} {label}" for s, label in summary["seasons"].items())
+        print(
+            f"replayed {len(summary['seasons'])} seasons ({labels}) under "
+            f"{', '.join(policy_replay.POLICIES)}; report in {report}"
+        )
+        return 0
     if analysis is not None:
         print(
             f"replayed {len(summary['runs'])} runs under {len(summary['rules'])} rule versions: "
@@ -155,6 +165,51 @@ def _backtest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _configure_trade_check(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        metavar="TRADE_JSON",
+        help="run spec, rules, roster and trade; docs/design.md, Policy replay",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        metavar="DIR",
+        help="run registry: the run is registered in DIR/<run_id>/",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        metavar="DIR",
+        help="directory of trade_check.json (default: reports/trade-check)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="replay from the input root without the network (required: runs never fetch)",
+    )
+
+
+def _trade_check(args: argparse.Namespace) -> int:
+    from fantasygolf import policy_replay
+
+    report = args.report or Paths.from_env().reports / "trade-check"
+    try:
+        checked = policy_replay.check_trade(
+            args.manifest, args.output_dir, report, offline=args.offline
+        )
+    except (OSError, ValueError) as exc:
+        print(f"fantasygolf trade-check: {exc}", file=sys.stderr)
+        return 1
+    gain = checked["expected_gain"]
+    verdict = "no swap evaluated" if gain is None else f"expected gain {gain:,.0f} points"
+    print(f"{checked['run_id']} ({checked['label']}): {verdict}; report in {report}")
+    return 0
+
+
 COMMANDS: list[Command] = [
     Command(
         "collect-international",
@@ -173,6 +228,12 @@ COMMANDS: list[Command] = [
         "Score runs of past seasons against their outcomes, or check them against frozen reports.",
         _backtest,
         _configure_backtest,
+    ),
+    Command(
+        "trade-check",
+        "Check a proposed swap against holding over a run's scenarios, with legal allowances.",
+        _trade_check,
+        _configure_trade_check,
     ),
 ]
 

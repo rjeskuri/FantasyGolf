@@ -14,9 +14,9 @@ Run with `uv run fantasygolf ...`.
 | `fantasygolf reconcile` | planned | Reconcile player names across sources. |
 | `fantasygolf build-features` | planned | Build model features in DuckDB. |
 | `fantasygolf tiers` | planned | Compute the league tiers. |
-| `fantasygolf backtest --manifest RUN_JSON --output-dir DIR --offline [--reference DIR]` | available | Score runs of past seasons against their outcomes (probability and payout metrics, paired picks with season-block errors, the common candidate set); with `--reference`, check their forecasts and picks against frozen reference reports in a discrepancy ledger instead; a `fixed_team_replay` manifest replays their frozen picks under explicit league rules. |
+| `fantasygolf backtest --manifest RUN_JSON --output-dir DIR --offline [--reference DIR]` | available | Score runs of past seasons against their outcomes (probability and payout metrics, paired picks with season-block errors, the common candidate set); with `--reference`, check their forecasts and picks against frozen reference reports in a discrepancy ledger instead; a `fixed_team_replay` manifest replays their frozen picks under explicit league rules, a `policy_replay` manifest replays hold, immediate-swap and wait policies season by season. |
 | `fantasygolf predict --manifest RUN_JSON --output-dir DIR --offline` | available | Register (or replay) a run: per-player expected points and one pick per entry-form group. |
-| `fantasygolf trade-check` | planned | Compare a proposed trade. |
+| `fantasygolf trade-check --manifest TRADE_JSON --output-dir DIR --offline [--report DIR]` | available | Check a proposed same-group swap against holding over a run's scenarios: expected gain, its spread, the slot's alternatives, the allowances left and the coverage limits. |
 
 ## Research runs
 
@@ -124,6 +124,46 @@ change it), byte for byte the same on every replay:
   and names each exception (`window_mismatch`, `scope_mismatch`, `rule_mismatch`,
   `unexplained_payment`, `actions_missing`, `outside_envelope`); a PGA-only subtotal is never
   compared with a weighted league total. `docs/design.md` (Fixed-team replay) has the schemas.
+
+### Trade check and policy replay
+
+`trade-check` reads a run spec, the season's roster rules (the entry form's groups are the
+rules' groups), the entry with its dated prior actions and one proposed trade:
+
+```json
+{
+  "run": {"run_id": "trade-2027", "input_root": "inputs", "method": "earnings-lag1",
+          "cutoff": "2026-12-01", "seed": 11, "scope": {"events": [...]}},
+  "rules": {"version": "kfgl-2027", "duplicates": "rejected", "regular_swaps": 2,
+            "playoff_swaps": 3, "playoff_wildcards": 1, "wildcard_barred_slot": 19},
+  "roster": {"entry": {"1": "pgatour:...", "2": "pgatour:..."},
+             "actions": [{"kind": "swap", "slot": 2, "incoming": "pgatour:...",
+                          "effective_at": "2027-01-05T00:00:00-05:00",
+                          "decision_at": "2027-01-04T12:00:00-05:00"}]},
+  "trade": {"kind": "swap", "slot": 1, "incoming": "pgatour:...",
+            "effective_at": "2027-01-12T00:00:00-05:00",
+            "decision_at": "2027-01-10T12:00:00-05:00"}
+}
+```
+
+```sh
+uv run fantasygolf trade-check --manifest runs/trade.json --output-dir reports/runs --offline
+```
+
+It registers (or replays) the run as `predict` does and writes `trade_check.json` to
+`reports/trade-check` (`--report` to change it): the expected gain over holding, its sd and 90%
+interval, the gain of every legal swap of the traded slot, the allowances left and the limits.
+An illegal trade (wrong group, no swap left) exits 1 and writes nothing. A `backtest` manifest
+`{"analysis": "policy_replay", "seasons": [...]}`, each season a trade-check manifest whose trade
+is ignored, replays `hold`, `immediate` and `wait` against the season's audited payouts and
+writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
+modelled gain, label) and `policy_backtest_summary.csv` (mean and sd across seasons).
+
+Limits: decisions see only what was revealed by then, never a realized future; the scenarios
+are independent draws around the run's frozen forecasts, not a full-field simulation; an
+undated prior action is assumed at the first decision point (`sensitivity`), and without rules
+no swap is evaluated (`points-only`). Neither label is a historical recommendation.
+`docs/design.md` (Policy replay) has the contracts.
 
 ## Access evidence
 
