@@ -1,6 +1,7 @@
 # Data source: the pgatour.com API
 
-Everything the pipeline ingests comes from the GraphQL API behind www.pgatour.com. It was
+Everything the pipeline ingests comes from the GraphQL API behind www.pgatour.com, except the
+amateur, college and feeder cohort sources (see [Cohort sources](#cohort-sources)). It was
 probed on 2026-11-24; this page records what was found. `src/fantasygolf/sources/pgatour/endpoints.py`
 holds the registry (`ENDPOINTS`, `OFFICIAL_MONEY_STAT_ID`, `ParseError`) and is the
 authoritative copy of every GraphQL document.
@@ -226,6 +227,75 @@ results, the catalog and the bio are whole.
 | `owgr/owgr_186_2024.json` | owgr | OWGR at the end of 2024 (998 rows live) |
 | `player_list/player_directory_R.json` | player_list | the PGA TOUR directory (219 players live) |
 | `player_bio/player_46046_scottie_scheffler.json` | player_bio | one player's bio |
+
+## Cohort sources
+
+`fantasygolf.sources.cohorts` collects whole amateur, college and feeder cohorts from public
+sporting records outside pgatour.com: entry lists and class rosters, event results, links to PGA
+TOUR player IDs, and the money list. A JSON manifest lists them (not `ENDPOINTS`); each is one
+`GET` through the polite client. No paid sources, no outside contact. Cohorts can include minors,
+so only public sporting evidence needed for linkage and modeling is used: no contact details,
+private profiles or birth dates reach any output. docs/design.md describes the view built from it.
+
+### Manifest
+
+```json
+{"as_of": "2025-06-30",
+ "extreme_rookies": ["pgatour:90002"],
+ "sources": [
+   {"id": "college-class-2024", "kind": "entries", "cohort": "college-2024",
+    "circuit": "college", "url": "https://..."},
+   {"id": "college-regional-2024", "kind": "rounds", "circuit": "college", "url": "https://..."},
+   {"id": "identity-links", "kind": "identity", "url": "https://..."},
+   {"id": "pga-earnings-2026", "kind": "earnings", "url": "https://..."}]}
+```
+
+- `as_of`: the view's cutoff date, inclusive.
+- `extreme_rookies`: a private selection of PGA TOUR IDs. The report counts them per cohort and
+  never names them; no output that names players depends on it.
+- `sources`: `id` (unique), `kind`, `url`, `cohort` (required for `entries`) and `circuit`
+  (`entries`, `rounds`). A bad manifest raises `ValueError` before anything is fetched.
+
+### Payloads
+
+| kind | payload | used for |
+|---|---|---|
+| `entries` | `{"known_on", "players": [{"id", "name", ...}]}` | members of `cohort` once `known_on <= as_of` |
+| `rounds` | `{"event": {"id", "name", "course"}, "players": [{"id", "name", "rounds": [{"round", "date", "score"}]}]}` | normalized rounds dated on or before `as_of` |
+| `identity` | `{"links": [{"source_player_id", "pgatour_id", "status": "confirmed" or "candidate", "known_on"}]}` | link states, from links known on or before `as_of` |
+| `earnings` | `{"season", "players": [{"pgatour_id", "earnings"}]}` | later outcomes: acquired and stored, never used for membership or rounds |
+
+Parsing is strict on structure (objects, lists, IDs, ISO dates, positive integer round numbers,
+link status) and keeps only the fields above; anything else a payload carries (team, club, birth
+date, email, phone, hometown) is dropped. A score is a whole number from 45 to 110, a numeric
+string included; anything else (null, `"WD"`, 0) is missing, never zero.
+
+### Dispositions
+
+Every manifest source gets one per run, in `coverage.json` with its `status`, `hash` (the
+snapshot this run stored), `evidence_hash` (the snapshot the view reads) and `retrieved_at`.
+
+| disposition | when | snapshot stored |
+|---|---|---|
+| `acquired` | the fetch returns a payload that parses for its kind | the response as fetched, state `observed` |
+| `unavailable` | the fetch fails (`FetchError`: 404, a 5xx after retries, a transport error); `status` is its HTTP status, null without a response | no body, state `unavailable`, the status in `value` |
+| `malformed` | the fetch returns a payload that does not parse for its kind | the response as received, state `unavailable` |
+
+Neither failure contributes or erases anything: the view reads each source's latest `observed`
+snapshot, so a source that fails now keeps the rows an earlier run stored, still pointing at that
+snapshot's hash. None of these kinds carries a publication time and the client returns only the
+body, so snapshots leave `published_at` null.
+
+### Where it lands
+
+- `snapshot_root`: the snapshot store (docs/design.md) with every retrieval and the raw responses
+  as fetched, including fields the outputs drop. With no `client`, the default `PoliteClient`
+  keeps its raw cache under `<snapshot_root>/raw/` and refetches on every run. Keep it under
+  `data/raw/`, which git ignores.
+- `output_root`: `members.json` (names, IDs and links: an identity review file), `rounds.json` and
+  `coverage.json`. Keep it under `reports/` or `data/raw/`, which git ignores.
+
+Nothing is written anywhere else.
 
 ## Appendix: GraphQL documents
 
