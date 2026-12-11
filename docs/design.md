@@ -1776,3 +1776,141 @@ and settle through `settle_event`, so they compare on identical keys.
 - The challenger fits nothing: strengths, `p_withdraw` and `p_tie` are inputs the caller fits
   before the cutoff.
 - The kernel runs once per draw and event; its cost (about 2 ms a call) dominates a run.
+
+## Policy replay (`fantasygolf.policy_replay`)
+
+Roster policies replayed through a season without future information, on shared scenario draws,
+and the `fantasygolf trade-check` command. Every action goes through the roster state machine
+(`roster.apply_action`), so allowances are the rules', and points stay locked to whoever held a
+slot when an event started. Nothing here acts on a live league or reads the network.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `replay_policy(initial_state, observations, scenario_provider, *, policy, rules, seed) -> PolicyResult` | Replays `policy` (`hold`, `immediate`, `wait`; anything else raises ValueError) from a `RosterState` through the provider's calendar. `rules` is the `RosterRules`; None runs points-only. |
+| `PolicyResult` | `state` (the final `RosterState`; `.regular` once the playoffs began), `draws` (the first decision's forecast, as drawn), `modelled` (`draw_id`, `phase`, `points`: the roster's points at the replayed events of each phase under `draws`), `label`. |
+| `RunScenarios(events, means, draws=DRAWS)` | The scenario provider of a registered run (below). |
+| `check_trade(manifest, output_dir, report, *, offline) -> dict` | `fantasygolf trade-check`. |
+| `backtest_policies(manifest, output_dir, report, *, offline) -> dict` | The `policy_replay` analysis of `fantasygolf backtest`. |
+
+### Replay: `replay_policy`
+
+- Provider: `events` (`event_id`, `phase` `regular` \| `playoff`, `starts_at` ISO 8601 with
+  offset) and `forecast(revealed, *, decision_at, seed)`, returning draws `draw_id`, `event_id`,
+  `player_id`, `points` of the events starting at or after `decision_at`. It forecasts from the
+  information revealed by then, never a realized path; `seed` is the replay's, so every policy
+  of one seed sees the same draws.
+- `observations`: `revealed_at`, `kind` (`result` \| `injury`), `event_id`, `player_id`,
+  `points`. A `result` is a player's realized KFGL points at an event; an `injury` is evidence,
+  from `revealed_at` on, that the player will not play.
+- One decision point at each event not already scored in `initial_state`, at its start, in
+  start order. It sees only the rows with `revealed_at` at or before then and the forecast asked
+  at that time. A swap takes effect at the decision point, so it counts from that event on. The
+  first playoff event calls `begin_playoffs` first: the roster carries, allowances are fresh and
+  points are separate. Each event is then scored from its `result` rows (`score`, decided when
+  the last row was revealed); an event without results is not scored.
+- `hold` never acts. `immediate` acts only at the first decision point: same-group swaps by
+  decreasing expected gain (the forecast's mean, over draws, of the incoming player's points
+  minus the incumbent's at the remaining events), positive gains only, at most one per slot,
+  while swaps remain. `wait` keeps its allowance until evidence arrives: at each decision point,
+  an incumbent with injury evidence revealed by then goes, while swaps remain, to the same-group
+  player without injury evidence with the highest expected points in that decision's forecast,
+  if above 0. A swap the rules refuse (a duplicate, a pending change) is skipped.
+- `label`: `points-only` without rules (no action is taken), else `documented`. Callers relabel
+  a run resting on assumed action dates `sensitivity`.
+
+### Run scenarios
+
+`RunScenarios` centres the draws on a registered run's frozen forecasts: a candidate's expected
+points (`forecasts.csv`) are split over the run's scope events by each event's share of purse x
+weight (a candidate without a forecast is 0), and draw d is that mean x an independent
+gamma(`SHAPE` 0.5) multiplier, rescaled so each event and player's mean over the `DRAWS` (400)
+draws is exactly the forecast. The draws come from `seed` in one order over the whole calendar,
+so forecasts asked at different times share scenarios; a player with injury evidence draws 0.
+Scope events start at midnight of their start date, US Eastern (-05:00), and are `playoff` from
+the season's first series-027 event (`baseline_features.PLAYOFF`, in the scope or the season's
+schedule) on.
+
+### `fantasygolf trade-check`
+
+`--manifest TRADE_JSON --output-dir DIR --offline [--report DIR]`. The manifest has `run` (a run
+spec, registered or replayed in `DIR` as `predict` does), `rules` (the `RosterRules` fields but
+`groups`, which are the run's entry-form groups; optional), `roster` (`entry`: slot -> player_id,
+and `actions`: prior actions) and `trade`. Actions and the trade carry `kind`, `slot`,
+`incoming`, `effective_at` and `decision_at` (ISO 8601 with a UTC offset). Prior actions apply in
+date order to the regular roster; the trade is checked from it against holding, on the run's
+scenarios forecast at the trade's `decision_at` with the run's seed. `trade_check.json` (in `--report`, default
+`reports/trade-check`) holds `run_id`, `label`, `trade`, `draws`, `expected_points` (holding, by
+phase), `expected_gain`, `gain_sd` (ddof 1), `gain_lo` and `gain_hi` (the 5% and 95% quantiles)
+of the per-draw gain over the remaining events, `expected_gain_by_phase`, `remaining` (the
+allowances after the trade), `alternatives` (`slot`, `incoming`, `expected_gain` of every legal
+same-group swap of the traded slot, the trade among them) and `limits`. These exit 1 with the
+reason on stderr and write no report, checked before anything is forecast: a timestamp without
+a UTC offset; an illegal trade (ineligible player, no swap left, a duplicate); a prior action or
+the trade taking effect in the playoffs (from the playoff start, below), since the check starts
+from the regular roster; a trade decided after the run's last scope event (no remaining scope
+events).
+
+### `fantasygolf backtest` with `policy_replay`
+
+A manifest `{"analysis": "policy_replay", "seasons": [...]}`, each season a trade-check manifest
+whose `trade` is optional and ignored, one per season. Each season's run is replayed under
+`hold`, `immediate` and `wait` with the run's seed against `result` observations from its
+audited payouts at the scope events (money x scope weight, revealed 4 days after the event
+starts). The season's recorded actions apply in date order through the roster state machine:
+those taking effect before the playoff start (midnight Eastern of the season's first series-027
+event's date) to the regular roster, the rest when the playoffs begin, under the playoff
+allowances (a wildcard among them), so each event's points stay with whoever held the slot when
+it started. All are checked on the recorded path before any replay; under a policy whose own
+earlier swaps make a recorded playoff action illegal (already held, a duplicate) it is skipped,
+and `policy_backtest_limits.csv` names it. The observations are payouts only, with no dated
+injury evidence, so `wait` never acts here and equals `hold`. It writes to `--report`:
+
+- `policy_backtest.csv`: per season, policy and phase, `season`, `policy`, `phase`, `realized`
+  (the locked points), `realized_vs_hold` (minus hold's in the same season and phase),
+  `modelled_gain` (the mean over the shared draws of the policy's modelled points minus hold's)
+  and `label`. Regular and playoff points are never summed.
+- `policy_backtest_summary.csv`: per policy and phase, `seasons`, `mean_vs_hold` and
+  `sd_vs_hold` (sample sd, ddof 1) of `realized_vs_hold` across seasons.
+- `policy_backtest_limits.csv`: `season`, `limit`, each season's limits as a trade check lists
+  them (an assumed undated action among them), the recorded playoff actions a policy skipped and
+  the `wait` note.
+
+A manifest without seasons exits 1 and writes nothing.
+
+### Labels and limits
+
+- `documented`: rules given and every action dated. `sensitivity`: a prior action (or the
+  trade) without `effective_at` or `decision_at` is applied at the first decision point as an
+  explicit assumption, and `limits` name it (its kind, slot and incoming player). `points-only`:
+  no rules, so allowances are unknown; recorded actions apply as recorded (eligibility only), no
+  swap is evaluated, the trade check's gains, alternatives and `remaining` are null and the
+  backtest's `realized_vs_hold` and `modelled_gain` are 0. Neither label is a historical
+  recommendation.
+- No foresight: a decision reads only observations revealed by its time and the forecast asked
+  then; it never reads a later result, a later injury or its own payoff path. The run scenarios
+  are frozen at the run's cutoff: results and injuries revealed later update nothing but the
+  injury zeroes.
+- Coverage: the draws are independent per player and event, not a joint full-field simulation
+  (a joint simulator can plug in as another provider); only the run's scope events are modelled;
+  candidates without a forecast draw 0; the trade check starts from the regular roster, so a
+  trade or prior action taking effect in the playoffs (a playoff wildcard among them) is
+  refused, not checked; the backtest has no injury evidence, so its `wait` equals `hold`.
+
+### Rulings
+
+- The label of a ruled, dated run is `documented`.
+- `wait` swaps only for a replacement forecast above 0: an injured incumbent is worth 0.
+- `trade-check` writes to `--report` (default `reports/trade-check`), mirroring `backtest`.
+- Results are revealed 4 days after an event's start; they only score events, since no policy
+  here reads results.
+- The backtest writes each season's limits to `policy_backtest_limits.csv`, so a
+  `sensitivity` row's assumed action is named.
+- Recorded actions taking effect from the playoff start on apply when the playoffs begin, after
+  the regular ones, and count against the playoff allowances; a points-only stand-in allows as
+  many playoff swaps and wildcards as were recorded and bars no wildcard slot.
+- A recorded playoff action that a policy's own earlier swaps make illegal is skipped under that
+  policy and named in the limits; the recorded path itself is checked before any replay.
+- `trade-check` refuses a prior action or trade taking effect in the playoffs rather than
+  checking it from the regular roster.
