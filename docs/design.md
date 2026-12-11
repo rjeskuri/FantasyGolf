@@ -87,3 +87,91 @@ Two checks keep a decision honest:
 
 A frozen manifest is the record of a decision: later captures, including verified backdated
 corrections that would change a fresh `select_as_of`, never rewrite it.
+
+## International rounds (`fantasygolf.sources.international`)
+
+Major-only entrants have no PGA Tour history to project from, so their evidence is DP World Tour
+and other circuits' rounds. Those rounds are only useful if each is counted once, attributed to
+the right player and limited to what was knowable at the decision. The module turns recorded
+results (docs/data-source.md, International results) into round observations in the shared round
+schema below. It imports no local analytics code beyond the snapshot store.
+
+### Public interface
+
+| function | does |
+|---|---|
+| `collect_international(source_manifest: Path, snapshot_root: Path, output_root: Path) -> CoverageReport` | Captures each acquired public source as one `observed` snapshot (key `international/<circuit>/<circuit event id>`, `source_url` the manifest `url`, `response` the recorded body, `value` the parsed rounds, `parser_version` `international-rounds-v1`), then writes the coverage report to `<output_root>/international_coverage.json` and returns it. The same manifest again captures the same snapshots and writes nothing new to the store. |
+| `normalize_rounds(records, identity_links, decision_at: str) -> DataFrame` | One row per (player, event, round) observation from the records available at `decision_at`, in the round schema. The result does not depend on the order of either input. |
+
+`records` is `load_records(snapshot_root)` (other keys are ignored); `identity_links` is the
+links file's `links` list.
+
+### Round schema
+
+The shared contract for round-level evidence: the domestic round adapter, when it exists, emits
+the same columns.
+
+| column | meaning |
+|---|---|
+| `player_id` | the canonical (PGA Tour) id from the identity link available at `decision_at`; missing when there is none |
+| `resolved` | False exactly when `player_id` is missing |
+| `player_name` | the name as the source published it |
+| `source_player_ids` | every circuit-local id the row came from, as `<circuit>:<id>` |
+| `circuits` | the circuits sanctioning the event: two for a co-sanctioned event |
+| `event_id` | one id per real event: `<circuit>:<event id>`, joined with `+` for a co-sanctioned event (`DPWT:E2024-011+SUN:SS-24-07`) |
+| `event_name` | the event's published name |
+| `round` | round number |
+| `round_date` | the date the round was played (a timestamp; missing when unpublished) |
+| `score` | strokes; never missing |
+| `source_urls` | every source URL the observation came from |
+| `snapshot_hashes` | every archived snapshot it came from |
+
+Rows are ordered by event, round, player id, then circuit-local ids. A round without a player
+id, round number or score is not an observation: it is left out of the rows and listed in the
+coverage report's `incomplete_records`.
+
+### Linkage evidence
+
+A circuit-local player id becomes a canonical id only through a dated identity link, never
+through a name. Links are evidence like any snapshot and are chosen with `select_as_of`, so
+they follow the store's precedence:
+
+- A link is available at `decision_at` when `retrieved_at <= decision_at`, or when
+  `publication_verified` and `published_at <= decision_at`; compared as instants. A link
+  retrieved after the decision does not resolve it, so the decision's rows stay as they were.
+- Per evidence URL the latest available link wins. Available links from different evidence that
+  name different canonical ids leave the player unresolved.
+- An unresolved row stays in the frame, flagged, with no canonical id, so it cannot enter a
+  player's features. Two namesakes stay apart because their circuit-local ids differ.
+
+### Deduplication
+
+An observation is identified by (player, event, round): the canonical id when resolved, else
+(circuit, circuit-local id); `event_id` as above; the round number.
+
+- Co-sanctioned event ids are joined from the `co_sanctioned_with` declarations of every selected
+  document, so either circuit's page is enough to join them.
+- Rounds of one observation merge into one row holding every source URL and snapshot hash, so a
+  co-sanctioned round counts once with both references kept.
+- Merging goes through identity links only. If a player is unresolved in one circuit's page of a
+  co-sanctioned event, that page's round stays its own unresolved row.
+- Sources that disagree on a merged round's score or date make it no observation: it is left out.
+- Per key the store's selection picks the document: the latest available capture of a page, and
+  two pages for the same circuit event must agree or the event contributes nothing.
+
+### Coverage report
+
+`CoverageReport` (and the JSON file, the same fields) holds lists of plain mappings:
+
+| field | entries |
+|---|---|
+| `acquired_sources` | `{source, circuit, url, event_id, rounds, snapshot_hash}` per acquired source |
+| `unavailable_sources` | `{source, circuit, url, disposition}` per source not acquired; a paid source and a missing recording have different dispositions |
+| `incomplete_records` | `{source, event_id, source_player_id, round, field, disposition}` per missing field of an acquired round |
+| `weak_overlap` | `{circuit, shared_players, players}` per acquired circuit whose linked canonical players number fewer than the manifest's `min_shared_players` |
+| `min_shared_players` | the threshold used |
+
+Shared players are counted against every link in the links file, whatever its date (evidence
+that disagrees still leaves a player unlinked): the report describes the evidence as it stands,
+not a decision. A circuit with nothing acquired is an
+acquisition gap in `unavailable_sources`, never a weak-overlap entry.

@@ -227,6 +227,112 @@ results, the catalog and the bio are whole.
 | `player_list/player_directory_R.json` | player_list | the PGA TOUR directory (219 players live) |
 | `player_bio/player_46046_scottie_scheffler.json` | player_bio | one player's bio |
 
+## International results
+
+The pgatour.com API covers PGA Tour events only. A player who enters majors without PGA Tour
+starts (or plays most of a season elsewhere) needs results from the DP World Tour and other
+circuits. `src/fantasygolf/sources/international.py` reads them from recorded responses listed in
+a source manifest and never fetches anything itself; docs/design.md describes the round schema,
+the linkage and the deduplication. Public sporting sources only: no paid feeds, no logins, no
+bypassing bot protection, nobody contacted. International earnings are research features and
+outcomes, never league points.
+
+### Source manifest
+
+JSON. The real one is tracked at `data/manual/international_sources.json`; the tests use
+`tests/fixtures/international/manifest.json` (fictional players).
+
+| field | meaning |
+|---|---|
+| `min_shared_players` | required: a circuit with fewer linked players than this is reported as weakly connected |
+| `identity_links` | the links file, relative to the manifest; optional, and without it nothing is linked |
+| `sources` | one entry per results document (one event as one circuit published it) |
+
+Each source:
+
+| field | meaning |
+|---|---|
+| `id` | the manifest's name for the source; the coverage report uses it |
+| `circuit` | the publishing circuit: `DPWT`, `HPT`, `ASIA`, `SUN`, `AUS`, `JGTO`, `LIV`, ... |
+| `access` | `public`, or what keeps it from being public (`paid`, `login`) |
+| `url` | the public page the results come from; stored as the snapshot's `source_url` |
+| `file` | the recorded response, relative to the manifest; `null` until recorded |
+| `retrieved_at` | when the response was recorded, ISO 8601 with an offset; required once `file` is set |
+| `published_at`, `publication_verified` | optional, with the snapshot store's meaning |
+| `disposition` | why the source is not acquired; reported instead of the default reason |
+| `status`, `checked_at` | notes for people (`blocked`, `client-rendered`, `paid`, ...); the adapter ignores them |
+
+### Access and dispositions
+
+- A source is acquired only when `access` is `public` and its `file` exists. Acquiring captures
+  one `observed` snapshot (`fantasygolf.sources.snapshots`) holding the recorded body as
+  `response` and the parsed rounds as `value`.
+- Any other `access` is never acquired, even with a file on disk: it is reported unavailable as
+  `<access> access: never acquired; only public sources are collected`.
+- A public source without its file is reported unavailable as `no recorded response at <file>:
+  not acquired`.
+- A manifest `disposition` replaces either default, so the report says why in the source's own
+  terms (blocked, not structured, paid).
+
+### Recorded file format
+
+Circuit-local event and player ids, scores in strokes. Recordings of real events belong under
+`data/raw/international/` (ignored); the manifest's `file` points there, e.g.
+`../raw/international/dpwt_2024_desert_classic.json`.
+
+```json
+{
+  "event": {"id": "E2024-011", "name": "Highveld Open", "start_date": "2024-03-07",
+            "co_sanctioned_with": [{"circuit": "SUN", "event_id": "SS-24-07"}]},
+  "rounds": [{"player": {"id": "dp-1001", "name": "Arlo Fennimore"},
+              "round": 1, "date": "2024-03-07", "score": 72}]
+}
+```
+
+`co_sanctioned_with` names the same event in the other circuits' ids. A round whose `player.id`,
+`round` or `score` is missing or empty is not an observation; a missing `name` or `date` leaves
+that cell empty. Either way the coverage report lists it under `incomplete_records`.
+
+### Identity links
+
+`{"links": [...]}`, each `{circuit, source_player_id, player_id, evidence_url, retrieved_at,
+published_at, publication_verified}`: a circuit-local player id, the canonical (PGA Tour) player
+id, the public page that ties them together, and when that page was retrieved or verifiably
+published. Good evidence names both identities, such as a tour profile linking the PGA Tour
+profile or an OWGR player page. A link is never inferred from a name.
+
+### Real sources
+
+Checked 2026-12-11 with read-only requests for each site's `robots.txt` only (ten in all),
+under the project's User-Agent. None publishes structured results that can be read politely, so no real
+round has been acquired: `fantasygolf collect-international` reports every source below as
+unavailable with its disposition, and nothing reaches the snapshot store.
+
+| circuit | source | status | disposition |
+|---|---|---|---|
+| DPWT | europeantour.com | blocked | HTTP 403 Access Denied at the CDN for automated requests, even `robots.txt`; not bypassed |
+| HPT | europeantour.com/hotelplanner-tour | blocked | same host as the DP World Tour; not requested separately |
+| ASIA | asiantour.com | client-rendered | `robots.txt` returned the single-page app's shell; no documented results feed known |
+| SUN | sunshinetour.com | client-rendered | as the Asian Tour |
+| AUS | pga.org.au | no feed | `robots.txt` allows general crawlers, sets `Content-Signal: ai-train=no` and disallows AI crawlers; no documented results feed known |
+| JGTO | jgto.org | no feed | site answers (`robots.txt` is 404); results pages not requested |
+| LIV | livgolf.com | crawlers disallowed | `robots.txt` disallows AI and scraping crawlers; nothing requested beyond it |
+| OWGR | owgr.com | linkage only | `robots.txt` allows current pages; event pages give finishing positions and points across tours, not round scores: evidence for identity links |
+| DPWT | en.wikipedia.org | not probed | leaderboards with round scores for leading finishers only: partial, for hand recording |
+| DPWT | DataGolf historical data | paid | needs a paid subscription; never acquired |
+
+### Collecting
+
+```sh
+uv run fantasygolf collect-international [--manifest data/manual/international_sources.json] \
+    [--snapshots data/raw/snapshots] [--out reports/international]
+```
+
+Snapshots default to `<FANTASYGOLF_CACHE>/snapshots` and the report to
+`<FANTASYGOLF_REPORTS>/international/international_coverage.json`. Collecting again is safe:
+the same recordings capture the same snapshots. The command is manual, like the pgatour.com
+scrape; tests and CI never run it against real sources.
+
 ## Appendix: GraphQL documents
 
 Verbatim, as recorded. `endpoints.py` holds the same strings; if they ever differ, the code and

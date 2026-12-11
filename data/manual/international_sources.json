@@ -1,0 +1,116 @@
+{
+  "description": "Real public sources for international and DP World Tour rounds, checked 2026-12-11 (docs/data-source.md, International results). None is machine-accessible as structured public data, so none has a recorded file yet: each carries its disposition. To acquire an event, record its results in the round format under data/raw/international/, add one public entry per event with 'file' (relative to this manifest) and 'retrieved_at', and run 'fantasygolf collect-international'. Add 'identity_links' once a links file exists.",
+  "min_shared_players": 10,
+  "sources": [
+    {
+      "id": "dpwt-results",
+      "circuit": "DPWT",
+      "access": "public",
+      "url": "https://www.europeantour.com/dpworld-tour/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "blocked",
+      "checked_at": "2026-12-11",
+      "disposition": "blocked: automated requests are refused at the CDN (HTTP 403 Access Denied, even for robots.txt, 2026-12-11); not bypassed; no structured public feed"
+    },
+    {
+      "id": "hotelplanner-results",
+      "circuit": "HPT",
+      "access": "public",
+      "url": "https://www.europeantour.com/hotelplanner-tour/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "blocked",
+      "checked_at": "2026-12-11",
+      "disposition": "blocked: served from the same host as the DP World Tour, which refuses automated requests (HTTP 403, 2026-12-11); this path was not requested separately"
+    },
+    {
+      "id": "asia-results",
+      "circuit": "ASIA",
+      "access": "public",
+      "url": "https://www.asiantour.com/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "client-rendered",
+      "checked_at": "2026-12-11",
+      "disposition": "not structured: the site is a client-rendered single-page app (robots.txt returned the app shell, 2026-12-11); no documented public results feed known; not scraped"
+    },
+    {
+      "id": "sun-results",
+      "circuit": "SUN",
+      "access": "public",
+      "url": "https://sunshinetour.com/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "client-rendered",
+      "checked_at": "2026-12-11",
+      "disposition": "not structured: robots.txt returned the client-rendered app shell (2026-12-11); no documented public results feed known; not scraped"
+    },
+    {
+      "id": "aus-results",
+      "circuit": "AUS",
+      "access": "public",
+      "url": "https://www.pga.org.au/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "no-feed",
+      "checked_at": "2026-12-11",
+      "disposition": "not structured: robots.txt allows general crawlers but sets Content-Signal ai-train=no and disallows AI crawlers (2026-12-11); no documented public results feed known; not scraped"
+    },
+    {
+      "id": "jgto-results",
+      "circuit": "JGTO",
+      "access": "public",
+      "url": "https://www.jgto.org/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "no-feed",
+      "checked_at": "2026-12-11",
+      "disposition": "not structured: the site answers (robots.txt is HTTP 404, 2026-12-11); results pages were not requested; no documented public results feed known; not scraped"
+    },
+    {
+      "id": "liv-results",
+      "circuit": "LIV",
+      "access": "public",
+      "url": "https://www.livgolf.com/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "crawlers-disallowed",
+      "checked_at": "2026-12-11",
+      "disposition": "not acquired: robots.txt disallows AI and scraping crawlers (2026-12-11); no request beyond robots.txt; record by hand only"
+    },
+    {
+      "id": "owgr-events",
+      "circuit": "OWGR",
+      "access": "public",
+      "url": "https://www.owgr.com/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "linkage-only",
+      "checked_at": "2026-12-11",
+      "disposition": "linkage evidence, not rounds: robots.txt allows current pages (2026-12-11); event pages list finishing positions and ranking points across tours, not round scores; candidate evidence_url for identity links"
+    },
+    {
+      "id": "wikipedia-leaderboards",
+      "circuit": "DPWT",
+      "access": "public",
+      "url": "https://en.wikipedia.org/",
+      "file": null,
+      "retrieved_at": null,
+      "status": "not-probed",
+      "checked_at": null,
+      "disposition": "not probed: tournament articles carry final leaderboards with round scores for leading finishers only; a partial candidate for hand recording"
+    },
+    {
+      "id": "datagolf-historical",
+      "circuit": "DPWT",
+      "access": "paid",
+      "url": "https://datagolf.com/api-access",
+      "file": null,
+      "retrieved_at": null,
+      "status": "paid",
+      "checked_at": null,
+      "disposition": "paid: round-level history for the DP World Tour and other circuits needs a paid subscription (known, not re-checked); never acquired"
+    }
+  ]
+}
