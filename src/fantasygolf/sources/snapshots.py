@@ -1,0 +1,240 @@
+"""Immutable decision-time evidence: append-only snapshots, selection at a cutoff, frozen manifests.
+
+`RawCache` (fetch.py) keeps the current response for a request and overwrites it; this store keeps
+every version. Each snapshot is content-addressed under `<root>/records/<hash[:2]>/<hash>.json`
+and created exclusively, so a file once written never changes. A decision's selection is frozen
+under `<root>/manifests/<decision UTC>.json`, also created exclusively. docs/design.md describes
+the timestamp precedence and the record schema.
+
+This module imports no local analytics code: only the standard library and pandas.
+"""
+
+import hashlib
+import json
+import math
+import os
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pandas as pd
+
+STATES = frozenset({"observed", "absent", "unavailable"})
+# Every field a record carries; anything else is refused so nothing unexpected reaches disk.
+RECORD_FIELDS = (
+    "key",
+    "source_url",
+    "request",
+    "response",
+    "value",
+    "state",
+    "published_at",
+    "publication_verified",
+    "retrieved_at",
+    "effective_from",
+    "effective_to",
+    "parser_version",
+)
+# The request fields a snapshot stores; headers (and so every authentication value) never do.
+REQUEST_FIELDS = ("method", "url", "params", "body")
+OPTIONAL_TIMES = ("published_at", "effective_from", "effective_to")
+COLUMNS = ["key", "state", "value", "hash", "availability"]
+DERIVED = ("hash", "request_sha256", "response_sha256")
+
+
+def capture(root: Path, record: dict) -> str:
+    """Store one snapshot and return its content hash; an identical capture writes nothing."""
+    stored = _sanitize(record)
+    digest = _sha256(stored)
+    path = _record_path(Path(root), digest)
+    if not path.exists():
+        payload = {
+            **stored,
+            "request_sha256": _sha256(stored["request"]),
+            "response_sha256": _sha256(stored["response"]),
+        }
+        _write_exclusive(path, _dumps(payload))
+    return digest
+
+
+def load_records(root: Path) -> list[dict]:
+    """Every stored snapshot with its `hash`; a file whose content no longer matches its name
+    raises ValueError, so a tampered archive is never read silently."""
+    base = Path(root) / "records"
+    if not base.is_dir():
+        return []
+    records = []
+    for path in sorted(base.glob("*/*.json")):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        stored = {name: payload[name] for name in RECORD_FIELDS}
+        digest = _sha256(stored)
+        if digest != path.stem:
+            raise ValueError(f"{path}: content hash {digest} does not match its name")
+        records.append({**payload, "hash": digest})
+    return records
+
+
+def select_as_of(records: list[dict], decision_at: str) -> pd.DataFrame:
+    """One row per key with the evidence available at `decision_at` (inclusive), ordered by key."""
+    cutoff = _instant(decision_at, "decision_at")
+    keys: dict[str, dict[str, list]] = {}
+    for record in records:
+        sources = keys.setdefault(record["key"], {})
+        available = _availability(record, cutoff)
+        if available is not None:
+            sources.setdefault(record["source_url"], []).append((*available, record))
+    rows = [_select_key(key, keys[key]) for key in sorted(keys)]
+    return pd.DataFrame(rows, columns=COLUMNS, dtype=object)
+
+
+def freeze_selection(root: Path, decision_at: str, selected) -> Path:
+    """Write the selection's manifest once; a different selection for the same decision raises
+    FileExistsError, and the same selection again returns the existing manifest."""
+    _instant(decision_at, "decision_at")
+    rows = selected.to_dict("records") if isinstance(selected, pd.DataFrame) else list(selected)
+    entries = []
+    for row in sorted(rows, key=lambda row: row["key"]):
+        entry = {name: _missing_to_none(row.get(name)) for name in COLUMNS}
+        if entry["hash"] is not None and not _record_path(Path(root), entry["hash"]).is_file():
+            raise ValueError(f"{entry['key']}: snapshot {entry['hash']} is not in the archive")
+        entries.append(entry)
+    content = _dumps({"decision_at": decision_at, "selected": entries})
+    path = Path(root) / "manifests" / f"{_stamp(decision_at)}.json"
+    try:
+        _write_exclusive(path, content)
+    except FileExistsError:
+        if path.read_text(encoding="utf-8") != content:
+            raise
+    return path
+
+
+def _sanitize(record: dict) -> dict:
+    """The record as stored: known fields only, request without headers, timestamps checked."""
+    unknown = set(record) - set(RECORD_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown record fields: {sorted(unknown)}")
+    absent = [name for name in RECORD_FIELDS if name not in record]
+    if absent:
+        raise ValueError(f"record is missing fields: {absent}")
+    if record["state"] not in STATES:
+        raise ValueError(f"state must be one of {sorted(STATES)}, not {record['state']!r}")
+    _instant(record["retrieved_at"], "retrieved_at")
+    for name in OPTIONAL_TIMES:
+        if record[name] is not None:
+            _instant(record[name], name)
+    if record["publication_verified"] and record["published_at"] is None:
+        raise ValueError("publication_verified needs a published_at")
+    request = record["request"]
+    stored = {name: record[name] for name in RECORD_FIELDS}
+    stored["publication_verified"] = bool(record["publication_verified"])
+    stored["request"] = {name: request[name] for name in REQUEST_FIELDS if name in request}
+    return stored
+
+
+def _availability(record: dict, cutoff: datetime) -> tuple[datetime, str] | None:
+    """When and how the record was knowable at the cutoff, or None when it is retrospective.
+
+    Retrieval comes first; a verified publication can make it knowable earlier; `effective_from`
+    never does.
+    """
+    retrieved = _instant(record["retrieved_at"], "retrieved_at")
+    if retrieved <= cutoff:
+        return retrieved, "captured"
+    if record.get("publication_verified") and record.get("published_at"):
+        published = _instant(record["published_at"], "published_at")
+        if published <= cutoff:
+            return published, "reconstructed"
+    return None
+
+
+def _select_key(key: str, sources: dict[str, list]) -> dict:
+    """The row for one key from each source's latest available record."""
+    winners = []
+    for candidates in sources.values():
+        # A failed retrieval says nothing about the fact, so it never displaces evidence.
+        informative = [c for c in candidates if c[2]["state"] != "unavailable"] or candidates
+        winners.append(max(informative, key=_recency))
+    if not winners:
+        return {
+            "key": key,
+            "state": "unobserved",
+            "value": None,
+            "hash": None,
+            "availability": None,
+        }
+    informative = [w for w in winners if w[2]["state"] != "unavailable"] or winners
+    answers = {_canonical((w[2]["state"], w[2]["value"])) for w in informative}
+    if len(answers) > 1:
+        return {
+            "key": key,
+            "state": "unresolved",
+            "value": None,
+            "hash": None,
+            "availability": None,
+        }
+    _, availability, record = max(informative, key=_recency)
+    value = record["value"] if record["state"] == "observed" else None
+    return {
+        "key": key,
+        "state": record["state"],
+        "value": value,
+        "hash": record["hash"],
+        "availability": availability,
+    }
+
+
+def _recency(candidate: tuple) -> tuple:
+    """Latest availability first, then latest retrieval, then the hash as a stable tie-break."""
+    at, _, record = candidate
+    return at, _instant(record["retrieved_at"], "retrieved_at"), record["hash"]
+
+
+def _instant(text: str, name: str) -> datetime:
+    """An ISO 8601 timestamp with an offset, as an aware datetime."""
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name}: not an ISO 8601 timestamp: {text!r}") from error
+    if moment.tzinfo is None:
+        raise ValueError(f"{name}: timestamp needs an offset: {text!r}")
+    return moment
+
+
+def _stamp(decision_at: str) -> str:
+    return _instant(decision_at, "decision_at").astimezone(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _missing_to_none(value):
+    return None if isinstance(value, float) and math.isnan(value) else value
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _sha256(value) -> str:
+    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _dumps(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+
+
+def _record_path(root: Path, digest: str) -> Path:
+    return root / "records" / digest[:2] / f"{digest}.json"
+
+
+def _write_exclusive(path: Path, content: str) -> None:
+    """Write a complete file at `path`, or raise FileExistsError if one is already there.
+
+    The content goes to a temp file first and is hard-linked into place, so no reader ever sees a
+    partial file and an existing file is never replaced.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.link(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
