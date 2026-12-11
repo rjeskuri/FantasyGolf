@@ -966,6 +966,154 @@ result, `previous_kft_scoring` without a `Y-2` result, the Q-school columns with
 - A season with no series-027 event counts no event, as in the reference: without the playoff cut
   the counted events are unknown, so its outcomes are unknown rather than guessed.
 
+## Baseline models (`fantasygolf.baseline_models`)
+
+A challenger is judged against the incumbent and against simple benchmarks, so every benchmark
+forecasts through one interface, from the same candidates, events, weights and purses.
+`forecast` ports only the reference's fit and predict slices: the season models of
+`pathways.compare` (`purse_estimator`), the selection in `career_analysis.run`, the base event
+model of `event_forecast.event_frames` and `run_events`, and the weekly cap of
+`opportunity.simultaneous_events`. Reporting, backtest tables, intervals, dashboards and the
+attempt model stay behind. The module imports nothing local beyond `fantasygolf.baseline_features`
+and `fantasygolf.research_inputs`: the standard library, numpy, pandas and scikit-learn.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `forecast(features: FeatureBundle, *, method: str, fit_before: str, seed: int, inputs: InputBundle, scope: ForecastScope) -> ForecastBundle` | Fits `method` on the seasons before the forecast season and forecasts every candidate at every scope event. An unknown method, or a `fit_before` that is not an ISO date, raises `ValueError`. `seed` is part of the common interface; no benchmark samples, so it changes nothing. |
+| `ForecastScope` | Frozen dataclass: `candidates` (tuple of player ids, the rows of every output) and `events` (DataFrame of the forecast season's events: `event_id`, `start_date`, `purse`, the purse assumption, and `weight`, the KFGL weight). |
+| `ForecastBundle` | Frozen dataclass: `method`, `season` (int), `selected` (incumbent-v1's season model, `None` for other methods), `players`, `events`, `unavailable` (below). |
+| `event_points(p_start, conditional_share, purse, weight)` | p_start x conditional_share x purse x weight, on scalars or aligned Series. |
+| `cap_week(rows)` | `rows` has `player_id`, `start_date`, `p_start`; returns `p_start` aligned to `rows.index`, each player's probabilities in one Monday-Sunday week (`W-SUN`) divided by max(1, their sum). |
+
+### Models and their settings
+
+| method | fit | expected points |
+|---|---|---|
+| `incumbent-v1` | the selected season model (below) on `share_bps` | share x budget / 1e4 |
+| `event-base-v1` | a start model and a payout model on event rows (below) | sum over scope events of p_start x points_if_started |
+| `opportunity-capped-v1` | event-base-v1's fit; its `p_start` through `cap_week` | the same sum with the capped p_start |
+| `earnings-lag1` | none: last season's `lag1_share_bps` | lag1 share x budget / 1e4 |
+| `earnings-rolling` | none: `rolling_share_bps`, (4 x lag1 + 2 x lag2 + lag3) / 7 | rolling share x budget / 1e4 |
+
+The budget is sum(purse x weight) over `scope.events`, the same for every method.
+
+- incumbent-v1's season models are StandardScaler then TweedieRegressor(power=1, alpha=0.35,
+  max_iter=400) on `share_bps`: `shared_core` reads `CORE`, `shared_pathways` `CORE` and
+  `FEEDER`, `interactions` those plus the nine `limited_<column>` interactions, and `separate`
+  fits `CORE` and `FEEDER` apart for established and limited players. A candidate whose
+  `last_status` is `deceased` gets a share of 0.
+- event-base-v1 has one row per cohort member of a season and event. The start model is
+  StandardScaler then LogisticRegression(C=0.5, max_iter=250) on whether he entered; the payout
+  model is StandardScaler then TweedieRegressor(power=1, alpha=0.5, max_iter=400) on
+  `purse_share_bps` = 1e4 x KFGL money / purse over the rows that entered, reading
+  `history_access_proxy` in place of `access_evidence`. `conditional_share` is its prediction
+  / 1e4 (the reference's `conditional_purse_bps`). A deceased candidate's `p_start` is 0. Both
+  read `CORE`, `FEEDER` and the event features:
+
+| event feature | formula, over the entries of `Y-3..Y-1` |
+|---|---|
+| `previous_class_rate` | the player's entries at events of this class / max(1, events of this class held) |
+| `previous_field_size` | the identified field of the series' earliest edition when it was the same class, else the class median, else 120 |
+| `previous_event` | an entry at this series |
+| `event_history_available` | the series was held |
+| `major`, `signature`, `additional` | the event's class |
+| `access_evidence`, `history_access_proxy` | a major, and the player won a major (`1`, `T1`) or finished in the top five (`T?n`, n <= 5) at this series in `Y-1` |
+| `restricted_major`, `graduate_regular`, `experienced_signature` | `restricted` at a major; min(`known_graduate` + `q_card`, 1) at an event neither major nor signature; `sg_observed` at a signature event |
+
+An event's class is `major` by series (014, 026, 033, 100), `signature_or_players` by KFGL weight
+0.6 (THE PLAYERS, the 2023 designated events, a `700 pts` event from 2024), `additional` when its
+schedule row has `300 pts` or "Additional Event" in its name, else `regular`. Past events take
+their weight from the counted-event rules of Baseline features; scope events from the scope.
+
+### Fit cutoffs and folds
+
+- `fit_before` is an ISO date; the forecast season is the first season starting on or after it:
+  its year when it is 1 January, else the next (2023-12-01 and 2024-01-01 forecast 2024,
+  2023-01-01 forecasts 2023).
+- Every model reads only seasons before the forecast season. The incumbent trains on the feature
+  rows of earlier seasons whose `share_bps` is known; the event model cuts schedules and payouts
+  to earlier seasons before counting events, and its event features of a season read only the
+  three seasons before it. The forecast season supplies features and nothing labelled; its
+  events come from the scope.
+- incumbent-v1 scores folds `Y` = 2018 to season - 2, each fitted on the seasons before `Y` with
+  known labels, then refits the selected model on every season before the forecast season. A
+  fold without labelled rows or training rows is skipped; with no fold left it raises
+  `ValueError`.
+- event-base-v1 fits once on every earlier season's event rows, the reference's final fold. Its
+  training events are the counted events of Baseline features whose non-`DNS` entrants all have
+  a `player_id`, the reference's `fields`.
+
+### Selection
+
+incumbent-v1 chooses its season model before the forecast and before reading any forecast-season
+label: the lowest mean MAE (bps) over every fold and cohort pair of the folds 2018 to season - 2
+and the cohorts `established` and `limited with feeder`, each pair weighed equally as in the
+reference. The choice is `selected`. A method is never chosen for the caller: `forecast` runs the
+method it is given.
+
+### Input and output contract
+
+- `features` is `build_features(inputs, ...)`'s bundle in `incumbent-v1` mode, whose model
+  columns are filled; `strict-as-of` leaves them missing, which the fits refuse. `inputs` is the
+  bundle it was built from: the event models read its schedules and payouts.
+- `players`: one row per candidate, in `scope.candidates` order: `player_id`, `expected_points`,
+  `expected_starts` (the sum of `p_start`), `reason`.
+- `events`: one row per candidate and scope event: `player_id`, `event_id`, `purse` and `weight`
+  as supplied, `p_start`, `conditional_share`, `points_if_started` = conditional_share x purse x
+  weight, `expected_points` = p_start x points_if_started, `reason`.
+- The purse only prices points: no probability or share reads it.
+- A candidate without a feature row in the forecast season (not in its cohort) has every value
+  missing and a `reason` saying so, never 0. `reason` is empty where nothing else is missing.
+
+### Unavailable metrics
+
+`unavailable` maps `<table>.<column>` to why, for every value column the method never fills, and
+`draws` for every method:
+
+- the season methods (`incumbent-v1`, `earnings-lag1`, `earnings-rolling`): `events.p_start`,
+  `events.conditional_share`, `events.points_if_started`, `events.expected_points` and
+  `players.expected_starts`, which stay missing, never 0;
+- every method: `draws`. No benchmark makes joint draws, and none reports a distribution (the
+  reference's `payout_intervals` quantiles are not ported).
+
+### The capped benchmark's limits
+
+`opportunity-capped-v1` retains the reference's capped playing-time calculation as a benchmark,
+on event-base-v1's probabilities instead of the reference's attempt model (the bundle has no
+entry lists). It caps marginal per-week probabilities and is not a joint draw: two events in one
+week keep separate probabilities summing to at most one, but nothing says which one a player
+plays or that he plays neither, and no dependence across events, weeks or players is modelled.
+Its expected points and starts are sums of marginals; it gives no variance or quantile.
+`conditional_share` and `points_if_started` are event-base-v1's.
+
+### Compatibility assumptions
+
+- The bundle has no qualifier list, so no candidate is `listed_qualified`: `access_evidence`
+  equals `history_access_proxy` in every season (the reference added listed qualifications in
+  the forecast season only).
+- The bundle has no field-strength forecast: the reference's `field_purse_bps`,
+  `after_cut_purse_bps` and `has_cut` are not ported. The base model never read them.
+- The reference read event classes from its schedule JSON; here a scope event's class comes from
+  its series and supplied weight, with `additional` from the inputs' schedule row when present.
+- A season's event rows are the feature bundle's cohort of that season (the reference's panel),
+  and only the forecast season's fit is ported, not the reference's backtest folds 2024 onward.
+
+### Rulings
+
+- `earnings-lag1` and `earnings-rolling` give a deceased candidate 0 points, as `incumbent-v1`
+  and the event models do: a death known by the decision date is shared knowledge, not an
+  earnings signal.
+- `selected` is `None` for every method but `incumbent-v1`; the others choose no season model.
+- `previous_field_size` keeps the reference's earliest edition in `Y-3..Y-1` (it sorts by year
+  and keeps the first row, although it names the result `latest_sizes`): this is the frozen
+  benchmark.
+- An exact selection tie goes to the first of `shared_core`, `shared_pathways`, `interactions`,
+  `separate`; the reference's order on a tie was unspecified.
+- The event models count past events with `baseline_features`' counted-event rules, so the
+  benchmarks and the features read the same events.
+
 ## League intake (`fantasygolf.league_intake`)
 
 The league's own records (entry forms, roster states, dated swaps, playoff rosters, rules, prize
