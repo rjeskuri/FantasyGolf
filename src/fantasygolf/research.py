@@ -23,7 +23,7 @@ from pathlib import Path
 import pandas as pd
 
 import fantasygolf
-from fantasygolf import baseline_features, baseline_models
+from fantasygolf import baseline_features, baseline_models, pl_forecast
 from fantasygolf.baseline_features import build_features
 from fantasygolf.baseline_models import METHODS, ForecastScope, forecast
 from fantasygolf.entry_form import GROUPS
@@ -62,6 +62,10 @@ REFERENCE_METHODS = {
 }
 SELECTED = "season_model_selected_before_draft"
 RTOL, ATOL = 1e-6, 1e-6
+# Full-field simulators a comparison may run, by name. Each takes fields keyed draw_id, event_id,
+# player_id: an actual field repeated in every draw (`timing` diagnostic) or preseason joint
+# fields from `weekly_choice.sample_fields`, and returns `EventDraws` under the same keys.
+SIMULATORS = {pl_forecast.ORDERING_VERSION: pl_forecast.simulate_pl}
 TOLERANCE = "|reproduced - reference| <= atol + rtol x |reference|, in the reference column's unit"
 LEDGER = [
     "run_id", "season", "method", "kind", "group", "entry_name", "player_id",
