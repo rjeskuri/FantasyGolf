@@ -109,13 +109,20 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
 
 
 def _backtest(args: argparse.Namespace) -> int:
-    from fantasygolf import research
+    from fantasygolf import league_replay, research
 
     paths = Paths.from_env()
     ledger = args.ledger or paths.reports / "reproduction"
     report = args.report or paths.reports / "backtest"
     try:
-        if args.reference is None:
+        analysis = research.analysis_of(args.manifest)
+        if analysis is not None:
+            if args.reference is not None:
+                raise ValueError(f"--reference checks run specs, not the {analysis!r} analysis")
+            summary = league_replay.replay_runs(
+                args.manifest, args.output_dir, report, offline=args.offline
+            )
+        elif args.reference is None:
             summary = research.evaluate_runs(
                 args.manifest, args.output_dir, report, offline=args.offline
             )
@@ -126,6 +133,13 @@ def _backtest(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"fantasygolf backtest: {exc}", file=sys.stderr)
         return 1
+    if analysis is not None:
+        print(
+            f"replayed {len(summary['runs'])} runs under {len(summary['rules'])} rule versions: "
+            f"{summary['complete']} of {summary['phase_totals']} phase totals complete; "
+            f"report in {report}"
+        )
+        return 0
     if args.reference is None:
         scored = sum(run["scored"] for run in summary["runs"])
         blocks = sum(len(block["seasons"]) for block in summary["season_blocks"])
