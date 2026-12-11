@@ -22,6 +22,10 @@ Input rounds use the Circuit transfer round schema (`player_id`, `resolved`, `ci
 - The model: adjusted score = skill(player, date) + course effect + round noise. Skill evolves
   through time per player and is partially pooled toward a population prior estimated from the
   training rows, so a sparse history is pulled toward it and stays uncertain.
+- A circuit's level on the common scale is the transfer's (its offset, give or take its
+  adjustment uncertainty). When a circuit plays on courses no other circuit uses, as cohort and
+  feeder rows do, its courses cannot set that level: the anchor's skills and course effects
+  are what they are without that circuit, and no course effect is more precise than its error.
 - `config={}` means the documented defaults; the tests pass nothing else.
 
 `SkillFit` attributes:
@@ -547,3 +551,143 @@ def test_empty_and_sparse_fits_return_diagnostics():
     mean, sd = float(row["mean"].iloc[0]), float(row["sd"].iloc[0])
     assert math.isfinite(mean) and math.isfinite(sd)
     assert sd > latest(fitted("A"), "syn-long")[1]
+
+
+# Courses nested in circuits, the shape of cohort and feeder rows: the other circuit plays its own
+# event ten days after each PGAT event, on courses no other circuit uses. Its course effects
+# average zero over its own rounds and its scores carry exactly its transfer offset, so its level
+# on the common scale is the transfer's; only shared players tie its courses to PGAT's.
+NESTED = {
+    # Disconnected (pooled fallback: offset 0, sd 3); its players are 3.5 strokes worse.
+    "ASIA": {
+        "seed": 73,
+        "courses": {"A1": -0.5, "A2": 0.0, "A3": 0.5},
+        "offset": 0.0,
+        "level": 73.5,
+        "shared": (),
+    },
+    # Weakly linked: three players also play every PGAT event; its players are 2.5 strokes worse.
+    "KFT": {
+        "seed": 29,
+        "courses": {"K1": 0.8, "K2": -0.3, "K3": -0.5},
+        "offset": KFT_OFFSET,
+        "level": 72.5,
+        "shared": (69.0, 70.5, 71.5),
+    },
+}
+NESTED_TRANSFER = make_transfer(
+    {
+        "PGAT": (0.0, 0.0, "connected"),
+        "KFT": (KFT_OFFSET, 0.6, "weak"),
+        "ASIA": (0.0, 3.0, "disconnected"),
+    }
+)
+
+
+@functools.cache
+def _build_nested(circuit):
+    """Scenario A's PGAT rows plus `circuit`'s own events on its own courses."""
+    spec = NESTED[circuit]
+    tag = circuit.lower()
+    rng = np.random.default_rng(spec["seed"])
+    pop = rng.normal(spec["level"], POP_SD, N_POP)
+    shared = [(f"syn-shared-{i}", skill) for i, skill in enumerate(spec["shared"])]
+    names = list(spec["courses"])
+    rows = []
+    for k, pgat_start in enumerate(EVENT_DATES):
+        if k:
+            pop = pop + rng.normal(0.0, POP_DRIFT * math.sqrt(EVENT_GAP_DAYS / 365.25), N_POP)
+        start, course = pgat_start + pd.Timedelta(days=10), names[k % len(names)]
+        level = spec["courses"][course] + spec["offset"]
+        entrants = [(f"syn-{tag}-stable", spec["level"]), *shared]
+        field = rng.choice(N_POP, FIELD - len(entrants), replace=False)
+        pgat_course = COURSES[k % len(COURSES)]
+        for rnd in (1, 2, 3, 4):
+            for pid, skill in entrants:
+                score = skill + level + NOISE[rnd - 1]
+                rows.append(
+                    _row(pid, f"{circuit}:E{k:02d}", rnd, start, course, score, circuit=circuit)
+                )
+            for i in field:
+                score = pop[i] + level + rng.normal(0.0, ROUND_SD)
+                pid = f"syn-{tag}-p{i:02d}"
+                rows.append(
+                    _row(pid, f"{circuit}:E{k:02d}", rnd, start, course, score, circuit=circuit)
+                )
+            # The shared players also play the PGAT event, on its PGAT course.
+            for pid, skill in shared:
+                score = skill + SCENARIOS["A"]["courses"][pgat_course] + NOISE[rnd - 1]
+                rows.append(_row(pid, f"PGAT:E{k:02d}", rnd, pgat_start, pgat_course, score))
+    other = pd.DataFrame(rows, columns=COLUMNS)
+    return pd.concat([_build("A", False), other], ignore_index=True)
+
+
+@functools.cache
+def fitted_nested(circuit):
+    return fit_round_skill(
+        _build_nested(circuit).copy(), NESTED_TRANSFER, fit_before=FIT_BEFORE, config={}
+    )
+
+
+def assert_anchor_unmoved(result, base, players):
+    """PGAT skills and course effects as the PGAT rows alone give them (`base`)."""
+    for pid in players:
+        assert latest(result, pid)[0] == pytest.approx(latest(base, pid)[0], abs=0.15), pid
+    assert latest(result, "syn-stable")[0] == pytest.approx(STABLE[1], abs=0.5)
+    for course in COURSES:
+        effect = result.course_effects.loc[course, "effect"]
+        assert effect == pytest.approx(base.course_effects.loc[course, "effect"], abs=0.1), course
+
+
+def assert_course_effects_honest(result, circuit):
+    """Every course effect sits as close to its true value as its own sd says, or closer."""
+    truth = {**SCENARIOS["A"]["courses"], **NESTED[circuit]["courses"]}
+    effects = result.course_effects
+    assert set(effects.index) == set(truth)
+    for course, value in truth.items():
+        effect, sd = float(effects.loc[course, "effect"]), float(effects.loc[course, "sd"])
+        assert math.isfinite(sd) and sd > 0, course
+        assert abs(effect - value) <= 3.0 * sd + 0.1, (course, effect, value, sd)
+
+
+def test_disconnected_circuit_on_its_own_courses_leaves_anchor_and_stays_uncertain():
+    base = fitted("A")  # the same PGAT rows without ASIA
+    result = fitted_nested("ASIA")
+
+    # ASIA's courses and players move no PGAT skill and no PGAT course effect: comparing the two
+    # circuits' raw means through the population prior would shift both by the ASIA gap.
+    assert_anchor_unmoved(result, base, ["syn-stable", "syn-long", "syn-improver", "syn-decliner"])
+    # ASIA's own courses take none of that gap with a precise-looking sd.
+    assert_course_effects_honest(result, "ASIA")
+
+    # ASIA's players gain no precision from their own courses: far wider than a PGAT player with
+    # the same rounds, and the truth within two sds of the estimate.
+    _, pgat_sd = latest(result, "syn-stable")
+    asia_mean, asia_sd = latest(result, "syn-asia-stable")
+    assert asia_sd > 2.0 * pgat_sd
+    assert abs(asia_mean - NESTED["ASIA"]["level"]) <= 2.0 * asia_sd, (asia_mean, asia_sd)
+
+    assert result.diagnostics["status"] == "ok"
+
+
+def test_weakly_linked_circuit_on_its_own_courses_keeps_its_transfer_gap():
+    base = fitted("A")  # the same PGAT rows without KFT or the shared players
+    result = fitted_nested("KFT")
+
+    assert_anchor_unmoved(result, base, ["syn-stable", "syn-long"])
+    # The three shared players sit at their own level, whichever circuit their rounds are on.
+    for i, skill in enumerate(NESTED["KFT"]["shared"]):
+        assert latest(result, f"syn-shared-{i}")[0] == pytest.approx(skill, abs=0.3), i
+
+    # The KFT-PGAT gap comes through the transfer, not shrunk toward a population average by
+    # KFT's own courses absorbing it.
+    pgat_mean, pgat_sd = latest(result, "syn-stable")
+    kft_mean, kft_sd = latest(result, "syn-kft-stable")
+    gap = NESTED["KFT"]["level"] - STABLE[1]
+    assert 0.75 * gap <= kft_mean - pgat_mean <= 1.2 * gap, (kft_mean, pgat_mean)
+    assert kft_sd > pgat_sd  # the adjustment's uncertainty still reaches the skill
+    assert abs(kft_mean - NESTED["KFT"]["level"]) <= 2.0 * kft_sd
+    # KFT's courses are not reported more precisely than they are known.
+    assert_course_effects_honest(result, "KFT")
+
+    assert result.diagnostics["status"] == "ok"

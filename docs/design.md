@@ -465,7 +465,7 @@ makes no accuracy claim: held-out accuracy is measured separately.
 per date with an observed training round, `mean` the posterior skill on that date given every
 training row, in strokes on the common scale on an average course, lower is better),
 `course_effects` (indexed by `course`: `effect`, strokes the course plays harder than the
-average course, its `sd`, and `rounds`), `hyperparameters` (`population_mean`,
+average course of its group, its `sd`, and `rounds`), `hyperparameters` (`population_mean`,
 `population_sd`, `drift_sd`, `round_sd`) and `diagnostics` (below).
 
 Input rows use the Circuit transfer schema (`player_id`, `resolved`, `circuit` or `circuits`,
@@ -486,31 +486,46 @@ Input rows use the Circuit transfer schema (`player_id`, `resolved`, `circuit` o
   disconnected circuit cannot shrink it away, and no player's level is learned from the rest of a
   disconnected circuit. A KFT round with `adjustment_sd` 0.6 widens the skill; an ASIA history
   stays wide however long.
-- Course effects are fixed effects identified by players who play several courses; the strength
-  of each round's field enters through the jointly fitted skills of the players in it. A round
-  without a `course` gets effect 0 (the average course). Per-round conditions are not modelled.
-- Centering: the course effects average to zero over the training rounds (round-weighted), so the
-  level lives in `population_mean` alone: a constant added to every score moves every skill and
-  no course effect.
+- Course effects are fixed effects within course groups. A group is a connected component of the
+  graph that links each course to every circuit that played it in the training rows; a circuit
+  here is the transfer's node, so a co-sanctioned event's `A+B` is its own and does not merge
+  `A`'s courses with `B`'s. Within a group, the effects are compared through players who play
+  several of its courses; the strength of each round's field enters through the jointly fitted
+  skills of the players in it. A round without a `course` gets effect 0 and joins no group.
+  Per-round conditions are not modelled.
+- Centering: the course effects average to zero over each group's training rounds
+  (round-weighted), one constraint per group. A circuit's level on the common scale is then its
+  transfer offset, give or take its circuit error `δ`, and never something its courses absorb.
+  With one global constraint, the population prior would set the level of a circuit that plays
+  only its own courses (cohort and feeder rows) by comparing its players' raw scores with
+  everyone else's: the circuit's gap would move into its courses, and from there into the
+  anchor's skills and course effects. Per group, such a circuit leaves the anchor as it is
+  without it, and its shared players' rounds there inform their `δ`, not its courses' level. A
+  constant added to every score still moves every skill and no course effect; a course alone in
+  its group has effect 0, its level being its circuits'. A circuit that plays even one event on
+  another group's course joins that group, and its own courses' level then rests on the players
+  who play both, with the population prior's pull; the course sds carry that.
 
 ### Fit and cutoff
 
 - Training rows are those of the Circuit transfer's frozen rules: `resolved` with a `player_id`,
   `state` `observed` with a score, `round_date` strictly before `fit_before`. An `unavailable` row
-  is a missing observation, never a zero. Players, courses, the centering weights, start values and
-  every hyperparameter come from these rows only, so a row on or after the cutoff changes nothing.
+  is a missing observation, never a zero. Players, courses, the course groups, the centering
+  weights, start values and every hyperparameter come from these rows only, so a row on or after
+  the cutoff changes nothing.
 - Estimation is expectation conditional maximization. The E-step is a Kalman filter and
   Rauch-Tung-Striebel smoother per player (state: skill plus the player's circuit errors),
-  vectorized across players. The M-step sets the centered course effects (mean residual per course),
-  `population_mean` and `population_sd` (moments of the smoothed first-date skills), `round_sd`
+  vectorized across players. The M-step sets the course effects (mean residual per course, then
+  centered within its group), `population_mean` and `population_sd` (moments of the smoothed first-date skills), `round_sd`
   (residual moments) and `drift_sd` (smoothed squared steps per year). Start: `population_mean` the
   mean adjusted score, effects 0, sds from `config`. It stops when no parameter moves by `tol`.
 - A final smoother pass adds each course effect's variance to its rounds' noise (treated as
   independent per round, so a player returning to one poorly linked course is slightly
-  understated) and yields `skills`. Course `sd` is the posterior sd of the centered effects with
-  each player's skill and circuit error as one random effect (`population_sd²` plus the player's
-  mean `adjustment_sd²`), ignoring drift: a course linked to the others by no shared player is as
-  uncertain as the population prior makes it, never precise.
+  understated) and yields `skills`. Course `sd` is the posterior sd of the effects under the fit's
+  own constraints, one per group, with each player's skill and circuit error as one random effect
+  (`population_sd²` plus the player's mean `adjustment_sd²`), ignoring drift. It measures a
+  course against the others of its group; a group's level is no course parameter, and its
+  uncertainty is the circuit error's.
 
 ### Diagnostics
 

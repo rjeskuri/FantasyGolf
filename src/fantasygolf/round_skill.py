@@ -2,11 +2,13 @@
 
 `fit_round_skill` fits `adjusted score = skill(player, date) + course effect + circuit error +
 noise` on the training rows before `fit_before`: each player's skill is a random walk started
-from a population prior, the course effects are centered fixed effects, and the circuit error is
-a per-player persistent draw from the transfer's adjustment uncertainty. Hyperparameters come
-from the training rows by expectation-maximization (a Kalman/RTS smoother per player in the
-E-step). `draw_skill_paths` simulates persistent skill paths forward from the fit.
-docs/design.md ("Round skill") describes the model, its defaults and its interfaces.
+from a population prior, the course effects are fixed effects centered within each course group
+(the courses linked by the circuits that play them), so a circuit's level is only the transfer's,
+and the circuit error is a per-player persistent draw from the transfer's adjustment
+uncertainty. Hyperparameters come from the training rows by expectation-maximization (a
+Kalman/RTS smoother per player in the E-step). `draw_skill_paths` simulates persistent skill
+paths forward from the fit. docs/design.md ("Round skill") describes the model, its defaults
+and its interfaces.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import pandas as pd
 from fantasygolf.circuit_transfer import (
     TransferModel,
     _circuit_terms,
+    _components,
     _observed,
     _prepare,
     _resolved,
@@ -141,9 +144,25 @@ def _smooth(panel: _Panel, resid, noise_var, drift_var, mean, pop_var):
     return ms, ps, cross, loglik
 
 
-def _course_sd(panel: _Panel, n_courses: int, noise_var: float, player_var: np.ndarray):
-    """Sd of the centered course effects, treating each player's skill as one random effect."""
-    if n_courses < 2:
+def _course_groups(train: pd.DataFrame, courses: list) -> np.ndarray:
+    """Group of each course: the connected components of the training course-circuit graph.
+
+    A circuit is its transfer node (a co-sanctioned event's `A+B` is its own), so a group's
+    level is set by its circuits' offsets alone and never by another group's courses.
+    """
+    edges = train.loc[train["course"].notna(), ["circuit_key", "course"]].drop_duplicates()
+    label = _components(edges.astype(str))  # course -> component, circuits on the player side
+    return np.unique([label[c] for c in courses], return_inverse=True)[1].astype(int)
+
+
+def _course_sd(panel: _Panel, group: np.ndarray, noise_var: float, player_var: np.ndarray):
+    """Sd of the group-centered course effects, each player's skill as one random effect."""
+    n_courses = len(group)
+    # Effects sum to zero over each group's training rounds: a group's last course is minus the
+    # weighted sum of its others, so the free parameters are the intercept and those others.
+    ref = np.array([np.flatnonzero(group == g)[-1] for g in np.unique(group)], dtype=int)
+    free = np.setdiff1d(np.arange(n_courses), ref)
+    if not len(free):  # no course, or each alone in its group: every effect is 0 by definition
         return np.zeros(n_courses)
     player = np.repeat(np.arange(len(panel.starts)), np.diff(np.r_[panel.starts, len(panel.y)]))
     known = panel.course >= 0
@@ -156,11 +175,12 @@ def _course_sd(panel: _Panel, n_courses: int, noise_var: float, player_var: np.n
     info[0, 1:] = info[1:, 0] = total
     pool = player_var / (noise_var + rows * player_var)
     info = (info - (design * pool[:, None]).T @ design) / noise_var
-    # Effects sum to zero over the training rounds: the last one is minus the others' weighted sum.
-    basis = np.zeros((n_courses + 1, n_courses))
+    basis = np.zeros((n_courses + 1, 1 + len(free)))
     basis[0, 0] = 1.0
-    basis[1:n_courses, 1:] = np.eye(n_courses - 1)
-    basis[n_courses, 1:] = -total[:-1] / total[-1]
+    cols = np.arange(1, 1 + len(free))
+    anchor = ref[group[free]]
+    basis[1 + free, cols] = 1.0
+    basis[1 + anchor, cols] = -total[free] / total[anchor]
     cov = basis @ np.linalg.solve(basis.T @ info @ basis, basis.T)
     return np.sqrt(np.clip(np.diag(cov)[1:], 0.0, None))
 
@@ -216,6 +236,8 @@ def fit_round_skill(
 
     n_courses = len(courses)
     rounds_per_course = np.bincount(panel.course[panel.course >= 0], minlength=n_courses)
+    group = _course_groups(train, courses)
+    group_rounds = np.bincount(group, rounds_per_course, minlength=n_courses)
     multi_date = int((train.groupby("player_id")["date"].nunique() > 1).sum())
     estimate = len(train) >= cfg["min_rounds"] and multi_date >= max(cfg["min_players"], 1)
     # Variances: round noise, population (a player's skill when first seen), drift per year.
@@ -231,13 +253,14 @@ def fit_round_skill(
         ms, ps, cross, loglik = _smooth(
             panel, resid, noise_var, var["drift"], mean, var["population"]
         )
-        # M-step: centered course effects, population mean and, with enough rows, the variances.
+        # M-step: course effects centered within each group (round-weighted), population mean
+        # and, with enough rows, the variances.
         fitted = np.einsum("ni,ni->n", panel.loading, ms)
         new_effects = np.bincount(
             panel.course[known], panel.y[known] - fitted[known], minlength=n_courses
         ) / np.maximum(rounds_per_course, 1)
-        if n_courses:
-            new_effects -= np.average(new_effects, weights=rounds_per_course)
+        level = np.bincount(group, new_effects * rounds_per_course, minlength=n_courses)
+        new_effects -= (level / np.maximum(group_rounds, 1))[group]
         new_mean = float(ms[first, 0].mean())
         new_var = dict(var)
         if estimate:
@@ -262,7 +285,7 @@ def fit_round_skill(
     player_var = (
         var["population"] + train.groupby("player_id", sort=True)["adj_var"].mean().to_numpy()
     )
-    effect_sd = _course_sd(panel, n_courses, var["round"], player_var)
+    effect_sd = _course_sd(panel, group, var["round"], player_var)
     noise_var = var["round"] + np.r_[effect_sd**2, 0.0][panel.course]
     resid = panel.y - np.r_[effects, 0.0][panel.course]
     ms, ps, _, _ = _smooth(panel, resid, noise_var, var["drift"], mean, var["population"])
