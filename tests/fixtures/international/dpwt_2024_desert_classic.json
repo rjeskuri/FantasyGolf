@@ -1,0 +1,136 @@
+{
+  "event": {
+    "id": "E2024-004",
+    "name": "Desert Classic",
+    "start_date": "2024-01-18",
+    "co_sanctioned_with": []
+  },
+  "rounds": [
+    {
+      "player": {
+        "id": "dp-1001",
+        "name": "Arlo Fennimore"
+      },
+      "round": 1,
+      "date": "2024-01-18",
+      "score": 69
+    },
+    {
+      "player": {
+        "id": "dp-1001",
+        "name": "Arlo Fennimore"
+      },
+      "round": 2,
+      "date": "2024-01-19",
+      "score": 71
+    },
+    {
+      "player": {
+        "id": "dp-1001",
+        "name": "Arlo Fennimore"
+      },
+      "round": 3,
+      "date": "2024-01-20",
+      "score": 68
+    },
+    {
+      "player": {
+        "id": "dp-1001",
+        "name": "Arlo Fennimore"
+      },
+      "round": 4,
+      "date": "2024-01-21",
+      "score": 70
+    },
+    {
+      "player": {
+        "id": "dp-1002",
+        "name": "Sam Lee"
+      },
+      "round": 1,
+      "date": "2024-01-18",
+      "score": 74
+    },
+    {
+      "player": {
+        "id": "dp-1002",
+        "name": "Sam Lee"
+      },
+      "round": 2,
+      "date": "2024-01-19",
+      "score": 75
+    },
+    {
+      "player": {
+        "id": "dp-1003",
+        "name": "Bastian Okafor"
+      },
+      "round": 1,
+      "date": "2024-01-18",
+      "score": 66
+    },
+    {
+      "player": {
+        "id": "dp-1003",
+        "name": "Bastian Okafor"
+      },
+      "round": 2,
+      "date": "2024-01-19",
+      "score": 70
+    },
+    {
+      "player": {
+        "id": "dp-1003",
+        "name": "Bastian Okafor"
+      },
+      "round": 3,
+      "date": "2024-01-20",
+      "score": 69
+    },
+    {
+      "player": {
+        "id": "dp-1003",
+        "name": "Bastian Okafor"
+      },
+      "round": 4,
+      "date": "2024-01-21",
+      "score": 71
+    },
+    {
+      "player": {
+        "id": "dp-1004",
+        "name": "Caspar Wendt"
+      },
+      "round": 1,
+      "date": "2024-01-18",
+      "score": 71
+    },
+    {
+      "player": {
+        "id": "dp-1004",
+        "name": "Caspar Wendt"
+      },
+      "round": 2,
+      "date": "2024-01-19",
+      "score": 69
+    },
+    {
+      "player": {
+        "id": "dp-1004",
+        "name": "Caspar Wendt"
+      },
+      "round": 3,
+      "date": "2024-01-20",
+      "score": 70
+    },
+    {
+      "player": {
+        "id": "dp-1004",
+        "name": "Caspar Wendt"
+      },
+      "round": 4,
+      "date": "2024-01-21",
+      "score": 73
+    }
+  ]
+}

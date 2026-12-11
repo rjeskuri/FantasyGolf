@@ -1,0 +1,28 @@
+{
+  "event": {
+    "id": "GM-2024",
+    "name": "Gulf Masters",
+    "start_date": "2024-02-01",
+    "co_sanctioned_with": []
+  },
+  "rounds": [
+    {
+      "player": {
+        "id": "dp-1001",
+        "name": "Arlo Fennimore"
+      },
+      "round": 1,
+      "date": "2024-02-01",
+      "score": 61
+    },
+    {
+      "player": {
+        "id": "dp-1001",
+        "name": "Arlo Fennimore"
+      },
+      "round": 2,
+      "date": "2024-02-02",
+      "score": 62
+    }
+  ]
+}

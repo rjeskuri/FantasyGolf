@@ -1,0 +1,105 @@
+{
+  "event": {
+    "id": "SS-24-07",
+    "name": "Highveld Open",
+    "start_date": "2024-03-07",
+    "co_sanctioned_with": [
+      {
+        "circuit": "DPWT",
+        "event_id": "E2024-011"
+      }
+    ]
+  },
+  "rounds": [
+    {
+      "player": {
+        "id": "sun-501",
+        "name": "Arlo Fennimore"
+      },
+      "round": 1,
+      "date": "2024-03-07",
+      "score": 72
+    },
+    {
+      "player": {
+        "id": "sun-501",
+        "name": "Arlo Fennimore"
+      },
+      "round": 2,
+      "date": "2024-03-08",
+      "score": 67
+    },
+    {
+      "player": {
+        "id": "sun-501",
+        "name": "Arlo Fennimore"
+      },
+      "round": 3,
+      "date": "2024-03-09",
+      "score": 70
+    },
+    {
+      "player": {
+        "id": "sun-501",
+        "name": "Arlo Fennimore"
+      },
+      "round": 4,
+      "date": "2024-03-10",
+      "score": 69
+    },
+    {
+      "player": {
+        "id": "sun-502",
+        "name": "Bastian Okafor"
+      },
+      "round": 1,
+      "date": "2024-03-07",
+      "score": 68
+    },
+    {
+      "player": {
+        "id": "sun-502",
+        "name": "Bastian Okafor"
+      },
+      "round": 2,
+      "date": "2024-03-08",
+      "score": 68
+    },
+    {
+      "player": {
+        "id": "sun-502",
+        "name": "Bastian Okafor"
+      },
+      "round": 3,
+      "date": "2024-03-09",
+      "score": 71
+    },
+    {
+      "player": {
+        "id": "sun-502",
+        "name": "Bastian Okafor"
+      },
+      "round": 4,
+      "date": "2024-03-10",
+      "score": 70
+    },
+    {
+      "player": {
+        "id": "sun-503",
+        "name": "Caspar Wendt"
+      },
+      "round": 1,
+      "date": "2024-03-07",
+      "score": 73
+    },
+    {
+      "player": {
+        "id": "sun-503",
+        "name": "Caspar Wendt"
+      },
+      "round": 2,
+      "date": "2024-03-08",
+      "score": 74
+    }
+  ]
+}
