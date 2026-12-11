@@ -314,6 +314,126 @@ results, the catalog and the bio are whole.
 | `player_list/player_directory_R.json` | player_list | the PGA TOUR directory (219 players live) |
 | `player_bio/player_46046_scottie_scheffler.json` | player_bio | one player's bio |
 
+## International results
+
+The pgatour.com API covers PGA Tour events only. A player who enters majors without PGA Tour
+starts (or plays most of a season elsewhere) needs results from the DP World Tour and other
+circuits. `src/fantasygolf/sources/international.py` reads them from recorded responses listed in
+a source manifest and never fetches anything itself; docs/design.md describes the round schema,
+the linkage and the deduplication. Public sporting sources only: no paid feeds, no logins, no
+bypassing bot protection, nobody contacted. International earnings are research features and
+outcomes, never league points.
+
+### Source manifest
+
+JSON. The real one is tracked at `data/manual/international_sources.json`; the tests use
+`tests/fixtures/international/manifest.json` (fictional players).
+
+| field | meaning |
+|---|---|
+| `min_shared_players` | required: a circuit with fewer linked players than this is reported as weakly connected |
+| `identity_links` | the links file, relative to the manifest; optional, and without it nothing is linked |
+| `sources` | one entry per results document (one event as one circuit published it) |
+
+Each source:
+
+| field | meaning |
+|---|---|
+| `id` | the manifest's name for the source; the coverage report uses it |
+| `circuit` | the publishing circuit: `DPWT`, `HPT`, `ASIA`, `SUN`, `AUS`, `JGTO`, `LIV`, ... |
+| `access` | `public`, or what keeps it from being public (`paid`, `login`) |
+| `url` | the public page the results come from; stored as the snapshot's `source_url` |
+| `file` | the recorded response, relative to the manifest; `null` until recorded |
+| `retrieved_at` | when the response was recorded, ISO 8601 with an offset; required once `file` is set |
+| `published_at`, `publication_verified` | optional, with the snapshot store's meaning |
+| `disposition` | why the source is not acquired; reported instead of the default reason |
+| `status`, `checked_at` | notes for people (`blocked`, `client-rendered`, `paid`, ...); the adapter ignores them |
+
+### Access and dispositions
+
+- A source is acquired only when `access` is `public` and its `file` exists. Acquiring captures
+  one `observed` snapshot (`fantasygolf.sources.snapshots`) holding the recorded body as
+  `response` and the parsed rounds as `value`.
+- Any other `access` is never acquired, even with a file on disk: it is reported unavailable as
+  `<access> access: never acquired; only public sources are collected`.
+- A public source without its file is reported unavailable as `no recorded response at <file>:
+  not acquired`.
+- A manifest `disposition` replaces either default, so the report says why in the source's own
+  terms (blocked, not attempted, paid).
+
+### Recorded file format
+
+Circuit-local event and player ids, scores in strokes. Recordings of real events belong under
+`data/raw/international/` (ignored); the manifest's `file` points there, e.g.
+`../raw/international/dpwt_2024_desert_classic.json`.
+
+```json
+{
+  "event": {"id": "E2024-011", "name": "Highveld Open", "start_date": "2024-03-07",
+            "co_sanctioned_with": [{"circuit": "SUN", "event_id": "SS-24-07"}]},
+  "rounds": [{"player": {"id": "dp-1001", "name": "Arlo Fennimore"},
+              "round": 1, "date": "2024-03-07", "score": 72}]
+}
+```
+
+`co_sanctioned_with` names the same event in the other circuits' ids. A round whose `player.id`,
+`round` or `score` is missing or empty is not an observation; a missing `name` or `date` leaves
+that cell empty. Either way the coverage report lists it under `incomplete_records`.
+
+### Identity links
+
+`{"links": [...]}`, each `{circuit, source_player_id, player_id, evidence_url, retrieved_at,
+published_at, publication_verified}`: a circuit-local player id, the canonical (PGA Tour) player
+id, the public page that ties them together, and when that page was retrieved or verifiably
+published. Good evidence names both identities, such as a tour profile linking the PGA Tour
+profile or an OWGR player page. A link is never inferred from a name.
+
+### Real sources
+
+Checked 2026-12-11 in two passes of read-only GET requests under a generic User-Agent
+(`fantasygolf-research/0.1`). The first requested each site's `robots.txt` and nothing else (ten
+requests). The second made seven, about five seconds apart: two to the Wikipedia API, the
+pga.org.au `robots.txt`, and four pages on jgto.org. "Not attempted" below means no results page
+was ever requested, so whether that source can be read is unknown.
+
+One event is recorded: the ISPS HANDA Championship 2024 (25-28 April 2024, co-sanctioned by the
+JGTO and the DP World Tour), from jgto.org's server-rendered leaderboards. The recording,
+`data/raw/international/jgto_2024_isps_handa_championship.json`, holds 155 players and 442 scored
+rounds with JGTO player ids, plus the saved pages and their hashes under
+`data/raw/international/responses/`. Both are ignored, so a clean checkout reports the entry as
+having no recorded response until it is re-recorded. What it leaves out is explicit in the
+coverage report: no per-player round dates are published (round 2 was suspended for darkness and
+finished the next morning), so every date is empty; two withdrawals and one disqualification carry
+no score; the DP World Tour's id for the event is unknown, so `co_sanctioned_with` is empty. It has
+no verified publication date, so a decision sees it only from its retrieval on 2026-12-11. No
+identity-links file exists: no page that names both a JGTO id and a PGA Tour id has been recorded,
+so every round stays unresolved and the report flags JGTO as weakly connected (0 shared players).
+
+| circuit | source | status | what was requested on 2026-12-11, and what was seen |
+|---|---|---|---|
+| JGTO | jgto.org | recorded | `robots.txt` was HTTP 404 (first pass); `/en/news/32735`, `/en/tournament/2920`, its `/leaderboard` and `/leaderboard?round=2` were HTTP 200 server-rendered HTML with every player's round scores; other events not attempted |
+| DPWT | europeantour.com | blocked | `robots.txt` only: HTTP 403 Access Denied at the CDN; no results page requested; not bypassed |
+| HPT | europeantour.com/hotelplanner-tour | not attempted | never requested; same host as the DP World Tour |
+| ASIA | asiantour.com | not attempted | the `robots.txt` request returned an HTML app shell; nothing else requested |
+| SUN | sunshinetour.com | not attempted | as the Asian Tour |
+| AUS | pga.org.au | AI agents disallowed | `robots.txt` (re-read) allows all agents but disallows ClaudeBot, Claude-Web and anthropic-ai among other AI crawlers, and sets `Content-Signal: search=yes,ai-train=no,use=reference`; this collection is run by an AI agent, so no results page was requested; a person may record by hand |
+| LIV | livgolf.com | crawlers disallowed | `robots.txt` (first pass, not re-read) disallows AI and scraping crawlers; nothing else requested |
+| OWGR | owgr.com | linkage only | `robots.txt` allows current pages; no page requested; that event pages carry positions and points rather than round scores is prior knowledge, not checked |
+| DPWT | en.wikipedia.org | no event articles | the MediaWiki API found no article for ten 2024 DP World Tour event titles, and a search for 2024 titles mentioning "DP World Tour" and "final round" found only season pages and two majors that pgatour.com covers |
+| DPWT | DataGolf historical data | paid | the round-level API needs a subscription (prior knowledge, not re-checked); a web search lists public past-results pages, not requested |
+
+### Collecting
+
+```sh
+uv run fantasygolf collect-international [--manifest data/manual/international_sources.json] \
+    [--snapshots data/raw/snapshots] [--out reports/international]
+```
+
+Snapshots default to `<FANTASYGOLF_CACHE>/snapshots` and the report to
+`<FANTASYGOLF_REPORTS>/international/international_coverage.json`. Collecting again is safe:
+the same recordings capture the same snapshots. The command is manual, like the pgatour.com
+scrape; tests and CI never run it against real sources.
+
 ## Appendix: GraphQL documents
 
 Verbatim, as recorded. `endpoints.py` holds the same strings; if they ever differ, the code and

@@ -1,0 +1,71 @@
+{
+  "description": "Synthetic international results for fictional players, in a recorded-response shape, for tests only. 'file' is relative to this manifest; a missing file is a source that could not be acquired; access 'paid' is never acquired.",
+  "identity_links": "links.json",
+  "min_shared_players": 2,
+  "sources": [
+    {
+      "id": "dpwt-2024-desert-classic",
+      "circuit": "DPWT",
+      "access": "public",
+      "url": "https://dpwt.example.test/results/2024/desert-classic",
+      "file": "dpwt_2024_desert_classic.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    },
+    {
+      "id": "dpwt-2024-highveld-open",
+      "circuit": "DPWT",
+      "access": "public",
+      "url": "https://dpwt.example.test/results/2024/highveld-open",
+      "file": "dpwt_2024_highveld_open.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    },
+    {
+      "id": "sun-2024-highveld-open",
+      "circuit": "SUN",
+      "access": "public",
+      "url": "https://sunshine.example.test/tournaments/2024/highveld-open/results",
+      "file": "sun_2024_highveld_open.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    },
+    {
+      "id": "asia-2024-straits-open",
+      "circuit": "ASIA",
+      "access": "public",
+      "url": "https://asia.example.test/results/2024/straits-open",
+      "file": "asia_2024_straits_open.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    },
+    {
+      "id": "aus-2024-coral-coast-classic",
+      "circuit": "AUS",
+      "access": "public",
+      "url": "https://australasia.example.test/results/2024/coral-coast-classic",
+      "file": "aus_2024_coral_coast_classic.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    },
+    {
+      "id": "alps-2024-lakes-trophy",
+      "circuit": "ALPS",
+      "access": "public",
+      "url": "https://alps.example.test/results/2024/lakes-trophy",
+      "file": "alps_2024_lakes_trophy.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    },
+    {
+      "id": "jgto-2024-spring-open",
+      "circuit": "JGTO",
+      "access": "public",
+      "url": "https://jgto.example.test/results/2024/spring-open",
+      "file": "jgto_2024_spring_open.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    },
+    {
+      "id": "statsfeed-2024-gulf-masters",
+      "circuit": "DPWT",
+      "access": "paid",
+      "url": "https://premium-stats.example.test/feeds/2024/gulf-masters",
+      "file": "statsfeed_2024_gulf_masters.json",
+      "retrieved_at": "2024-12-15T09:00:00+00:00"
+    }
+  ]
+}
