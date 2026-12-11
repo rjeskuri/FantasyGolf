@@ -14,7 +14,7 @@ Run with `uv run fantasygolf ...`.
 | `fantasygolf reconcile` | planned | Reconcile player names across sources. |
 | `fantasygolf build-features` | planned | Build model features in DuckDB. |
 | `fantasygolf tiers` | planned | Compute the league tiers. |
-| `fantasygolf backtest --manifest RUN_JSON --output-dir DIR --offline [--reference DIR]` | available | Score runs of past seasons against their outcomes (probability and payout metrics, paired picks with season-block errors, the common candidate set); with `--reference`, check their forecasts and picks against frozen reference reports in a discrepancy ledger instead. |
+| `fantasygolf backtest --manifest RUN_JSON --output-dir DIR --offline [--reference DIR]` | available | Score runs of past seasons against their outcomes (probability and payout metrics, paired picks with season-block errors, the common candidate set); with `--reference`, check their forecasts and picks against frozen reference reports in a discrepancy ledger instead; a `fixed_team_replay` manifest replays their frozen picks under explicit league rules. |
 | `fantasygolf predict --manifest RUN_JSON --output-dir DIR --offline` | available | Register (or replay) a run: per-player expected points and one pick per entry-form group. |
 | `fantasygolf trade-check` | planned | Compare a proposed trade. |
 
@@ -84,6 +84,46 @@ With `--reference DIR` (the frozen `kfgl_form_player_forecasts.csv` and `kfgl_fo
 `backtest` checks the runs against those reports instead, and writes `ledger.csv` and
 `summary.json` to `reports/reproduction` (`--ledger` to change it). `docs/design.md` (Research
 runs, Backtest evaluation) has the schemas.
+
+### Fixed-team replay
+
+A manifest object with `"analysis": "fixed_team_replay"` makes `backtest` replay each run's
+frozen picks (`picks.csv`) against its season's audited payouts under every listed rule set,
+instead of scoring forecasts:
+
+```json
+{
+  "analysis": "fixed_team_replay",
+  "rules": [
+    {"version": "harmonized-1", "basis": "harmonized",
+     "calendar": {"R2026001": ["regular", "regular"], "R2026027": ["playoff", "playoff"]},
+     "weights": {"regular": 1.0, "playoff": 2.0}, "missed_cut": "ineligible"}
+  ],
+  "runs": [{"run_id": "replay-2026", "input_root": "inputs", "method": "earnings-lag1",
+            "cutoff": "2025-12-01", "seed": 11, "evidence": "real",
+            "scope": {"events": [...]}}]
+}
+```
+
+```sh
+uv run fantasygolf backtest --manifest runs/replay.json --output-dir reports/runs --offline
+```
+
+It writes `fixed_team.csv` (per run, rule version, phase and group: the pick's points, the
+group's best and the regret), `totals.csv` (per phase: points, bounds, completeness, rank) and
+`coverage.csv` (per calendar event: available or why not) to `reports/backtest` (`--report` to
+change it), byte for byte the same on every replay:
+
+- Rules: `basis` is `historical` or `harmonized` (anything else exits 1); results of different
+  rule versions, bases or evidence labels are never compared with each other.
+- Limits: a calendar event without payouts leaves its phase incomplete (points blank, a lower
+  bound, an infinite upper bound), never a zero or an exact total; no historical rank is given
+  without every opponent's complete total, so the report's ranks are blank; a frozen team holds
+  its slots all season, with no lineup actions.
+- Reconciliation: `league_replay.reconcile_envelope` checks a replay against an observed total
+  and names each exception (`window_mismatch`, `scope_mismatch`, `rule_mismatch`,
+  `unexplained_payment`, `actions_missing`, `outside_envelope`); a PGA-only subtotal is never
+  compared with a weighted league total. `docs/design.md` (Fixed-team replay) has the schemas.
 
 ## Access evidence
 
