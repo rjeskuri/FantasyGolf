@@ -347,6 +347,90 @@ Snapshots default to `<FANTASYGOLF_CACHE>/snapshots` and the report to
 the same recordings capture the same snapshots. The command is manual, like the pgatour.com
 scrape; tests and CI never run it against real sources.
 
+## Portable baseline inputs
+
+`src/fantasygolf/research_inputs.py` (`load_inputs`) reads the inputs the baseline needs from an
+input root laid out like `data/`, so it can be pointed at a real `data/` directory or at a
+synthetic one (the tests build theirs in `tests/test_research_inputs.py`, fictional players). It
+reads; it never fetches, and never writes under the input root. docs/design.md specifies the
+normalized tables, the coverage report and the identity rules.
+
+### Input-root layout
+
+```
+<input root>/
+  fantasygolf.duckdb                         the store, opened read-only
+  manual/
+    tour_departures.csv                      player_id,full_name,known_on,effective_on,event,evidence,url
+    tour_graduates.csv                       season,known_on,player_id,name,class_rank,url
+    historical_field_corrections.csv         event_id,archive_name,archive_finish,player_id,tour_name,finish,source
+    historical_payout_editions.csv           year,event_id,event_name,purse,...,official_total,winner_ids,winner_share,...
+    historical_payout_players.csv            year,event_id,event_name,player_id,name,pos,money,source_url
+    identity_overrides.csv                   name,player_id,effective_from,effective_to,evidence_url
+    entry_form.xlsx                          the league entry form for the decision
+  raw/
+    analytics-schedules/<year>.json          a season's PGA TOUR schedule
+    pgatour-public/<year>/schedule.json      the same, from the public pages
+    developmental/schedule-<year>.json       a season's Korn Ferry Tour schedule
+    developmental/<event id>.json            one Korn Ferry Tour board (H2025001.json)
+```
+
+The raw files are the cache envelope `{"url", "downloaded", "data"}`: `data` is a list of
+schedule entries (`tournamentId`, `name`, `year`, `displayDate`, `status`, `purse`,
+`standings`, `champions`) or one board (`id`, `players` with `id`, `name`, `position`,
+`rounds`). Other files under the root are ignored and not inventoried.
+
+`identity_overrides.csv` holds the dated evidence that a published name means one player id:
+`effective_from` and `effective_to` are ISO dates, inclusive, and a blank `effective_to` is
+open-ended; `evidence_url` is the public page (a player profile) that shows it. A contemporary
+player who shares a name with a historical one needs an open-ended row from the date he became
+the one the name means. It replaces the overrides the reference reader kept in code.
+
+`entry_form.xlsx` is the decision season's league entry form, copied to that name;
+`read_groups` reads its 20 group dropdowns.
+
+### Where each table comes from
+
+| normalized table | source |
+|---|---|
+| `schedules` | every `raw/analytics-schedules/<year>.json`, then every `raw/pgatour-public/<year>/schedule.json` (an event id in both keeps the first); purses from `historical_payout_editions.csv` where it has one |
+| `skill` | `main.season_stats`, stats 02567, 02568, 02569, 02564, 02675, measures `AVG` and `MEASURED ROUNDS` |
+| `players` | `main.players` |
+| `identity` | `main.player_xref`, `identity_overrides.csv`, `historical_field_corrections.csv` |
+| `status` | `tour_departures.csv` |
+| `graduates` | `tour_graduates.csv` |
+| `developmental` | the completed `H` events of every `raw/developmental/schedule-<year>.json` (closing date, champions) and each event's `raw/developmental/<event id>.json` board |
+| `payouts` | `pga_archive.tournament_results` (audited rows, ids corrected by `historical_field_corrections.csv`), `historical_payout_players.csv` reconciled against `historical_payout_editions.csv`, and `main.results` joined to `main.events` (tournament id, season) and `main.players` (name) |
+| `fields` | `payouts` |
+| `groups` | `entry_form.xlsx`, ids from `identity_overrides.csv` and `main.players` |
+
+### When a source is missing
+
+Every missing source gets a `missing` coverage row and contributes no rows; nothing is
+zero-filled and nothing raises.
+
+| missing | effect |
+|---|---|
+| `fantasygolf.duckdb` | every table below is `missing` with no row count; it is never created |
+| `main.players` | `players` is empty and no name resolves by directory match |
+| `main.player_xref` | `identity` has no `xref` rows |
+| `main.events` or `main.results` | no `results` rows in `payouts` |
+| `main.season_stats` | `skill` is empty |
+| `pga_archive.tournament_results` | no `archive` rows in `payouts`; field corrections are not checked |
+| `tour_departures.csv`, `tour_graduates.csv` | `status`, `graduates` are empty |
+| `historical_field_corrections.csv` | archive rows without an id resolve by override or name only |
+| `historical_payout_editions.csv` | the boards cannot be reconciled, so they are not applied (the boards file's coverage row says so); schedule purses are as published |
+| `historical_payout_players.csv` | no `reviewed board` rows; the archive and `main.results` stand for those events |
+| `identity_overrides.csv` | names resolve by directory match only, so namesakes stay unresolved |
+| `entry_form.xlsx` | `groups` is empty |
+| a schedule year | that season has no schedule rows and its payout rows are dated by season; with no schedule file at all, one `missing` row names the pattern |
+| every developmental schedule | `developmental` is empty; one `missing` row names the pattern |
+| a developmental board | that event contributes no rows; a board present but unverified is `present` with 0 rows and the reason in `detail` |
+
+Contradictory hand-maintained data is different from missing data and raises `ValueError`
+(docs/design.md, Read-only rules). The PGA TOUR Q-School finals boards
+(`raw/developmental/R<year>088.json`) are not read: the reference pipeline dated them by hand.
+
 ## Appendix: GraphQL documents
 
 Verbatim, as recorded. `endpoints.py` holds the same strings; if they ever differ, the code and
