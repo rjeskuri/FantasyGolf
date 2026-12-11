@@ -1300,9 +1300,11 @@ forecast at an event with outcomes but without his own row did not enter.
 
 - `scores`: `method`, `kind`, `timing`, `evidence`, `target`, `metric`, `value`, `n`, `status`.
   Probability targets have `brier` (mean (p - y)^2) and `log_loss` (mean -(y ln p + (1 - y)
-  ln(1 - p)), infinite for a 0 or 1 that missed); `points` has `mae`, `rmse` (every season row
-  against the realized value) and `coverage` (share of rows with an interval holding it). With no
-  value `status` is `unsupported`, `value` NaN and `n` 0.
+  ln(1 - p)), infinite for a 0 or 1 that missed); `points` has `mae`, `rmse` (the season rows of
+  the common set's included candidates against the realized value) and `coverage` (share of those
+  rows with an interval holding it), so every method's points metrics and `n` cover the same
+  players; a forecast of a player in no group is not scored. With no value `status` is
+  `unsupported`, `value` NaN and `n` 0.
 - `probabilities`: every scored probability with its `forecast` and `label`.
 - `reliability`: per method, labels and target, the forecasts binned by tenths (`bin_low` 0.0 to
   0.9, 1.0 in the top bin): `n`, `forecast_mean`, `label_mean`.

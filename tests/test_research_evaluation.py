@@ -61,8 +61,10 @@ Rules:
   The targets `p_entry`, `p_cut`, `p_win`, `p_top5`, `p_top10` have the metrics `brier` (mean of
   (p - y)^2) and `log_loss` (mean of -(y ln p + (1 - y) ln(1 - p))) over the scored rows; the
   target `points` has `mae` and `rmse` (season rows against the realized season value) and
-  `coverage` (the share of season rows with points_lo <= realized <= points_hi). `status` is
-  `scored`, or `unsupported` with `value` NaN and `n` 0 when the method gives no value.
+  `coverage` (the share of season rows with points_lo <= realized <= points_hi). Its season rows
+  are those of the common set's included candidates only, the candidates the decisions use, so
+  every method's points metrics and `n` cover the same players. `status` is `scored`, or
+  `unsupported` with `value` NaN and `n` 0 when the method gives no value.
 - `probabilities`: each scored probability: `method`, `kind`, `timing`, `evidence`, `season`,
   `event_id`, `player_id`, `target`, `forecast`, `label`.
 - `decisions`: `method`, `timing`, `evidence`, `season`, `group`, `player_id`, `points`, `best`,
@@ -584,3 +586,85 @@ def test_payout_errors_and_interval_coverage():
     assert no_interval["status"] == "unsupported"
     assert math.isnan(float(no_interval["value"])), "no interval is not zero coverage"
     assert int(no_interval["n"]) == 0
+
+
+def test_payout_errors_use_the_common_candidate_set():
+    groups = pd.DataFrame(
+        group_rows(2023, {1: ["p:a", "p:c"]})
+        + group_rows(2024, {1: ["p:a", "p:b", "p:c"], 2: ["p:d", "p:e", "p:f"]})
+    )
+    outcomes = pd.DataFrame(
+        realized(2023, {"p:a": 20.0, "p:c": 5.0})
+        + realized(2024, {"p:a": 10.0, "p:b": 30.0, "p:c": 50.0, "p:d": 8.0, "p:e": 2.0})
+        + realized(2024, {"p:f": 40.0})
+    )
+    forecasts = pd.DataFrame(
+        # 2023: both methods forecast both candidates, p:c included this season.
+        season_rows(
+            "incumbent-v1",
+            2023,
+            {"p:a": 24.0, "p:c": 5.0},
+            points_lo={"p:a": 20.0, "p:c": 10.0},
+            points_hi={"p:a": 30.0, "p:c": 20.0},
+        )
+        + season_rows(
+            "earnings-rolling",
+            2023,
+            {"p:a": 20.0, "p:c": 1.0},
+            points_lo={"p:a": 0.0, "p:c": 0.0},
+            points_hi={"p:a": 10.0, "p:c": 10.0},
+        )
+        # 2024: incumbent forecasts p:c and p:e far off, and has no row for p:f.
+        + season_rows(
+            "incumbent-v1",
+            2024,
+            {"p:a": 12.0, "p:b": 26.0, "p:c": 150.0, "p:d": 8.0, "p:e": 62.0},
+            points_lo={"p:a": 5.0, "p:b": 31.0, "p:c": 40.0, "p:d": 0.0, "p:e": 0.0},
+            points_hi={"p:a": 15.0, "p:b": 40.0, "p:c": 60.0, "p:d": 5.0, "p:e": 5.0},
+        )
+        # earnings-rolling leaves p:c missing (no recent earnings), has no row for p:e and
+        # forecasts p:f far off.
+        + season_rows(
+            "earnings-rolling",
+            2024,
+            {"p:a": 7.0, "p:b": 30.0, "p:c": math.nan, "p:d": 14.0, "p:f": 0.0},
+            points_lo={"p:a": 0.0, "p:b": 25.0, "p:c": math.nan, "p:d": 10.0, "p:f": 30.0},
+            points_hi={"p:a": 20.0, "p:b": 35.0, "p:c": math.nan, "p:d": 20.0, "p:f": 50.0},
+        )
+    )
+
+    report = evaluate(forecasts, outcomes, groups, protocol=PROTOCOL)
+
+    # (season, player) -> the method without a forecast, None when included.
+    lacking = {
+        (2023, "p:a"): None,
+        (2023, "p:c"): None,
+        (2024, "p:a"): None,
+        (2024, "p:b"): None,
+        (2024, "p:c"): "earnings-rolling",
+        (2024, "p:d"): None,
+        (2024, "p:e"): "earnings-rolling",
+        (2024, "p:f"): "incumbent-v1",
+    }
+    for (season, player), method in lacking.items():
+        row = one(report.common_set, season=season, player_id=player)
+        assert bool(row["included"]) is (method is None), (season, player)
+        if method is not None:
+            assert method in str(row["reason"]), (season, player, row["reason"])
+
+    # Included: 2023 p:a, p:c; 2024 p:a, p:b, p:d. Errors over them only:
+    # incumbent-v1 4, 0, 2, -4, 0 (not 100 on p:c or 60 on p:e of 2024), intervals holding
+    # 2023 p:a and 2024 p:a; earnings-rolling 0, -4, -3, 0, 6 (not -40 on p:f), intervals
+    # holding 2023 p:c, 2024 p:a and p:b.
+    expected = {
+        ("incumbent-v1", "mae"): 10 / 5,
+        ("incumbent-v1", "rmse"): math.sqrt((16 + 0 + 4 + 16 + 0) / 5),
+        ("incumbent-v1", "coverage"): 2 / 5,
+        ("earnings-rolling", "mae"): 13 / 5,
+        ("earnings-rolling", "rmse"): math.sqrt((0 + 16 + 9 + 0 + 36) / 5),
+        ("earnings-rolling", "coverage"): 3 / 5,
+    }
+    for (method, metric), value in expected.items():
+        row = score(report, method, "points", metric)
+        assert (row["status"], int(row["n"])) == ("scored", 5), (method, metric, int(row["n"]))
+        assert float(row["value"]) == pytest.approx(value), (method, metric, row["value"])

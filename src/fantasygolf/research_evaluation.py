@@ -1,8 +1,9 @@
 """Paired, season-blocked scoring of frozen forecasts on matched comparison sets.
 
 `evaluate` scores registered forecasts against realized outcomes: the event probabilities a
-method supports (Brier score, log loss and a reliability table), its season points (MAE, RMSE
-and interval coverage) and its pick in every entry-form group (realized points and regret), with
+method supports (Brier score, log loss and a reliability table), its season points on the common
+candidate set (MAE, RMSE and interval coverage) and its pick in every entry-form group (realized
+points and regret), with
 means and standard errors over season blocks. It reads only its arguments. docs/design.md
 (Backtest evaluation) documents the inputs, the protocol and the report.
 """
@@ -71,10 +72,12 @@ def evaluate(
     seasons = seasons.astype({"realized": float}).fillna({"realized": 0.0})
     probabilities = _probabilities(f.loc[f["event_id"].notna()], outcomes, rule)
     common_set, decisions = _decisions(seasons, groups)
+    included = common_set.loc[common_set["included"], [*LABELS, "season", "player_id"]]
+    paired = seasons.merge(included.drop_duplicates())  # payout errors on the common set only
     totals = decisions.groupby(SCOPE, as_index=False)[["points", "regret"]].sum()
     return EvaluationReport(
         protocol=dict(protocol),
-        scores=_scores(f[METHOD].drop_duplicates(), probabilities, seasons),
+        scores=_scores(f[METHOD].drop_duplicates(), probabilities, paired),
         probabilities=probabilities,
         reliability=_reliability(probabilities),
         decisions=decisions,

@@ -60,7 +60,8 @@ It writes `scores.csv`, `probabilities.csv`, `reliability.csv`, `decisions.csv`,
   top-10 probability a method gives; a missing probability is `unsupported`, never a zero. The
   registered methods forecast season points only, so their probabilities are all unsupported.
   Payout MAE and RMSE of the season points against the realized KFGL points (money x weight at
-  the scope events), and interval coverage when a method gives an interval.
+  the scope events), and interval coverage when a method gives an interval, over the same
+  candidates as the paired picks (those every compared method forecasts).
 - Top-k targets: win is top 1; the registered tie rule is `inclusive_position` (a T5 is in the
   top 5, as the frozen benchmarks counted it); `fractional_slot` shares the slots among the tied
   players instead. Forecasts targeting another rule are refused, never mixed.
