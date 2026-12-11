@@ -5,7 +5,8 @@
 
 captures every manifest source (recorded responses offline, the rest from pgatour.com's public
 pages), selects what was knowable at the cutoff through `fantasygolf.sources.snapshots`, freezes
-that selection and writes the coverage and access reports. docs/design.md documents the evidence
+that selection (provisionally, replaced by each run, until the cutoff has passed) and writes the
+coverage and access reports. docs/design.md documents the evidence
 contracts and docs/data-source.md the acquisition and the refresh.
 """
 
@@ -27,7 +28,12 @@ from pathlib import Path
 import httpx
 
 from fantasygolf.fetch import DEFAULT_USER_AGENT, is_retryable_status
-from fantasygolf.sources.snapshots import capture, freeze_selection, load_records, select_as_of
+from fantasygolf.sources.snapshots import (
+    capture,
+    freeze_provisional_selection,
+    load_records,
+    select_as_of,
+)
 
 PARSER_VERSION = "access/1"
 KINDS = ("field", "leaderboard", "membership", "routes", "purse")
@@ -128,8 +134,9 @@ def load_manifest(path: Path) -> list[dict]:
 
 
 def run_refresh(sources: list[dict], decision_at: str, root: Path) -> int:
-    """Capture, select at the cutoff, freeze and report; 0 unless the cutoff's frozen selection
-    differs from what the store now holds for it."""
+    """Capture, select at the cutoff, freeze and report; 0 unless the cutoff has passed and its
+    frozen selection differs from what the store now holds for it. Until the cutoff passes, the
+    frozen selection is provisional and each run replaces it."""
     root = Path(root)
     pages = _Pages()
     try:
@@ -146,11 +153,11 @@ def run_refresh(sources: list[dict], decision_at: str, root: Path) -> int:
     # Only what was knowable at the cutoff: later captures never change a frozen selection.
     knowable = selected[selected["state"] != "unobserved"]
     try:
-        frozen = freeze_selection(root, decision_at, knowable)
+        frozen = freeze_provisional_selection(root, decision_at, knowable)
     except FileExistsError:
         print(
-            f"error: a different selection for {decision_at} is already frozen under "
-            f"{root / 'manifests'}; evidence captured since would change it. "
+            f"error: {decision_at} has passed and a different selection for it is already "
+            f"frozen under {root / 'manifests'}; evidence captured since would change it. "
             "Refresh with a later --decision-at.",
             file=sys.stderr,
         )

@@ -3,8 +3,9 @@
 `RawCache` (fetch.py) keeps the current response for a request and overwrites it; this store keeps
 every version. Each snapshot is content-addressed under `<root>/records/<hash[:2]>/<hash>.json`
 and created exclusively, so a file once written never changes. A decision's selection is frozen
-under `<root>/manifests/<decision UTC>.json`, also created exclusively. docs/design.md describes
-the timestamp precedence and the record schema.
+under `<root>/manifests/<decision UTC>.json`, also created exclusively; only a cutoff still ahead
+of the wall clock has a provisional manifest that `freeze_provisional_selection` may replace.
+docs/design.md describes the timestamp precedence and the record schema.
 
 This module imports no local analytics code: only the standard library and pandas.
 """
@@ -90,22 +91,39 @@ def select_as_of(records: list[dict], decision_at: str) -> pd.DataFrame:
 def freeze_selection(root: Path, decision_at: str, selected) -> Path:
     """Write the selection's manifest once; a different selection for the same decision raises
     FileExistsError, and the same selection again returns the existing manifest."""
-    _instant(decision_at, "decision_at")
-    rows = selected.to_dict("records") if isinstance(selected, pd.DataFrame) else list(selected)
-    entries = []
-    for row in sorted(rows, key=lambda row: row["key"]):
-        entry = {name: _missing_to_none(row.get(name)) for name in COLUMNS}
-        if entry["hash"] is not None and not _record_path(Path(root), entry["hash"]).is_file():
-            raise ValueError(f"{entry['key']}: snapshot {entry['hash']} is not in the archive")
-        entries.append(entry)
-    content = _dumps({"decision_at": decision_at, "selected": entries})
-    path = Path(root) / "manifests" / f"{_stamp(decision_at)}.json"
+    path, content = _manifest(Path(root), decision_at, selected)
     try:
         _write_exclusive(path, content)
     except FileExistsError:
         if path.read_text(encoding="utf-8") != content:
             raise
     return path
+
+
+def freeze_provisional_selection(root: Path, decision_at: str, selected) -> Path:
+    """`freeze_selection`, except that while `decision_at` is still later than the wall clock the
+    manifest is provisional: a different selection replaces it atomically. Once the cutoff has
+    passed it is write-once, and a different selection raises FileExistsError."""
+    if _instant(decision_at, "decision_at") <= datetime.now(UTC):
+        return freeze_selection(root, decision_at, selected)
+    path, content = _manifest(Path(root), decision_at, selected)
+    if not (path.is_file() and path.read_text(encoding="utf-8") == content):
+        _write_replace(path, content)
+    return path
+
+
+def _manifest(root: Path, decision_at: str, selected) -> tuple[Path, str]:
+    """A selection's manifest path and content; every non-null hash must be in the archive."""
+    _instant(decision_at, "decision_at")
+    rows = selected.to_dict("records") if isinstance(selected, pd.DataFrame) else list(selected)
+    entries = []
+    for row in sorted(rows, key=lambda row: row["key"]):
+        entry = {name: _missing_to_none(row.get(name)) for name in COLUMNS}
+        if entry["hash"] is not None and not _record_path(root, entry["hash"]).is_file():
+            raise ValueError(f"{entry['key']}: snapshot {entry['hash']} is not in the archive")
+        entries.append(entry)
+    content = _dumps({"decision_at": decision_at, "selected": entries})
+    return root / "manifests" / f"{_stamp(decision_at)}.json", content
 
 
 def _sanitize(record: dict) -> dict:
@@ -236,5 +254,18 @@ def _write_exclusive(path: Path, content: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
         os.link(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _write_replace(path: Path, content: str) -> None:
+    """Write a complete file at `path`, replacing any there: a temp file, then an atomic rename,
+    so no reader ever sees a partial file. Only a provisional manifest is ever replaced."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)

@@ -14,7 +14,8 @@ its exit code. The exit code is 0 when the refresh ran, also when sources are mi
 conflict: those are coverage dispositions, never blockers. `CUTOFF` is ISO 8601 with an explicit
 UTC offset; a naive timestamp or a bare date is refused with a non-zero exit before anything is
 written. The cutoff may lie in the future, so the January 17 draft refresh runs now from recorded
-responses and again on the day with the same command.
+responses and again on the day with the same command: until the cutoff has passed (by the wall
+clock at the run), its frozen selection is provisional and a re-run with newer evidence replaces it.
 
 Manifest (`SOURCES.json`):
 
@@ -63,8 +64,13 @@ Outputs under `--output-root`:
 
 - The snapshot store itself: `load_records(output_root)` reads every capture, with `source_url`
   the source's `url` and `retrieved_at` the recorded one. Earlier versions stay byte for byte.
-- The frozen selection, `freeze_selection(output_root, CUTOFF, ...)` under `manifests/`. Running
-  the same cutoff again leaves it unchanged.
+- The frozen selection, `freeze_selection(output_root, CUTOFF, ...)` under `manifests/`, one per
+  cutoff. A re-run whose selection is the same leaves it byte for byte. While the cutoff is still
+  later than now the selection is provisional: a re-run whose selection differs replaces it and the
+  cutoff's reports, and exits 0. Once the cutoff has passed, a re-run whose selection differs is
+  refused: exit 1, the frozen selection and its reports unchanged. Either way earlier snapshot
+  records stay byte for byte. The tests stay clear of the clock: "not yet passed" is a 2099 cutoff
+  and "passed" a 2026-01-17 one.
 - `coverage/*.csv`: one row per manifest source and decision, columns `decision_at`, `source`,
   `event`, `kind`, `disposition` (more allowed). Dispositions: `observed` (available at the cutoff,
   also through a verified earlier publication), `absent` (the source says there is none),
@@ -108,6 +114,9 @@ DRAFT = "2027-01-17T12:00:00-05:00"
 JAN20 = "2027-01-20T15:00:00+00:00"
 JAN26 = "2027-01-26T23:00:00+00:00"
 LATE = "2027-01-31T12:00:00-05:00"
+# The wall clock decides whether a cutoff has passed; each stays on its side of it.
+PASSED = "2026-01-17T12:00:00-05:00"
+NOT_YET = "2099-01-17T12:00:00-05:00"
 
 SCHEFFLER = "46046"
 MCILROY = "28237"
@@ -287,6 +296,69 @@ def test_refresh_preserves_versions_and_offline_selection(tmp_path):
         if row["key"] in keys and isinstance(row["hash"], str)
     }
     assert chosen and chosen <= earlier
+
+
+@pytest.mark.parametrize(
+    ("decision_at", "replaced"),
+    [
+        pytest.param(NOT_YET, True, id="cutoff-not-yet-passed"),
+        pytest.param(PASSED, False, id="cutoff-passed"),
+    ],
+)
+def test_rerun_replaces_a_differing_selection_only_until_the_cutoff_passes(
+    tmp_path, decision_at, replaced
+):
+    out = tmp_path / "evidence"
+    field_url = "https://www.pgatour.test/tournaments/R2027010/field"
+    purse_url = "https://www.pgatour.test/tournaments/R2027010/purse"
+    # Both captures precede both cutoffs: only whether the cutoff has passed differs.
+    early_at, later_at = "2026-01-05T15:00:00+00:00", "2026-01-12T15:00:00+00:00"
+    field_early = response(early_at, field_page(REGULAR, [SCHEFFLER, MCILROY]))
+    # A late WD: Scheffler withdrew and Aberg got in.
+    field_later = response(later_at, field_page(REGULAR, [MCILROY, ABERG]))
+    purse_early = response(early_at, {"purse": None})
+    purse_later = response(later_at, {"purse": "$20,000,000"})
+    first = write_manifest(
+        tmp_path / "input" / "first.json",
+        source("field", "field", field_early, event=REGULAR, url=field_url),
+        source("purse", "purse", purse_early, event=REGULAR, url=purse_url),
+    )
+    second = write_manifest(
+        tmp_path / "input" / "second.json",
+        source("field", "field", field_early, field_later, event=REGULAR, url=field_url),
+        source("purse", "purse", purse_early, purse_later, event=REGULAR, url=purse_url),
+    )
+
+    assert refresh(first, decision_at, out) == 0
+    first_bytes = frozen(out, decision_at).read_bytes()
+    archive = files(out / "records")
+    assert event_statuses(out, decision_at, REGULAR) == {SCHEFFLER: "listed", MCILROY: "listed"}
+    assert coverage(out, decision_at)["purse"]["disposition"] == "absent"
+
+    assert refresh(second, decision_at, out) == (0 if replaced else 1)
+
+    for path, content in archive.items():
+        assert path.read_bytes() == content, f"{path} changed"
+    held = {record["hash"]: record for record in load_records(out)}
+    keys = {record["source_url"]: record["key"] for record in held.values()}
+    selection = frozen(out, decision_at)
+    assert (selection.read_bytes() == first_bytes) is not replaced
+    selected = {row["key"]: row for row in json.loads(selection.read_text("utf-8"))["selected"]}
+    expected_at = instant(later_at if replaced else early_at)
+    for url in (field_url, purse_url):
+        row = selected[keys[url]]
+        assert instant(held[row["hash"]]["retrieved_at"]) == expected_at, url
+    if replaced:
+        assert selected[keys[purse_url]]["value"] == 20_000_000
+    # The cutoff's reports follow its frozen selection.
+    assert event_statuses(out, decision_at, REGULAR) == (
+        {MCILROY: "listed", ABERG: "listed"}
+        if replaced
+        else {SCHEFFLER: "listed", MCILROY: "listed"}
+    )
+    assert coverage(out, decision_at)["purse"]["disposition"] == (
+        "observed" if replaced else "absent"
+    )
 
 
 def test_commitment_alternate_and_start_are_distinct(tmp_path):

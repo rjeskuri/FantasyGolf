@@ -26,7 +26,7 @@ uv run python -m fantasygolf.sources.access refresh --manifest data/manual/acces
     --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
 ```
 
-The cutoff needs a UTC offset. Recorded responses replay offline; sources without them are fetched live from pgatour.com, one page at a time and at least 2 s apart. Each run writes `coverage/` and `access/` CSVs next to the store. `docs/data-source.md` describes acquisition and the January 17 refresh, `docs/design.md` the evidence contracts.
+The cutoff needs a UTC offset. Recorded responses replay offline; sources without them are fetched live from pgatour.com, one page at a time and at least 2 s apart. Each run writes `coverage/` and `access/` CSVs next to the store. Until the cutoff has passed its selection is provisional: run the command now and rerun it as often as needed before the draft; the last run before the cutoff is the decision record, and after it the selection is final. `docs/data-source.md` describes acquisition and the January 17 refresh, `docs/design.md` the evidence contracts.
 
 ## Configuration
 

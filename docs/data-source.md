@@ -263,12 +263,16 @@ uv run python -m fantasygolf.sources.access refresh --manifest data/manual/acces
     --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
 ```
 
-A cutoff's selection is frozen by its first run. Rerunning a cutoff that has passed is safe (new
-captures are retrospective). Rerunning one that is still ahead captures newer evidence before it,
-which changes the selection: the run exits 1 and keeps the frozen file. So run the January 17 refresh once, shortly before the draft, with the
-draft's start as the cutoff (2027-01-17T12:00:00-05:00 unless the draft time changes), and use
-a later cutoff for any further refresh. To rehearse it now, point `--output-root` at a scratch
-folder.
+Until a cutoff has passed (by the wall clock at the run), its frozen selection is provisional:
+each rerun captures newer evidence before it and replaces the selection and the cutoff's
+`coverage/` and `access/` reports. So run the January 17 refresh now, rerun it as often as needed
+before the draft (on the morning of the day, after a late withdrawal or a newly published purse),
+always with the draft's start as the cutoff (2027-01-17T12:00:00-05:00 unless the draft time
+changes): the last run before the cutoff is the decision record. Once the cutoff has passed the
+selection is final. Rerunning it is safe (new captures are retrospective) unless a verified
+backdated publication would change it; then the run exits 1, keeps the frozen file and its
+reports, and a later cutoff is needed. To rehearse it without touching the real store, point
+`--output-root` at a scratch folder.
 
 ### First run (2026-12-11)
 

@@ -6,8 +6,8 @@ A decision (a pick, a trade check) must be reproducible from the evidence that w
 it was made. `RawCache` in `fetch.py` keeps only the current response for a request and overwrites
 it, so it cannot answer "what did we know on January 17?". The snapshot store answers it: every
 version of every piece of evidence is kept, selection happens at an explicit cutoff, and the
-selection is frozen into a manifest that later evidence cannot change. The module imports no local
-analytics code.
+selection is frozen into a manifest that later evidence cannot change once the cutoff has passed.
+The module imports no local analytics code.
 
 ### Public interface
 
@@ -17,6 +17,7 @@ analytics code.
 | `load_records(root: Path) -> list[dict]` | Every stored snapshot: the sanitized record plus `hash`, `request_sha256`, `response_sha256`. A file whose content no longer hashes to its name raises `ValueError`. |
 | `select_as_of(records, decision_at: str) -> DataFrame` | One row per key, ordered by key, with columns `key`, `state`, `value`, `hash`, `availability`. The result does not depend on input order. |
 | `freeze_selection(root: Path, decision_at: str, selected) -> Path` | Writes the manifest for a decision once. The same selection again returns the existing path; a different one raises `FileExistsError`. Every non-null hash must be in the archive. |
+| `freeze_provisional_selection(root: Path, decision_at: str, selected) -> Path` | `freeze_selection` once the cutoff has passed (by the wall clock). While `decision_at` is still ahead the manifest is provisional: a different selection replaces it atomically, the same one leaves it byte for byte. |
 
 ### Record schema
 
@@ -46,8 +47,10 @@ timestamp is refused. They are stored as given and compared as instants, never a
 - `request_sha256` and `response_sha256` hash the sanitized request and the response alone, so two
   snapshots of the same request (or the same body) can be matched.
 - Manifests: `<root>/manifests/<decision_at in UTC, YYYYMMDDTHHMMSSffffffZ>.json`, holding
-  `{"decision_at": ..., "selected": [{key, hash, state, value, availability}, ...]}`, created the
-  same exclusive way.
+  `{"decision_at": ..., "selected": [{key, hash, state, value, availability}, ...]}`, one per
+  cutoff, created the same exclusive way. The one exception is a provisional manifest (its cutoff
+  still ahead), which `freeze_provisional_selection` replaces with a temp file and an atomic
+  rename.
 
 ### Timestamp precedence
 
@@ -85,8 +88,10 @@ Two checks keep a decision honest:
   when an independent archive attests `published_at`. Unverified publication times never move
   evidence before its retrieval.
 
-A frozen manifest is the record of a decision: later captures, including verified backdated
-corrections that would change a fresh `select_as_of`, never rewrite it.
+A frozen manifest is the record of a decision: once its cutoff has passed, later captures,
+including verified backdated corrections that would change a fresh `select_as_of`, never rewrite
+it. Before then the decision has not been made yet, so the manifest is provisional and the last
+selection frozen before the cutoff is the record.
 
 ## Access and purse evidence (`fantasygolf.sources.access`)
 
@@ -101,8 +106,8 @@ python -m fantasygolf.sources.access refresh --manifest SOURCES.json \
 `main(argv) -> int` runs it in process. `CUTOFF` is ISO 8601 with a UTC offset; a naive time or a
 bare date exits 2 before anything is written, and a future cutoff is allowed. A malformed
 manifest exits 2 before any capture. Missing, 404, failed and conflicting sources are coverage
-dispositions and still exit 0. The only other failure is a cutoff whose frozen selection the
-store no longer reproduces (exit 1, the frozen file untouched).
+dispositions and still exit 0. The only other failure is a passed cutoff whose frozen selection
+the store no longer reproduces (exit 1, the frozen file and its reports untouched).
 
 ### Manifest
 
@@ -141,11 +146,18 @@ the bare data, or a cache file `{"url", "downloaded", "data"}` of the earlier co
 ### Selection and freezing
 
 Every refresh selects over the whole store with `select_as_of` and freezes only the keys
-knowable at the cutoff (`unobserved` rows are left out). Captures made after the cutoff therefore
-never change its frozen selection, whichever manifest made them, and rerunning a cutoff that has
-passed reproduces it. New evidence available before the cutoff (a live capture ahead of a future
-cutoff, a verified backdated publication) would change it: `freeze_selection` refuses, the run
-exits 1, and the decision needs a new cutoff.
+knowable at the cutoff (`unobserved` rows are left out), through `freeze_provisional_selection`.
+Captures made after the cutoff therefore never change its frozen selection, whichever manifest
+made them, and rerunning a cutoff that has passed reproduces it.
+
+While the cutoff is still ahead of the wall clock at the run, its selection is provisional: a
+run whose selection differs (a live capture ahead of a future cutoff, a late withdrawal, a newly
+published purse) replaces the manifest and the cutoff's coverage and access reports, and exits
+0. So the draft refresh runs now and again as often as needed before the cutoff; the last run
+before it is the decision record. Once the cutoff has passed, evidence that would change the
+selection (a verified backdated publication) is refused: the run exits 1, the manifest and the
+reports stay as they were, and the decision needs a new cutoff. Snapshot records are never
+replaced either way.
 
 ### Coverage (`coverage/<cutoff UTC>.csv`)
 
