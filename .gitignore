@@ -29,6 +29,7 @@ CLAUDE.local.md
 data/raw/
 data/*.duckdb*
 data/tiers/
+data/evidence/
 reports/
 
 # macOS
