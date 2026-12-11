@@ -35,6 +35,8 @@ reports/
 # League records: participants' names stay local (docs/data-source.md, League records)
 data/private/
 data/manual/*.xlsx
+/*.xlsx
+/*.docx
 
 # macOS
 .DS_Store

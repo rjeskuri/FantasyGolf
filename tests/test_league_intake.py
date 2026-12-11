@@ -948,6 +948,13 @@ def test_unsafe_manifests_are_refused_before_writing(tmp_path, case):
         "data/manual/KFGL Entry Form 2025.xlsx",
         "data/manual/KFGL Standings 2025 FINAL.xlsx",
         "data/manual/entry_form.xlsx",
+        # League workbooks and documents dropped at the checkout root
+        # (the local manifest may read them there); `git add -A` must not
+        # stage them.
+        "League Entry Form 2027.xlsx",
+        "League Intro 2027.docx",
+        "entry_form.xlsx",
+        "intro.docx",
     ],
 )
 def test_local_league_records_are_ignored(path):
@@ -958,8 +965,13 @@ def test_local_league_records_are_ignored(path):
     "path",
     [
         "data/manual/league_search_ledger.csv",
+        "data/manual/access_sources.json",
         "tests/fixtures/league/manifest.json",
         "tests/fixtures/league/rosters/regular_2024.csv",
+        # Root-level ignore rules for league binaries must not catch the
+        # project's own root files.
+        "pyproject.toml",
+        "README.md",
     ],
 )
 def test_search_ledger_and_synthetic_fixture_stay_tracked(path):

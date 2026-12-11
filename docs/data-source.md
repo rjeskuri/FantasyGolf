@@ -633,8 +633,9 @@ and `data/manual/league_search_ledger.csv` dates every search for them, found or
 
 The workbooks stay where the owner keeps them: the season files in the main checkout's
 `data/manual/` (git ignores `data/manual/*.xlsx`) and the 2027 entry form and intro document in
-its root. They are never copied, modified or staged. Everything that names a participant lives
-under `data/private/` (ignored): the local manifest `data/private/league/manifest.json`, any
+its root (git ignores root-level `*.xlsx` and `*.docx`). They are never copied, modified or
+staged. Everything that names a participant lives under `data/private/` (ignored): the local
+manifest `data/private/league/manifest.json`, any
 hand-transcribed roster or swap CSV (`data/private/league/rosters/...`) and the entrant mapping
 `data/private/league/entrants.csv`. The bundle goes to `data/evidence/league/` (ignored):
 
