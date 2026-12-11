@@ -1955,7 +1955,9 @@ never a realized or historical rank (no output frame carries a rank column).
 For every phase the policy results model (a regular-only replay needs no playoff evidence):
 
 - `opponents`: `field_size` known, exactly that many opponents supplied, and each holding a full
-  roster (as many slots as ours) at every modelled event of the phase.
+  roster (as many slots as ours) at every modelled event of the phase. A phase's events are those
+  the opponent rows place in it, and every event in the draws must have opponent rows: a drawn
+  event without them (rosters known only up to an earlier week) is a gap that names the event.
 - `prizes`: an `official` schedule for the phase with numeric amounts and distinct places from 1.
   Approximate (introductory) prize language is not a schedule.
 - `ties`: a recognized tie treatment for the phase.

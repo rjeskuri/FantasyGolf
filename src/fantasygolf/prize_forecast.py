@@ -76,7 +76,10 @@ def evaluate_prizes(
     missing = {
         kind: reason
         for kind, reason in (
-            ("opponents", _opponents_gap(field_rows, coverage.get("field_size"), phases, slots)),
+            (
+                "opponents",
+                _opponents_gap(field_rows, draws, coverage.get("field_size"), phases, slots),
+            ),
             ("prizes", _prizes_gap(prize_rules, phases)),
             ("ties", _ties_gap(tie_rules, phases)),
         )
@@ -161,13 +164,18 @@ def _opponent_points(rows: pd.DataFrame, draws: pd.DataFrame) -> pd.DataFrame:
     return frame.rename(columns={"entrant_id": "entrant"})[POINTS]
 
 
-def _opponents_gap(rows: pd.DataFrame, size, phases: list[str], slots: int) -> str:
+def _opponents_gap(rows: pd.DataFrame, draws: pd.DataFrame, size, phases, slots: int) -> str:
+    """A phase's events are those the opponent rows place in it, and every drawn event (the
+    events our results score) must be among them."""
     gaps = []
     entrants = sorted(set(rows["entrant_id"]))
     if size is None:
         gaps.append("the league's field size is unknown")
     elif len(entrants) != int(size):
         gaps.append(f"{len(entrants)} of the league's {int(size)} opponents are supplied")
+    uncovered = sorted(set(draws["event_id"]) - set(rows["event_id"]))
+    if uncovered and not rows.empty:
+        gaps.append(f"no opponent roster at the modelled event(s) {', '.join(uncovered)}")
     for phase in phases:
         events = sorted(set(rows.loc[rows["phase"].eq(phase), "event_id"]))
         if not events:
