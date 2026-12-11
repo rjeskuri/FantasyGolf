@@ -1,0 +1,64 @@
+{
+  "event": {
+    "id": "ALPS24-08",
+    "name": "Lakes Trophy",
+    "start_date": "2024-06-05",
+    "co_sanctioned_with": []
+  },
+  "rounds": [
+    {
+      "player": {
+        "id": "alps-21",
+        "name": "Enzo Ravel"
+      },
+      "round": 1,
+      "date": "2024-06-05",
+      "score": 70
+    },
+    {
+      "player": {
+        "id": "alps-21",
+        "name": "Enzo Ravel"
+      },
+      "round": 2,
+      "date": "2024-06-06",
+      "score": 68
+    },
+    {
+      "player": {
+        "id": "alps-21",
+        "name": "Enzo Ravel"
+      },
+      "round": 3,
+      "date": "2024-06-07",
+      "score": 71
+    },
+    {
+      "player": {
+        "id": "alps-22",
+        "name": "Matteo Brun"
+      },
+      "round": 1,
+      "date": "2024-06-05",
+      "score": 72
+    },
+    {
+      "player": {
+        "id": "alps-22",
+        "name": "Matteo Brun"
+      },
+      "round": 2,
+      "date": "2024-06-06",
+      "score": 73
+    },
+    {
+      "player": {
+        "id": "alps-22",
+        "name": "Matteo Brun"
+      },
+      "round": 3,
+      "date": "2024-06-07",
+      "score": 69
+    }
+  ]
+}

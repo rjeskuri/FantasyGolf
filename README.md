@@ -10,6 +10,7 @@ Run with `uv run fantasygolf ...`.
 | --- | --- | --- |
 | `fantasygolf --version` | available | Print the version. |
 | `fantasygolf scrape` | planned | Fetch pgatour.com history into the raw cache. |
+| `fantasygolf collect-international` | available | Capture recorded international results into the snapshot store and write a coverage report. |
 | `fantasygolf reconcile` | planned | Reconcile player names across sources. |
 | `fantasygolf build-features` | planned | Build model features in DuckDB. |
 | `fantasygolf tiers` | planned | Compute the league tiers. |

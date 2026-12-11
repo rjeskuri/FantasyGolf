@@ -1,0 +1,104 @@
+{
+  "description": "Dated identity links from circuit player ids to canonical player ids (fictional players). The dp-1002 link was first retrieved on 2025-06-01.",
+  "links": [
+    {
+      "circuit": "DPWT",
+      "source_player_id": "dp-1001",
+      "player_id": "pga:52001",
+      "evidence_url": "https://rankings.example.test/players/arlo-fennimore",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "SUN",
+      "source_player_id": "sun-501",
+      "player_id": "pga:52001",
+      "evidence_url": "https://rankings.example.test/players/arlo-fennimore",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "DPWT",
+      "source_player_id": "dp-1002",
+      "player_id": "pga:50001",
+      "evidence_url": "https://rankings.example.test/players/sam-lee-50001",
+      "retrieved_at": "2025-06-01T00:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "ASIA",
+      "source_player_id": "asia-9001",
+      "player_id": "pga:50002",
+      "evidence_url": "https://rankings.example.test/players/sam-lee-50002",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "DPWT",
+      "source_player_id": "dp-1003",
+      "player_id": "pga:40001",
+      "evidence_url": "https://rankings.example.test/players/bastian-okafor",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "SUN",
+      "source_player_id": "sun-502",
+      "player_id": "pga:40001",
+      "evidence_url": "https://rankings.example.test/players/bastian-okafor",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "ASIA",
+      "source_player_id": "asia-9003",
+      "player_id": "pga:40001",
+      "evidence_url": "https://rankings.example.test/players/bastian-okafor",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "DPWT",
+      "source_player_id": "dp-1004",
+      "player_id": "pga:40002",
+      "evidence_url": "https://rankings.example.test/players/caspar-wendt",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "SUN",
+      "source_player_id": "sun-503",
+      "player_id": "pga:40002",
+      "evidence_url": "https://rankings.example.test/players/caspar-wendt",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "ASIA",
+      "source_player_id": "asia-9004",
+      "player_id": "pga:40002",
+      "evidence_url": "https://rankings.example.test/players/caspar-wendt",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    },
+    {
+      "circuit": "AUS",
+      "source_player_id": "aus-311",
+      "player_id": "pga:40002",
+      "evidence_url": "https://rankings.example.test/players/caspar-wendt",
+      "retrieved_at": "2024-12-15T10:00:00+00:00",
+      "published_at": null,
+      "publication_verified": false
+    }
+  ]
+}
