@@ -171,6 +171,18 @@ decision point (`sensitivity`), and without rules no swap is evaluated (`points-
 label is a historical recommendation.
 `docs/design.md` (Policy replay) has the contracts.
 
+### Prize forecasts
+
+`prize_forecast.evaluate_prizes` puts replayed policy alternatives against the league's
+anonymous opponent rosters on the same draws, so shared players score alike for everyone. Points
+and prizes are separate objectives: per-draw points come back in every mode, while finish and
+prize probabilities need, for every modelled phase, the complete opponent field, an official
+prize schedule (approximate introductory language is not one) and a recognized tie rule. The
+mode says which: `supported` (observed evidence), `hypothetical` (a sensitivity on supplied
+opponents or rules, labelled as such) or `points_only` (evidence missing: prize probabilities are
+unavailable, not zero, and `reasons` name what is missing). It computes hypothetical awards
+only and never a realized rank. `docs/design.md` (Prize forecasts) has the contract.
+
 ## Access evidence
 
 Dated field lists, alternates, the priority ranking, qualification routes and purses are captured into an append-only store, selected at an explicit cutoff and frozen:

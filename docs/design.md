@@ -1914,3 +1914,81 @@ A manifest without seasons exits 1 and writes nothing.
   policy and named in the limits; the recorded path itself is checked before any replay.
 - `trade-check` refuses a prior action or trade taking effect in the playoffs rather than
   checking it from the regular roster.
+
+## Prize forecasts (`fantasygolf.prize_forecast`)
+
+Our entry's alternatives scored against the league's opponent field on common league-wide draws,
+turned into finish and prize distributions only when the league evidence supports them. Points
+and prizes are separate objectives: points are always returned; prize probabilities only behind
+the evidence gate. It computes hypothetical awards only: no messages, entries or payments, and
+never a realized or historical rank (no output frame carries a rank column).
+
+### Public interface
+
+| name | does |
+|---|---|
+| `evaluate_prizes(policy_results, opponent_rosters, *, prize_rules, tie_rules, coverage) -> PrizeResult` | Each policy result, on its own, against the opponent field. ValueError when the results do not share the same `draws`, on a coverage `basis` other than `observed` \| `hypothetical`, and on a malformed field (a slot held twice at one event, an event in two phases, an entrant id equal to a policy name). |
+| `PrizeResult` | `mode` (`supported` \| `hypothetical` \| `points_only`), `reasons` (evidence kind -> why), `points`, `prizes`, `awards` (below). |
+
+### Inputs
+
+- `policy_results`: name -> `policy_replay.PolicyResult`, alternatives for our entry. They never
+  compete with each other; our points per draw and phase are each result's `modelled`, and every
+  result must carry the same `draws`, the league-wide scenarios.
+- `opponent_rosters`: the anonymous opponent field, or None: one row per opponent, event and
+  slot, `entrant_id`, `phase`, `event_id`, `slot`, `player_id` (who held the slot at that event's
+  start, so dated opponent actions show as a change of holder). Rows of events outside the draws
+  are ignored. An opponent's points in a draw are the draws' points of the players it held, from
+  the same draws as ours, so a player two entrants share contributes identically to both and
+  correlated scores are preserved. Converting the league intake bundle into this frame is out of
+  scope here: callers supply it in this shape, without participant, contact or payment fields.
+- `prize_rules`: `phase`, `place`, `amount`, `status` (`official` \| `approximate`), or None.
+  Any place may carry a prize, so documented non-top-place prizes count.
+- `tie_rules`: phase -> tie treatment, or None. `split`: n entrants tied at position p occupy
+  places p .. p+n-1, pool those places' amounts (a place without a prize pools 0) and split
+  them evenly. No other treatment is recognized.
+- `coverage`: `field_size` (how many opponent entries the league had; None when unknown) and
+  `basis` (`observed` \| `hypothetical`).
+
+### The evidence gate
+
+For every phase the policy results model (a regular-only replay needs no playoff evidence):
+
+- `opponents`: `field_size` known, exactly that many opponents supplied, and each holding a full
+  roster (as many slots as ours) at every modelled event of the phase. A phase's events are those
+  the opponent rows place in it, and every event in the draws must have opponent rows: a drawn
+  event without them (rosters known only up to an earlier week) is a gap that names the event.
+- `prizes`: an `official` schedule for the phase with numeric amounts and distinct places from 1.
+  Approximate (introductory) prize language is not a schedule.
+- `ties`: a recognized tie treatment for the phase.
+
+Modes:
+
+- `supported`: every kind complete and `basis` `observed`; `reasons` describe the evidence.
+- `hypothetical`: every kind complete but supplied as hypothetical: a local sensitivity on
+  assumed opponents or rules. Every reason is labelled `hypothetical`. A sensitivity still
+  supplies every rule it assumes, so a gap makes it `points_only` too.
+- `points_only`: any kind missing for any evaluated phase. `reasons` holds exactly the missing
+  kinds, naming the phase where one phase is short; `prizes` and `awards` are None (unavailable,
+  not a zero probability), for every phase, and `points` stay usable.
+
+A `PolicyResult` labelled `sensitivity` (an assumed action date for our own entry) does not by
+itself block `supported`: the gate is about league evidence (field, schedule, tie rule).
+
+### Outputs
+
+- `points`: `entrant` (the policy name or the opponent's `entrant_id`), `draw_id`, `phase`,
+  `points`, in every mode. Regular and playoff points are never summed.
+- `prizes`: `policy`, `phase`, `place`, `probability`: our finish distribution over the draws,
+  places 1 .. field size + 1, a tie taking the best position of the tie (1 + the entrants
+  strictly ahead). Points within 1e-9 tie.
+- `awards`: `policy`, `phase`, `expected_award` (the mean award over the draws) and `p_award`
+  (the probability of a positive award).
+
+### Rulings
+
+- Any phase's missing evidence makes the whole result `points_only`, with no partial per-phase
+  prize output.
+- A `sensitivity`-labelled policy result can still be `supported`.
+- `opponent_rosters` must be supplied in the shape above; building it from league intake is a
+  separate step.
