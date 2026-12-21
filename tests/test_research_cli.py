@@ -568,6 +568,39 @@ def test_offline_replay_reproduces_hashes(work, tmp_path):
     assert tree(first_out / RUN_ID) == registered
 
 
+def test_pooled_method_registers_reproducibly(tmp_path):
+    work = tmp_path / "work"
+    build_inputs(work / "inputs", seasons=(2024, 2025, 2026))
+    target = {"cutoff": DRAFT_CUTOFF, "target_season": 2027}
+    spec = write_spec(work, method="pooled-share-v1", **target)
+    incumbent_spec = write_spec(work, "incumbent.json", method="incumbent-v1", **target)
+    first, replay, incumbent = (tmp_path / name for name in ("first", "replay", "incumbent"))
+
+    assert predict(spec, first) == 0
+    assert predict(spec, replay) == 0
+    assert predict(incumbent_spec, incumbent) == 0
+
+    registered = manifest_of(first)
+    reference = manifest_of(incumbent)
+    assert registered == manifest_of(replay)
+    assert registered["method"] == "pooled-share-v1"
+    assert registered["feature_mode"] == "complete-coverage"
+    assert registered["season"] == 2027
+    assert registered["hashes"]["model"] != reference["hashes"]["model"]
+    assert registered["comparison_key"] == reference["comparison_key"]
+    for file in OUTPUTS:
+        original = first / RUN_ID / file
+        assert original.read_bytes() == (replay / RUN_ID / file).read_bytes()
+        assert registered["outputs"][file] == sha256(original)
+
+    forecasts = pd.read_csv(first / RUN_ID / "forecasts.csv").set_index("player_id")
+    assert forecasts.index.tolist() == sorted(NAME)
+    known = forecasts.loc[list(MONEY[2026]), "expected_points"]
+    assert known.between(0, float("inf"), inclusive="left").all()
+    assert known.nunique() > 1
+    assert forecasts["expected_starts"].isna().all()
+
+
 def test_registered_research_requires_complete_earnings_and_reference_reproduces(work, tmp_path):
     path = work / "inputs" / "raw" / "analytics-schedules" / "2026.json"
     schedule = json.loads(path.read_text(encoding="utf-8"))

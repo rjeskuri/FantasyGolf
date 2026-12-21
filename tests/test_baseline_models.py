@@ -72,7 +72,7 @@ from sklearn.linear_model import TweedieRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from fantasygolf.baseline_features import CORE, FEEDER, VARY, build_features
+from fantasygolf.baseline_features import CORE, FEEDER, VARY, FeatureBundle, build_features
 from fantasygolf.baseline_models import (
     ForecastBundle,
     ForecastScope,
@@ -80,6 +80,7 @@ from fantasygolf.baseline_models import (
     event_points,
     forecast,
 )
+from fantasygolf.circuit_transfer import fit_transfer
 from fantasygolf.research_inputs import COLUMNS, InputBundle
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -814,6 +815,269 @@ def test_fold_fit_and_method_selection_ignore_future_labels():
         assert not np.allclose(base["expected_points"], past["expected_points"]), (
             f"{method} does not learn from earlier seasons"
         )
+
+
+# --- pooled season forecasts --------------------------------------------------------------------
+
+
+@cache
+def complete_features(upset: int | None = None) -> FeatureBundle:
+    return build_features(inputs(upset), decision_at=DECIDE, mode="complete-coverage")
+
+
+def pooled(panel, data, candidates, events, *, cutoff=BACKTEST):
+    return forecast(
+        panel,
+        method="pooled-share-v1",
+        fit_before=cutoff,
+        seed=11,
+        inputs=data,
+        scope=ForecastScope(tuple(candidates), events),
+    )
+
+
+def test_pooled_share_forecasts_through_public_contract():
+    panel = complete_features()
+    original = events_frame(SCOPES["decision"][1])
+    repriced = events_frame(SCOPES["priced"][1])
+    result = pooled(panel, inputs(), CANDIDATES, original, cutoff=DECIDE)
+    replay = pooled(panel, inputs(), CANDIDATES, original, cutoff=DECIDE)
+
+    assert (result.method, result.season, result.selected) == ("pooled-share-v1", 2024, None)
+    assert result.players["player_id"].tolist() == CANDIDATES
+    assert by_event(result).index.tolist() == sorted(
+        (player, event) for player in CANDIDATES for event in original["event_id"]
+    )
+    pd.testing.assert_frame_equal(replay.players, result.players)
+    pd.testing.assert_frame_equal(replay.events, result.events)
+    assert replay.unavailable == result.unavailable
+    assert_explained(result)
+    assert has_text(result.unavailable.get("draws"))
+    assert result.players["expected_starts"].isna().all()
+    assert result.events[EVENT_VALUES].isna().all().all()
+
+    players = by_player(result)
+    assert pd.isna(players.loc[GHOST, "expected_points"])
+    assert has_text(players.loc[GHOST, "reason"])
+    supported = [p for p in GROUPS if p != NEWCOMER]
+    points = players.loc[supported, "expected_points"]
+    assert np.isfinite(points).all() and points.ge(0).all()
+    assert points.drop(index=DECEASED).nunique() > 1
+    # Only the scope changes. The major adds 1,575 weighted dollars and the Classic drops 1,300.
+    repriced_players = by_player(pooled(panel, inputs(), CANDIDATES, repriced, cutoff=DECIDE))
+    np.testing.assert_allclose(
+        repriced_players.loc[supported, "expected_points"], points * 6210 / 5935
+    )
+
+
+def matched_panel(training, candidates) -> FeatureBundle:
+    """Identical baseline inputs isolate pathway and round-skill evidence from earnings lags."""
+    built = complete_features()
+    row = built.features.set_index(KEY).loc[(2023, "p18")].to_dict()
+    mask = built.evidence.set_index(KEY).loc[(2023, "p18")].to_dict()
+    records = [*training, *((2023, p, cohort, np.nan) for p, cohort in candidates.items())]
+    return replace(
+        built,
+        features=pd.DataFrame([dict(row, year=y, player_id=p, cohort=c) for y, p, c, _ in records]),
+        labels=pd.DataFrame(
+            [{"year": y, "player_id": p, "share_bps": share} for y, p, _, share in records],
+            columns=built.labels.columns,
+        ),
+        evidence=pd.DataFrame([dict(mask, year=y, player_id=p) for y, p, _, _ in records]),
+    )
+
+
+def test_sparse_rookie_pathway_shrinks_toward_shared_fit():
+    training = [
+        (year, f"{cohort}-{i}", cohort, share)
+        for year in range(2019, 2023)
+        for cohort, shares in (
+            ("established", [30, 70] * 8),
+            ("limited with feeder", [130, 170] * 3),
+        )
+        for i, share in enumerate(shares)
+    ]
+    training.append((2022, "one-rookie", "limited other", 150))
+    candidates = {
+        "sparse": "limited other",
+        "observed": "limited with feeder",
+        "unseen": "unseen pathway",
+        "also-unseen": "another unseen pathway",
+    }
+    panel = matched_panel(training, candidates)
+    events = events_frame(SCOPES["backtest"][1])
+    points = by_player(pooled(panel, inputs(), candidates, events))["expected_points"]
+    assert points["unseen"] == pytest.approx(points["also-unseen"])
+    # Both rookie samples average 150 bps against a large 50 bps reference population.
+    assert 0 < points["unseen"] < points["sparse"] < points["observed"]
+    assert 30 < 1e4 * points["observed"] / budget(events) < 250
+
+    # Reverse the outcome advantage without changing any preseason inputs or sample sizes.
+    reversed_labels = panel.labels.assign(share_bps=200 - panel.labels["share_bps"])
+    reversed_panel = replace(panel, labels=reversed_labels)
+    reversed_points = by_player(pooled(reversed_panel, inputs(), candidates, events))[
+        "expected_points"
+    ]
+    assert reversed_points["observed"] < reversed_points["sparse"] < reversed_points["unseen"]
+    assert reversed_points["unseen"] > points["unseen"]
+
+
+def skill_training():
+    # Every pair has identical preseason inputs. Lower round scores predict higher earnings.
+    return [
+        (year, player, "limited with feeder", share)
+        for year in range(2019, 2023)
+        for player, share in zip(ESTABLISHED, [40, 160] * 5, strict=True)
+    ]
+
+
+def test_pooled_share_handles_missing_and_uncertain_skill():
+    training = skill_training()
+    supplied = {
+        "precise-good": (68.0, 0.1),
+        "precise-poor": (72.0, 0.1),
+        "uncertain-good": (68.0, 6.0),
+        "uncertain-poor": (72.0, 6.0),
+        "observed-zero": (0.0, 0.1),
+    }
+    candidates = dict.fromkeys([*supplied, "missing"], "limited with feeder")
+    panel = matched_panel(training, candidates)
+    events = events_frame(SCOPES["backtest"][1])
+    without = by_player(pooled(panel, inputs(), candidates, events))["expected_points"]
+    assert np.isfinite(without).all() and without.gt(0).all()
+
+    # Optional estimates use the round-skill stroke scale and name the season they forecast.
+    dated = pd.DataFrame(
+        [
+            (p, y, 68.0 if share == 160 else 72.0, 0.1, f"{y - 1}-12-15")
+            for y, p, _, share in training
+        ]
+        + [(p, 2023, mean, sd, "2022-12-15") for p, (mean, sd) in supplied.items()],
+        columns=["player_id", "season", "mean", "sd", "evidence_cutoff"],
+    )
+    data = replace(inputs(), features={**inputs().features, "round_skill": dated})
+    points = by_player(pooled(panel, data, candidates, events))["expected_points"]
+    assert np.isfinite(points).all() and points.ge(0).all()
+    precise = points["precise-good"] - points["precise-poor"]
+    uncertain = points["uncertain-good"] - points["uncertain-poor"]
+    assert 0 <= uncertain < precise
+    assert points["missing"] != pytest.approx(points["observed-zero"])
+
+    # These revisions are available by the final run or later, but after their rows' cutoffs.
+    late = dated.loc[dated["season"].ge(2022)].assign(
+        mean=90.0, evidence_cutoff=lambda d: d["season"].astype(str) + "-02-01"
+    )
+    revised = replace(
+        data, features={**data.features, "round_skill": pd.concat([dated, late], ignore_index=True)}
+    )
+    pd.testing.assert_series_equal(
+        by_player(pooled(panel, revised, candidates, events))["expected_points"], points
+    )
+
+
+def pooled_rounds():
+    rows = []
+    for year in range(2018, 2022):
+        for i, player in enumerate(ESTABLISHED):
+            ability = 72 - 4 * (i % 2)
+            for circuit, offset in (("KFT", 2), ("PGAT", 0)):
+                for rnd, noise in enumerate((-0.5, 0.5), start=1):
+                    day, score = f"{year}-11-{10 + rnd}", ability + offset + noise
+                    rows.append((player, circuit, day, rnd, score, "prior"))
+    for player in ("p18", NEWCOMER):
+        rows.extend(
+            [
+                (player, "KFT", "2022-12-15", 1, 71.0, "graduates-2023"),
+                (player, "PGAT", BACKTEST, 1, 69.0, "graduates-2023"),
+            ]
+        )
+    return pd.DataFrame(
+        rows, columns=["player_id", "circuit", "round_date", "round", "score", "cohort"]
+    ).assign(
+        event_id=lambda d: d["circuit"] + "-" + d["round_date"].str[:4],
+        course="shared synthetic course",
+        round_date=lambda d: pd.to_datetime(d["round_date"]),
+        resolved=True,
+        state="observed",
+    )
+
+
+def test_pooled_share_excludes_future_and_held_out_evidence():
+    events = events_frame(SCOPES["backtest"][1])
+    panel, future = complete_features(), complete_features(2023)
+    orig_labels, later_labels = (p.labels.set_index(KEY)["share_bps"] for p in (panel, future))
+    held_out_shares = [labels.loc[(2023, "p18")] for labels in (orig_labels, later_labels)]
+    assert np.isfinite(held_out_shares).all() and held_out_shares[0] != held_out_shares[1]
+    before = pooled(panel, inputs(), BACKTEST_CANDIDATES, events)
+    after = pooled(future, inputs(2023), BACKTEST_CANDIDATES, events)
+    pd.testing.assert_frame_equal(before.players, after.players)
+    past = pooled(complete_features(2019), inputs(2019), BACKTEST_CANDIDATES, events)
+    assert not np.allclose(
+        before.players["expected_points"], past.players["expected_points"], equal_nan=True
+    ), "changing complete training seasons must move the fit"
+
+    # One missing board makes the entire season ineligible for training. Retaining its
+    # unlabeled rows must behave like removing those rows, including during preprocessing.
+    base = inputs()
+    partial = replace(
+        base,
+        labels={
+            table: rows.loc[rows["event_id"].ne("R2019004")] for table, rows in base.labels.items()
+        },
+    )
+    incomplete = build_features(partial, decision_at=DECIDE, mode="complete-coverage")
+    incomplete_year = incomplete.labels.loc[incomplete.labels["year"].eq(2019), "share_bps"]
+    assert not incomplete_year.empty and incomplete_year.isna().all()
+    without_2019 = replace(
+        incomplete,
+        **{
+            table: rows.loc[rows["year"].ne(2019)]
+            for table, rows in (
+                ("features", incomplete.features),
+                ("labels", incomplete.labels),
+                ("evidence", incomplete.evidence),
+            )
+        },
+    )
+    pd.testing.assert_frame_equal(
+        pooled(incomplete, partial, BACKTEST_CANDIDATES, events).players,
+        pooled(without_2019, partial, BACKTEST_CANDIDATES, events).players,
+    )
+
+    candidates = dict.fromkeys(["p18", NEWCOMER, "no-rounds"], "limited with feeder")
+    matched = matched_panel(skill_training(), candidates)
+    rounds = pooled_rounds()
+
+    def points(observations):
+        data = replace(inputs(), features={**inputs().features, "rounds": observations})
+        return by_player(pooled(matched, data, candidates, events))["expected_points"]
+
+    held = rounds["cohort"].eq("graduates-2023") & rounds["circuit"].eq("PGAT")
+    changed = rounds.assign(score=rounds["score"] + 24 * held)
+    # The withheld results identify a different circuit adjustment if admitted to the fit.
+    admitted = [
+        fit_transfer(r, fit_before="2023-01-02").circuits.loc["PGAT", "offset"]
+        for r in (rounds, changed)
+    ]
+    assert abs(admitted[0] - admitted[1]) > 0.5
+    original = points(rounds)
+    pd.testing.assert_series_equal(points(changed), original)
+
+    # An admitted preseason score must matter, so ignoring normalized rounds cannot pass.
+    earlier = rounds["player_id"].eq("p18") & rounds["circuit"].eq("KFT")
+    better = rounds.assign(score=rounds["score"] - 5 * earlier)
+    assert points(better)["p18"] > original["p18"]
+
+    # These returning players' scores precede the final decision, but follow every training
+    # row's January cutoff. They cannot change the earnings fit via a later skill smoother.
+    last_training = rounds["round_date"].dt.year.eq(2021)
+    late = rounds.loc[last_training].assign(
+        round_date=lambda d: d["round_date"] + pd.DateOffset(years=1),
+        event_id=lambda d: d["event_id"] + "-late",
+        score=lambda d: 140 - d["score"],
+    )
+    with_late = points(pd.concat([rounds, late], ignore_index=True))
+    assert with_late["no-rounds"] == pytest.approx(original["no-rounds"])
 
 
 # --- packaging -----------------------------------------------------------------------------------
