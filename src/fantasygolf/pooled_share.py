@@ -37,13 +37,16 @@ def _round_estimates(rounds, fold, *, cutoff, preseason):
     rounds = _available(rounds, cutoff, cutoff.tz).copy()
     rounds["round_date"] = _dates(rounds["round_date"], cutoff.tz).dt.tz_localize(None)
     before = cutoff.normalize().tz_localize(None)
-    graduates = fold.loc[fold["known_graduate"].eq(1), "player_id"]
-    held = rounds["player_id"].isin(graduates)
+    rounds = rounds.loc[rounds["round_date"].lt(before)]
+    graduates = set(fold.loc[fold["known_graduate"].eq(1), "player_id"])
     if "cohort" in rounds:
-        held |= rounds["cohort"].eq(f"graduates-{preseason.year}").fillna(False)
+        tagged = rounds["cohort"].eq(f"graduates-{preseason.year}")
+        graduates.update(rounds.loc[tagged, "player_id"].dropna())
     # When an explicit decision falls in-season, keep the class's earlier rounds eligible.
-    outcomes = held & rounds["round_date"].ge(preseason.tz_localize(None))
-    rounds = rounds.loc[rounds["round_date"].lt(before) & ~outcomes]
+    outcomes = rounds["player_id"].isin(graduates) & rounds["round_date"].ge(
+        preseason.tz_localize(None)
+    )
+    rounds = rounds.loc[~outcomes]
     transfer = fit_transfer(rounds, fit_before=before.isoformat())
     fit = fit_round_skill(rounds, transfer, fit_before=before.isoformat(), config={})
     skills = fit.skills.drop_duplicates("player_id", keep="last").set_index("player_id").copy()
@@ -116,7 +119,14 @@ def fit_shares(data, features, inputs, season, cutoff, candidates):
     rows = pd.concat([train, test])
     decision = pd.Timestamp(features.decision_at or cutoff)
     decision = decision.tz_localize("UTC") if decision.tzinfo is None else decision
-    skill = _as_of_skill(rows, inputs, season, decision, features.decision_at is not None)
+    target = features.target_season
+    if target is None and features.decision_at is not None:
+        # Older manually constructed bundles may carry a decision without a declared target.
+        target = features.features["year"].max()
+    explicit = features.decision_at is not None and season == target
+    if not explicit:
+        decision = min(decision, pd.Timestamp(cutoff, tz=decision.tz))
+    skill = _as_of_skill(rows, inputs, season, decision, explicit)
     columns = [*CORE, *FEEDER]
     evidence = features.evidence.set_index(KEY)[columns].reindex(
         pd.MultiIndex.from_frame(rows[KEY])

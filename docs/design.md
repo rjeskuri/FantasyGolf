@@ -931,7 +931,7 @@ what was observed apart from what the incumbent imputed. The module imports noth
 | name | does |
 |---|---|
 | `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1", target_season: int \| None = None) -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name through the decision season. Accepts `incumbent-v1`, `strict-as-of` or `complete-coverage`. `decision_at` is an ISO date for legacy calls and an ISO timestamp with a UTC offset when `target_season` is supplied. |
-| `FeatureBundle` | Frozen dataclass with `features`, `labels` and `evidence` keyed by `year` (the season forecast) and `player_id`. `mode` names the feature rules used. An explicit target carries its original `decision_at` timestamp for event history. |
+| `FeatureBundle` | Frozen dataclass with `features`, `labels` and `evidence` keyed by `year` (the season forecast) and `player_id`. `mode` names the feature rules used. An explicit target carries both `target_season` and the original `decision_at` timestamp. |
 | `event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> DataFrame` | One row per expected regular-season edition, or per distinct id in an explicit scope. Includes editions without payouts. |
 
 - `features`: what is known before the season (below). No outcome is a feature, and no column is
@@ -1296,25 +1296,29 @@ training or candidate evidence leaves an explained gap. The model supplies seaso
 
 Optional `InputBundle.features["rounds"]` uses the normalized Circuit transfer and Round skill
 schema. Refit both models for each row season and take the last player posterior, with drift
-variance through the decision. The decision is the earlier of January 1 and the forecast cutoff
-for historical and legacy rows, and the explicit timestamp for the target row. Round dates are
-calendar days strictly before the decision day. Availability stamps (`available_at`, `published_at`,
-`known_on`) must be at or before the decision when supplied. Offset-bearing dates use the decision
-zone and naive dates use that zone (UTC for legacy dates). With an in-season decision, rounds from
-January 1 onward for known graduates or the `graduates-YYYY` class of that fold are excluded
-before transfer and skill fitting. Their eligible earlier rounds still inform their predictions.
+variance through the decision. The panel's explicit timestamp controls skill for its declared
+target season. An older bundle with a timestamp alone uses its last panel season as the target.
+Other folds use the earliest of January 1 of the fold, `fit_before`, and any panel timestamp.
+Round dates are calendar days strictly before the decision day. Availability stamps
+(`available_at`, `published_at`, `known_on`) must be at or before the decision when supplied.
+Offset-bearing dates use the decision zone and naive dates use that zone (UTC for legacy dates).
+The held class consists of known graduate IDs and IDs tagged `graduates-YYYY` in eligible rounds
+for that fold. Exclude all their rounds from January 1 onward before fitting transfer and skill,
+including untagged outcomes. Their eligible earlier rounds still inform their predictions.
 
 Optional `round_skill` rows carry `player_id`, `season`, `mean`, `sd` and `evidence_cutoff`.
 Use the latest valid version by that row's decision, ahead of a raw-round estimate. The provider
 must use the common stroke scale and attest that its inputs, including fitted adjustments, were
-available by its evidence cutoff and excluded held-out outcomes. Date normalized inputs with
-their verified availability when it differs from the round date. Give a skill contrast weight
-`1 / (1 + (sd / 2)²)` around a center learned from training with those weights. Missing skill
-has neutral contrast and its own observation flag.
+available by its evidence cutoff and excluded the held class's in-season outcomes for every
+estimate. Date normalized inputs with their verified availability when it differs from the round
+date. Give a skill contrast weight `1 / (1 + (sd / 2)²)` around a center learned from training
+with those weights. Missing skill has neutral contrast and its own observation flag.
 
 The forecast's `diagnostics` and the registered `pooled-evidence.json` show training seasons and
 counts, the shared fit and pathway counts, weights and deviations. Backtests with a scored pooled
-run report season-point MAE and RMSE on paired candidates in `cohort_scores.csv`. The overlapping
+run report season-point MAE and RMSE in `cohort_scores.csv` for candidates with finite forecasts
+from every method entered in that season, timing and evidence comparison. A method with only
+missing season forecasts leaves that comparison without cohort scores. The overlapping
 groups use preseason inputs. Limited history means fewer than two ranked seasons. Feeder means
 recent feeder or known graduate evidence. Extreme input means prior share at least 500 bps or
 age below 20 or at least 50. Cohort membership comes from the pooled run's decision evidence.
