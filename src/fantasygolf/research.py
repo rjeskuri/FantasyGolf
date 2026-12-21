@@ -358,6 +358,12 @@ def _run(spec: dict, base: Path, root: Path) -> tuple[dict, dict, InputBundle]:
 def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
     """The run's record (everything in its manifest but `status` and `outputs`) and inputs."""
     spec = _validate(spec)
+    target_season = spec.get("target_season")
+    cutoff = baseline_features._decision_cutoff(spec["cutoff"], target_season).date()
+    # Legacy runs infer the first season starting on or after the cutoff.
+    season = target_season or (
+        cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
+    )
     root = Path(spec["input_root"])
     if not root.is_absolute():
         if base is None:
@@ -365,12 +371,11 @@ def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
         root = base / root
     if not root.is_dir():
         raise ValueError(f"input root {root} is not a directory")
-    bundle = load_inputs(root)
+    bundle = load_inputs(
+        root, decision_date=cutoff.isoformat(), require_evidence_offsets=target_season is not None
+    )
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
-    cutoff = date.fromisoformat(spec["cutoff"])
-    # The first season starting on or after the cutoff, as `baseline_models.forecast` reads it.
-    season = cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
     sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in MODEL_MODULES}
     package = Path(fantasygolf.__file__).parent
     code = {p.relative_to(package).as_posix(): _sha(p.read_bytes()) for p in package.rglob("*.py")}
@@ -398,6 +403,8 @@ def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
         "scoring": SCORING,
         "availability": AVAILABILITY,
     }
+    if target_season is not None:
+        comparison["cutoff"] = spec["cutoff"]
     record = {
         "run_id": spec["run_id"],
         "method": spec["method"],
@@ -420,7 +427,7 @@ def _validate(spec) -> dict:
         raise ValueError("a run spec is a JSON object")
     spec = json.loads(json.dumps(spec))
     missing = [key for key in REQUIRED if key not in spec]
-    unknown = sorted(set(spec) - {*REQUIRED, "status", *LABELS})
+    unknown = sorted(set(spec) - {*REQUIRED, "status", "target_season", *LABELS})
     if missing or unknown:
         raise ValueError(f"run spec: missing {missing}, unknown {unknown}")
     if not isinstance(spec["run_id"], str) or not RUN_ID.fullmatch(spec["run_id"]):
@@ -444,7 +451,8 @@ def _validate(spec) -> dict:
         date.fromisoformat(event["start_date"])
         if not all(isinstance(event[k], int | float) for k in ("purse", "weight")):
             raise ValueError(f"purse and weight must be numbers, got {event!r}")
-    date.fromisoformat(spec["cutoff"])
+    if "target_season" in spec and spec["target_season"] is None:
+        raise ValueError("target_season must be an integer calendar year")
     return spec
 
 
@@ -490,10 +498,16 @@ def _outputs(record: dict, bundle: InputBundle) -> dict[str, bytes]:
     groups = bundle.groups
     candidates = tuple(sorted(groups["player_id"].dropna().unique()))
     events = pd.DataFrame(record["scope"]["events"], columns=list(EVENT_KEYS))
+    target_season = record["spec"].get("target_season")
+    fit_before = (
+        record["cutoff"] if target_season is None else date(target_season, 1, 1).isoformat()
+    )
     result = forecast(
-        build_features(bundle, decision_at=record["cutoff"], mode=FEATURE_MODE),
+        build_features(
+            bundle, decision_at=record["cutoff"], mode=FEATURE_MODE, target_season=target_season
+        ),
         method=record["method"],
-        fit_before=record["cutoff"],
+        fit_before=fit_before,
         seed=record["seed"],
         inputs=bundle,
         scope=ForecastScope(candidates=candidates, events=events),

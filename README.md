@@ -20,21 +20,35 @@ Run with `uv run fantasygolf ...`.
 
 ## Research runs
 
-A run spec names the input root (relative to the spec's folder), the method, the cutoff, the seed
-and the season's events with purse assumptions and KFGL weights:
+A run spec names the input root (relative to the spec's folder), method, cutoff, seed and scope
+events with purse assumptions and KFGL weights. Save this single-event example as
+`data/private/research/2027/run.json` beside the `inputs/` directory.
+[Data sources](docs/data-source.md#portable-baseline-inputs)
 
 ```json
-{"run_id": "incumbent-2027", "input_root": "../data", "method": "incumbent-v1",
- "cutoff": "2026-12-01", "seed": 0,
- "scope": {"events": [{"event_id": "R2027006", "start_date": "2027-01-15",
+{"run_id": "incumbent-2027-draft", "input_root": "inputs", "method": "incumbent-v1",
+ "cutoff": "2027-01-17T12:00:00-05:00", "target_season": 2027, "seed": 0, "evidence": "real",
+ "scope": {"events": [{"event_id": "R2027002", "start_date": "2027-01-21",
                        "purse": 9200000, "weight": 1.0}]}}
 ```
 
 ```sh
-uv run fantasygolf predict --manifest runs/incumbent-2027.json --output-dir reports/runs --offline
+uv run fantasygolf predict --manifest data/private/research/2027/run.json \
+    --output-dir reports/runs --offline
 ```
 
-The run registers as `reports/runs/incumbent-2027/` with `forecasts.csv`, `picks.csv` (equal
+Noon Eastern on January 17 is the provisional 2027 draft assumption. Supply the remaining-event
+scope explicitly while the league's treatment of events already underway is unconfirmed.
+The explicit target requires a cutoff with a UTC offset. Form identities use the cutoff's calendar
+date, and date-only evidence from the cutoff day is included.
+The annual fit uses seasons before 2027. Legacy specs such as `"cutoff": "2026-12-01"` without
+`target_season` keep the first season starting on or after that date and use the date as `fit_before`.
+An undated `load_inputs` call uses open-ended overrides for form names. Keep private overrides in
+the ignored input root and link its `manual/entry_form.xlsx` to the original workbook.
+The available 2024 workbook was last saved in December 2026, so it records candidates for a
+retrospective check and cannot establish which version was available at that draft.
+
+The run registers as `reports/runs/incumbent-2027-draft/` with `forecasts.csv`, `picks.csv` (equal
 forecasts go to the lower `player_id`) and `manifest.json` (input, model, rule, code and
 environment hashes, output hashes, `exploratory` or `prospective` status, the `timing` and
 `evidence` labels and the `comparison_key`). Running it again replays it and must reproduce the
@@ -72,10 +86,10 @@ It writes `scores.csv`, `probabilities.csv`, `reliability.csv`, `decisions.csv`,
   they hold.
 - Matching: methods compared in one season, timing and evidence label must share the comparison
   key (season, events, purse assumptions and weights, entry form, scoring and availability
-  rules), else the command exits 1; a candidate one method cannot forecast is dropped for all and
-  listed in `common_set.csv` with the methods that lack him.
-- Frozen folds: a run is scored only on its own season, the first starting after its cutoff, and
-  its models read only earlier seasons, so each scored season is an expanding-window fold.
+  rules, and cutoff for an explicit target), else the command exits 1. A candidate one method
+  cannot forecast is dropped for all and listed in `common_set.csv` with the methods that lack him.
+- Frozen folds: a run is scored on its forecast season, and its models fit on earlier seasons,
+  so each scored season is an expanding-window fold.
 - Evidence: a season whose payouts were in the inputs is `exploratory`; few seasons have an
   actual entry form (`evidence: real`), so the results describe exploratory evidence, not a
   validated edge.
