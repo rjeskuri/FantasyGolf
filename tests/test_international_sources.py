@@ -67,6 +67,8 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from fantasygolf.circuit_transfer import audit_added_inputs, fit_transfer
+from fantasygolf.sources import international
 from fantasygolf.sources.international import (
     CoverageReport,
     collect_international,
@@ -498,3 +500,172 @@ def test_weak_overlap_threshold_comes_from_the_manifest(tmp_path, threshold, wan
     weak = {w["circuit"]: int(w["shared_players"]) for w in entries(report.weak_overlap)}
     assert weak == want
     assert {g["source"] for g in entries(report.unavailable_sources)} == {SPRING_ID, PAID_ID}
+
+
+def _usable_rounds(records, identity_links, decision_at):
+    assert hasattr(international, "usable_rounds"), "missing cutoff-specific usable round report"
+    return international.usable_rounds(records, identity_links, decision_at)
+
+
+def _record_spring_open(tmp_path, **source_metadata):
+    copy = tmp_path / "international"
+    shutil.copytree(FIXTURES, copy)
+    manifest = copy / "manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    spring = next(source for source in data["sources"] if source["id"] == SPRING_ID)
+    spring.update(source_metadata, file="spring_open_acquired.json")
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    _, records = collect(tmp_path, manifest)
+    spring_links = json.loads((copy / "spring_open_links.json").read_text(encoding="utf-8"))
+    return records, [*links(), *spring_links["links"]]
+
+
+def _round_keys(frame):
+    return set(frame[["player_id", "event_id", "round"]].itertuples(index=False, name=None))
+
+
+@pytest.mark.parametrize(
+    ("published_at", "verified", "decision_at", "admitted"),
+    [
+        pytest.param("2025-02-15T00:00:00Z", True, DECISION, True, id="verified-publication"),
+        pytest.param("2025-02-15T00:00:00Z", False, DECISION, False, id="claimed-publication"),
+        pytest.param("2025-04-01T00:00:00Z", True, DECISION, False, id="later-publication"),
+        pytest.param(
+            "2025-02-15T00:00:00Z", False, "2025-05-01T00:00:00Z", True, id="from-retrieval"
+        ),
+    ],
+)
+def test_usable_round_report_counts_dated_verified_links(
+    tmp_path, published_at, verified, decision_at, admitted
+):
+    _, original = collect(tmp_path / "original")
+    records, identities = _record_spring_open(
+        tmp_path / "expanded",
+        retrieved_at="2025-05-01T00:00:00Z",
+        published_at=published_at,
+        publication_verified=verified,
+    )
+
+    base, _ = _usable_rounds(original, links(), decision_at)
+    expanded, by_circuit = _usable_rounds(records, identities, decision_at)
+    new_rounds = expanded.loc[expanded["source_urls"].map(lambda urls: SPRING in urls)]
+    assert _round_keys(base) <= _round_keys(expanded)
+    assert len(expanded) - len(base) == len(new_rounds) == (2 if admitted else 0)
+    if admitted:
+        assert {(r["player_id"], obs(r)) for r in rows(new_rounds)} == {
+            (FENNIMORE, (frozenset({SPRING}), 1, "2024-03-28", 70)),
+            ("pga:53001", (frozenset({SPRING}), 2, "2024-03-30", 69)),
+        }
+        assert new_rounds["state"].eq("observed").all()
+        assert new_rounds["cohort"].isna().all()
+        assert new_rounds["course"].isna().all()
+        expected = {
+            "acquired_rows": 4,
+            "usable_observations": 2,
+            "unknown_dates": 1,
+            "conflicting_results": 0,
+            "unresolved_links": 1,
+            "shared_players": 1,
+        }
+        assert {field: by_circuit["JGTO"][field] for field in expected} == expected
+    else:
+        spring_counts = by_circuit.get("JGTO", {})
+        assert spring_counts.get("usable_observations", 0) == 0
+        assert spring_counts.get("shared_players", 0) == 0
+
+    fit_before = decision_at[:10]
+    audit = audit_added_inputs(base, new_rounds, fit_before=fit_before)
+    gained = audit.players.loc[audit.players["gained_observed"] > 0]
+    assert dict(zip(gained["player_id"], gained["gained_observed"], strict=True)) == (
+        {FENNIMORE: 1, "pga:53001": 1} if admitted else {}
+    )
+    model = fit_transfer(expanded, fit_before=fit_before)
+    if admitted:
+        assert model.circuits.loc["JGTO", "overlap_status"] == "weak"
+        assert model.circuits.loc["JGTO", "shared_players"] == 1
+        isolated = fit_transfer(new_rounds, fit_before=fit_before)
+        assert isolated.circuits.loc["JGTO", "overlap_status"] == "disconnected"
+    else:
+        assert "JGTO" not in model.circuits.index
+
+
+def test_suspended_round_is_not_dated_by_schedule_guess(tmp_path):
+    records, identities = _record_spring_open(tmp_path)
+    normalized = rows(normalize_rounds(records, identities, DECISION))
+    # The event has a start date and another player has a date for round two.
+    spring = [r for r in of_player(normalized, FENNIMORE) if SPRING in r["source_urls"]]
+    suspended = [r for r in spring if r["round"] == 2]
+    assert len(suspended) == 1
+    assert suspended[0]["score"] == 68
+    assert missing(suspended[0]["round_date"])
+
+    usable, by_circuit = _usable_rounds(records, identities, DECISION)
+    assert by_circuit["JGTO"]["unknown_dates"] == 1
+    assert by_circuit["JGTO"]["unresolved_links"] == 1
+    assert sorted(
+        obs(r) for r in of_player(rows(usable), FENNIMORE) if SPRING in r["source_urls"]
+    ) == [(frozenset({SPRING}), 1, "2024-03-28", 70)]
+
+
+def test_linked_co_sanctioned_round_reaches_transfer_once(tmp_path):
+    _, records = collect(tmp_path)
+    usable, _ = _usable_rounds(records, links(), DECISION)
+    is_highveld = usable["source_urls"].map(lambda urls: bool(HIGHVELD.intersection(urls)))
+    joint = usable.loc[is_highveld]
+    assert sorted((r["player_id"], *obs(r)[1:]) for r in rows(joint)) == sorted(HIGHVELD_ROUNDS)
+    hashes = {r["hash"] for r in records if r["source_url"] in HIGHVELD}
+    for row in rows(joint):
+        assert members(row["source_urls"]) == HIGHVELD
+        assert members(row["snapshot_hashes"]) == hashes
+
+    model = fit_transfer(usable, fit_before="2025-03-01")
+    assert model.circuits.loc["DPWT+SUN", "shared_players"] == 3
+    assert "SUN" not in model.circuits.index
+    audit = audit_added_inputs(usable.loc[~is_highveld], joint, fit_before="2025-03-01")
+    gained = audit.players.loc[audit.players["gained_observed"] > 0]
+    assert dict(zip(gained["player_id"], gained["gained_observed"], strict=True)) == {
+        FENNIMORE: 4,
+        OKAFOR: 4,
+        WENDT: 2,
+    }
+
+
+@pytest.mark.parametrize(("field", "incompatible"), [("score", 73), ("date", "2024-03-08")])
+def test_later_links_and_conflicting_scores_cannot_inflate_gains(tmp_path, field, incompatible):
+    copy = tmp_path / "international"
+    shutil.copytree(FIXTURES, copy)
+    manifest = copy / "manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    partner = next(source for source in data["sources"] if source["url"] == SUN_HIGHVELD)
+    original_manifest = copy / "original.json"
+    original_manifest.write_text(
+        json.dumps({**data, "sources": [s for s in data["sources"] if s != partner]}),
+        encoding="utf-8",
+    )
+    _, original = collect(tmp_path / "original", original_manifest)
+
+    response = copy / partner["file"]
+    board = json.loads(response.read_text(encoding="utf-8"))
+    round_one = next(
+        r for r in board["rounds"] if r["player"]["id"] == "sun-501" and r["round"] == 1
+    )
+    round_one[field] = incompatible
+    response.write_text(json.dumps(board), encoding="utf-8")
+    _, expanded = collect(tmp_path / "expanded", manifest)
+
+    base, _ = _usable_rounds(original, links(), DECISION)
+    early, counts = _usable_rounds(expanded, links(), DECISION)
+    contested = (FENNIMORE, "DPWT:E2024-011+SUN:SS-24-07", 1)
+    assert contested in _round_keys(base)
+    assert _round_keys(early) == _round_keys(base) - {contested}
+    assert len(early) == len(base) - 1
+    assert counts["DPWT"]["conflicting_results"] == 1
+    assert counts["DPWT"]["unresolved_links"] == 2
+
+    later, later_counts = _usable_rounds(expanded, links(), LATE)
+    assert sorted(obs(r) for r in of_player(rows(later), SAM_LEE_DP)) == sorted(DESERT_SAM_LEE)
+    assert _round_keys(early) <= _round_keys(later)
+    assert len(later) == len(early) + 2
+    assert contested not in _round_keys(later)
+    assert later_counts["DPWT"]["conflicting_results"] == 1
+    assert later_counts["DPWT"]["unresolved_links"] == 0
