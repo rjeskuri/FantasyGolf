@@ -81,7 +81,6 @@ import os
 import subprocess
 import sys
 import zipfile
-from dataclasses import replace
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -978,6 +977,8 @@ def test_missing_sources_and_ambiguous_ids_are_not_zero(tmp_path):
 
 @pytest.mark.parametrize("input_path", ["normalized", "fixture"])
 def test_conflicting_additional_event_blocks_annual_label(tmp_path, input_path):
+    from dataclasses import replace
+
     from fantasygolf.baseline_features import build_features, event_coverage
 
     root = build_root(tmp_path / "data")
