@@ -324,7 +324,9 @@ def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
         root = base / root
     if not root.is_dir():
         raise ValueError(f"input root {root} is not a directory")
-    bundle = load_inputs(root, decision_date=cutoff.isoformat())
+    bundle = load_inputs(
+        root, decision_date=cutoff.isoformat(), require_evidence_offsets=target_season is not None
+    )
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
     sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in MODEL_MODULES}

@@ -599,9 +599,10 @@ December 2026, so the available file cannot establish its contents at the 2024 d
 
 For a 2027 run set `target_season` to `2027` and `cutoff` to `2027-01-17T12:00:00-05:00`.
 The annual fit uses seasons through 2026. For departures and graduates, the dated CSV columns
-can carry offset-aware timestamps or calendar dates. Timestamps are compared as instants and
-date-only evidence is available at day precision, including on the local cutoff date. Feeder
-boards are dated by the event's closing day and retain their prior-year lags.
+accept ISO calendar dates or timestamps with a UTC offset in explicit-target runs. A timestamp
+without an offset is rejected even at midnight. Timestamps are converted to the cutoff's offset
+for comparison. Date-only evidence is available at day precision, including on the local cutoff
+date. Feeder boards are dated by the event's closing day and retain their prior-year lags.
 
 ### Where each table comes from
 

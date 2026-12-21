@@ -81,10 +81,16 @@ class InputBundle:
 
 
 def load_inputs(
-    input_root: Path, *, output_root: Path | None = None, decision_date: str | None = None
+    input_root: Path,
+    *,
+    output_root: Path | None = None,
+    decision_date: str | None = None,
+    require_evidence_offsets: bool = False,
 ) -> InputBundle:
     """Read `input_root` without writing to it; with `output_root` (which must lie outside it)
-    also write the bundle there as CSV. Resolve the form on the ISO `decision_date` when given."""
+    also write the bundle there as CSV. Resolve the form on the ISO `decision_date` when given.
+    With `require_evidence_offsets`, departure and graduate timestamps must have a UTC offset.
+    """
     root = Path(input_root).resolve()
     out = None if output_root is None else Path(output_root).resolve()
     if out is not None and out.is_relative_to(root):
@@ -114,9 +120,14 @@ def load_inputs(
             "status",
             rename={"full_name": "name"},
             timestamps=["known_on", "effective_on"],
+            require_offsets=require_evidence_offsets,
         ),
         "graduates": _frame(
-            graduates, "graduates", timestamps=["known_on"], numbers=["season", "class_rank"]
+            graduates,
+            "graduates",
+            timestamps=["known_on"],
+            numbers=["season", "class_rank"],
+            require_offsets=require_evidence_offsets,
         ),
         "developmental": _developmental(src),
     }
@@ -233,7 +244,9 @@ def _read_database(src: _Sources) -> dict[str, pd.DataFrame | None]:
     return found
 
 
-def _frame(frame, table, *, rename=None, dates=(), timestamps=(), numbers=()) -> pd.DataFrame:
+def _frame(
+    frame, table, *, rename=None, dates=(), timestamps=(), numbers=(), require_offsets=False
+) -> pd.DataFrame:
     """`frame` in the table's columns (empty when its source is missing), types parsed."""
     if frame is None:
         frame = pd.DataFrame(columns=COLUMNS[table])
@@ -246,7 +259,16 @@ def _frame(frame, table, *, rename=None, dates=(), timestamps=(), numbers=()) ->
         frame[column] = pd.to_datetime(frame[column])
     for column in timestamps:
         # Parse separately to preserve calendar dates alongside offset-aware instants.
-        frame[column] = frame[column].map(pd.Timestamp)
+        stamps = frame[column].map(pd.Timestamp)
+        if require_offsets:
+            for raw, stamp in zip(frame[column], stamps, strict=True):
+                if pd.notna(stamp) and stamp.tzinfo is None:
+                    # The original text still distinguishes a date from a naive midnight.
+                    try:
+                        date.fromisoformat(raw.strip())
+                    except ValueError:
+                        raise ValueError(f"{table}.{column} timestamp needs a UTC offset") from None
+        frame[column] = stamps
     for column in numbers:
         frame[column] = pd.to_numeric(frame[column])
     return frame.reset_index(drop=True)

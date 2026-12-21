@@ -269,11 +269,15 @@ def _annual_outcomes(payouts: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
         unweighted_money=("kfgl", "sum"),
     )
     budget = totals["year"].map(events.groupby("year")["weighted_purse"].sum())
-    return totals.assign(
+    annual = totals.assign(
         exposure=totals["started_purse"] / budget,
         share_bps=1e4 * totals["points"] / budget,
         conditional_bps=1e4 * totals["points"] / totals["started_purse"],
     )
+    # Empty sources can aggregate to object columns. Their lags still need numeric NaNs.
+    if annual.empty:
+        annual = annual.astype({name: float for name in annual.columns if name not in KEY})
+    return annual
 
 
 @dataclass(frozen=True)
@@ -306,6 +310,8 @@ class _Inputs:
         features, payouts = bundle.features, bundle.labels["payouts"]
         events = _counted_events(features["schedules"], payouts)
         skill = known(features["skill"]).astype({"year": int})
+        if skill.empty:
+            skill = skill.astype(dict.fromkeys([*COMPONENTS, "rounds"], float))
         players = known(features["players"]).drop_duplicates("player_id")
         graduates = dated("graduates", "known_on")
         results = dated("developmental", "known_on")
