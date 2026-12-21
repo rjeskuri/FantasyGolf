@@ -367,7 +367,7 @@ def draft_routes(excluded):
     }
 
 
-def build_draft_run(directory: Path, *, include_unpriced=False) -> Path:
+def build_draft_run(directory: Path, *, include_unpriced=False, excluded=DRAFT_EXCLUDED) -> Path:
     """A January decision using only fictional inputs and real snapshot-store files."""
     inputs = build_inputs(directory / "inputs", seasons=(2024, 2025, 2026))
     history = inputs / "raw" / "analytics-schedules" / "2026.json"
@@ -395,8 +395,8 @@ def build_draft_run(directory: Path, *, include_unpriced=False) -> Path:
     draft_snapshot(archive, f"{DRAFT_MATCHING}/purse", None)
     draft_snapshot(archive, "R2026001/purse", PURSE[2026])
     draft_snapshot(archive, f"{DRAFT_HISTORICAL_MATCH}/purse", DRAFT_HISTORICAL_PURSE)
-    draft_snapshot(archive, f"{DRAFT_PUBLISHED}/routes", draft_routes(DRAFT_EXCLUDED))
-    draft_snapshot(archive, f"{DRAFT_CLASS_MEAN}/routes", draft_routes(DRAFT_EXCLUDED))
+    draft_snapshot(archive, f"{DRAFT_PUBLISHED}/routes", draft_routes(excluded))
+    draft_snapshot(archive, f"{DRAFT_CLASS_MEAN}/routes", draft_routes(excluded))
     draft_snapshot(archive, f"{DRAFT_PUBLISHED}/field", {"listed": ["90303"], "alternates": []})
     selection = freeze_selection(archive, DRAFT_UTC, select_as_of(load_records(archive), DRAFT_UTC))
 
@@ -549,6 +549,59 @@ def test_draft_purse_fallback_ignores_later_publication(tmp_path):
     missing = forecasts.loc[forecasts["event_id"].eq(DRAFT_UNPRICED)].set_index("player_id")
     assert missing.loc[DRAFT_UNKNOWN, "p_start"] > 0
     assert missing["expected_points"].isna().all(), "an unresolved purse became a points estimate"
+
+
+def test_draft_purse_fallback_uses_declared_event_class(tmp_path):
+    spec = build_draft_run(tmp_path / "draft")
+    schedules = spec.parent / "inputs" / "raw" / "analytics-schedules"
+    history = schedules / "2026.json"
+    schedule = json.loads(history.read_text(encoding="utf-8"))
+    schedule["data"].extend(
+        [
+            schedule_entry("R2026580", "Synthetic Coast", 2026, "Feb 5 - 8", 3_200_000, "300 pts"),
+            schedule_entry(
+                "R2026581", "Synthetic Hills", 2026, "Feb 12 - 15", 4_800_000, "300 pts"
+            ),
+        ]
+    )
+    write_json(history, schedule)
+
+    event = "R2027560"
+    # The later schedule classifies the new event as regular and supplies no purse.
+    later = schedule_entry(event, "Synthetic Valley", 2027, "Feb 4 - 7", 0, "500 pts")
+    del later["purse"]
+    write_json(
+        schedules / "2027.json",
+        {"url": f"{URL}/schedule/2027", "downloaded": DRAFT_LATE, "data": [later]},
+    )
+    config = json.loads(spec.read_text(encoding="utf-8"))
+    config["scope"]["events"] = [
+        {"event_id": event, "start_date": "2027-02-04", "weight": 1.0, "event_class": "additional"}
+    ]
+    write_json(spec, config)
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0, "a frozen event can declare its decision-time class"
+
+    (row,) = manifest_of(out)["scope"]["events"]
+    assert row["event_id"] == event
+    assert row["purse_source"] == "prior_class_mean"
+    assert row["purse"] == 4_000_000
+    assert set(row["purse_basis"].split(",")) == {"R2026580", "R2026581"}
+
+
+def test_draft_exclusion_matches_override_only_candidate(tmp_path):
+    # This form name has no directory entry, and the fixture has no cross-reference table.
+    player = "pgatour:99999"
+    spec = build_draft_run(tmp_path / "draft", excluded=player)
+    write_overrides(spec.parent / "inputs", [(UNRESOLVED, player, "2027-01-01", "2027-01-31")])
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0
+
+    events = pd.read_csv(out / RUN_ID / EVENT_FORECASTS).set_index(["player_id", "event_id"])
+    assert events.loc[(player, DRAFT_MATCHING), "p_start"] > 0
+    assert events.loc[(player, DRAFT_PUBLISHED), "p_start"] == 0
 
 
 def test_draft_forecast_ignores_future_starts_and_withdrawals(tmp_path):
