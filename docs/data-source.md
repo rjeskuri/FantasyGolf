@@ -577,8 +577,31 @@ open-ended; `evidence_url` is the public page (a player profile) that shows it. 
 player who shares a name with a historical one needs an open-ended row from the date he became
 the one the name means. It replaces the overrides the reference reader kept in code.
 
-`entry_form.xlsx` is the decision season's league entry form, copied to that name;
-`read_groups` reads its 20 group dropdowns.
+For private runs, use one ignored root per season, such as
+`data/private/research/<season>/inputs/`, with the `run.json` beside `inputs/`. Link the
+database, raw cache and shared manual sources into the input layout as needed. Create
+`manual/entry_form.xlsx` as a symlink to the season's original workbook so `read_groups`
+reads its 20 group dropdowns in place. Keep the complete overrides CSV for that root at
+`manual/identity_overrides.csv` inside the ignored layout. The loader reads a single overrides
+file per root. Keep private mappings and validation outputs under `data/private/` or `reports/`.
+
+`load_inputs(..., decision_date="2024-01-17")` resolves each form name using the distinct
+player id covered by the inclusive override windows on that calendar day. A gap or disagreeing
+ids leaves the name unresolved and records the reason in coverage. Undated calls use the
+open-ended override convention. Payout rows use their event's schedule start date or the full
+season when the schedule date is missing.
+
+For the private form check, record the candidate count against 134 and the groups against 1–20
+for each 2024–2027 workbook, and itemize discrepancies and unresolved names locally. Use January
+17 at noon Eastern as the provisional 2027 cutoff and the access refresh's January 17 heuristic
+for 2024–2026, whose actual decision dates are unverified. The 2024 workbook was last saved in
+December 2026, so the available file cannot establish its contents at the 2024 draft.
+
+For a 2027 run set `target_season` to `2027` and `cutoff` to `2027-01-17T12:00:00-05:00`.
+The annual fit uses seasons through 2026. For departures and graduates, the dated CSV columns
+can carry offset-aware timestamps or calendar dates. Timestamps are compared as instants and
+date-only evidence is available at day precision, including on the local cutoff date. Feeder
+boards are dated by the event's closing day and retain their prior-year lags.
 
 ### Where each table comes from
 

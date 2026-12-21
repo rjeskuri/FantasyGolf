@@ -722,7 +722,7 @@ modules import nothing local beyond each other: the standard library, pandas, nu
 
 | function | does |
 |---|---|
-| `load_inputs(input_root: Path, *, output_root: Path \| None = None) -> InputBundle` | Reads the input root without writing to it and returns the bundle. With `output_root` it also writes `inventory.csv`, `coverage.csv`, `groups.csv`, `features/<name>.csv` and `labels/<name>.csv` there; without one it writes nothing. An `output_root` equal to or inside `input_root` (both resolved) raises `ValueError` before anything is read. |
+| `load_inputs(input_root: Path, *, output_root: Path \| None = None, decision_date: str \| None = None) -> InputBundle` | Reads the input root without writing to it and returns the bundle. `decision_date` is an ISO calendar date used for form identities. With `output_root` it also writes `inventory.csv`, `coverage.csv`, `groups.csv`, `features/<name>.csv` and `labels/<name>.csv` there. An output root equal to or inside the input root (both resolved) raises `ValueError` before anything is read. |
 | `read_groups(path: Path) -> DataFrame` | The entry form's candidates: `group` (int) and `entry_name` (the cell text, stripped), one row per candidate, ordered by group. Raises `ValueError` unless the groups are exactly 1..20, no candidate repeats within a group and every group's dropdown is a single-column absolute range on the first sheet. |
 | `name_key(name: str) -> str` | The spelling-insensitive key names are compared by: case, accents, spaces and punctuation ignored (`Ólafur Brekke` and `Olafur Brekke` match). |
 
@@ -825,9 +825,10 @@ it can mean, in this order:
 2. Overrides (`identity_overrides.csv`) whose window covers the row, `effective_from` to
    `effective_to` inclusive, a blank `effective_to` open-ended. A payout row is dated by its
    event's schedule start date, else by its whole season (1 January to 31 December of `year`
-   must lie inside the window). An entry-form name is the current decision, so only an
-   open-ended override reaches it. Exactly one covering player id resolves the row; overrides
-   that disagree leave it unresolved.
+   must lie inside the window). An entry-form name is dated by `decision_date`, with both ends
+   of the span set to that date. When `decision_date` is omitted, only an open-ended override
+   reaches the form. Exactly one covering player id resolves the row. Covering overrides for
+   different ids leave it unresolved.
 3. A name that has overrides, none of which covers the row, stays unresolved: the override is
    evidence the name has meant different players over time.
 4. A name matching exactly one player in `main.players` (by `name_key`) resolves to that player.
@@ -850,7 +851,7 @@ what was observed apart from what the incumbent imputed. The module imports noth
 
 | name | does |
 |---|---|
-| `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1") -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name (schedules, payouts, skill, graduates) through the decision season. `mode` is `incumbent-v1` or `strict-as-of`; any other mode, or a `decision_at` that is not an ISO date, raises `ValueError`. |
+| `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1", target_season: int \| None = None) -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name through the decision season. `mode` is `incumbent-v1` or `strict-as-of`. `decision_at` is an ISO date in the legacy mode and an ISO timestamp with a UTC offset when `target_season` is supplied. |
 | `FeatureBundle` | Frozen dataclass of three DataFrames with the same rows in the same order, keyed by `year` (int, the season forecast) and `player_id`: `features`, `labels`, `evidence`. |
 
 - `features`: what is known before the season (below). No outcome is a feature, and no column is
@@ -863,18 +864,23 @@ what was observed apart from what the incumbent imputed. The module imports noth
 
 ### Seasons, cutoffs and cohorts
 
-- The decision season is the first season starting after `decision_at` (its year plus one) and
-  the last row built.
-- Row `Y` reads dated inputs known by min(1 January `Y`, `decision_at`): graduates (`known_on`
-  up to it), status changes (`known_on` up to it and `effective_on` by 1 January `Y`; the latest
-  by `effective_on`, then `known_on`, wins) and Korn Ferry results (`known_on` before 1 January
-  `Y` and up to it). This parameter replaces the reference's `DECISION_YEAR`, `AS_OF` and
-  `2026-12-02`. Payouts and strokes-gained seasons carry no publication date; row `Y` reads only
-  seasons before `Y`.
+- The last feature season is `target_season` when supplied. Legacy calls build through the
+  year after `decision_at`, including when the date falls on January 1.
+- Historical folds and legacy rows use min(January 1 of season `Y`, `decision_at`) as their
+  `known_on` limit. Their status changes must be effective by January 1 of `Y`. For the explicit
+  target row, graduates, status changes and eligible feeder results use `decision_at` as their
+  inclusive availability limit. Target-row status changes must also be effective by that cutoff.
+  The latest status by `effective_on`, then `known_on`, wins. Korn Ferry and Q-school results
+  retain their prior-calendar-year lags.
+- Offset-aware evidence is compared as instants after conversion to the cutoff's offset (UTC for
+  legacy date-only calls). Date-only evidence uses its calendar date, inclusive through the
+  cutoff's local day. January 1 historical boundaries use midnight at that same offset.
+- Annual payout and skill features for `Y` read only seasons before `Y`. Realized payouts and
+  skill for `Y` remain available as labels.
 - The cohort of `Y` is chosen before its outcomes: players with a start at a counted event or a
   strokes-gained season in `Y-3..Y-1`, graduates of `Y` known by the cutoff, and in the decision
-  season only the entry-form candidates with a `player_id`. Nothing from season `Y` or later
-  reaches row `Y`'s features, evidence or cohort, so appending seasons changes no earlier row.
+  season only the entry-form candidates with a `player_id`. Appending annual payouts or skill
+  for season `Y` or later leaves row `Y`'s features, evidence and cohort unchanged.
 
 ### Counted events and labels
 
@@ -953,8 +959,9 @@ result, `previous_kft_scoring` without a `Y-2` result, the Q-school columns with
   non-feeder (no model column reads it and `cohort` is unchanged). The descriptive `q_event`,
   `q_position`, `q_completed`, `college_rank` and `college_class` are not carried. Two graduate
   rows for one player and season known by the cutoff keep the later; the reference raised.
-- A `decision_at` inside a season reads that season's payouts and skill in full, since neither is
-  dated. The reference decided in December, after every counted event.
+- Annual payout and skill sources have season precision. The annual boundary treats the prior
+  seasons as complete at the fold. The reference's decision was in December after every counted
+  event.
 
 ### Rulings
 
@@ -1138,7 +1145,8 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 | `run_id` | the run's name in its registry: letters, digits, `.`, `_`, `-` |
 | `input_root` | an input root laid out like `data/` (Portable baseline inputs), read with `load_inputs` and never written to; a relative path resolves against the spec file's folder, never the working directory |
 | `method` | a `baseline_models` method, which names its version (`incumbent-v1`, `earnings-lag1`, ...) |
-| `cutoff` | ISO date; the season is the first starting on or after it (2027 for `2026-12-01`), as `forecast` reads `fit_before`; the features are `build_features(..., decision_at=cutoff)` in `incumbent-v1` mode |
+| `cutoff` | ISO date for legacy specs, or an ISO timestamp with a UTC offset when `target_season` is supplied. The cutoff's calendar date resolves form identities. |
+| `target_season` | Optional integer. With it, `forecast` receives January 1 of this season as `fit_before` and the feature builder uses the timestamp for its target row. With a legacy date-only spec, `fit_before` is `cutoff` and the forecast season is the first starting on or after that date. |
 | `seed` | integer, passed to `forecast` |
 | `scope` | `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`: the season's events, purse assumptions and KFGL weights, the `ForecastScope` events |
 | `status` | optional: `prospective` or `exploratory` asks for that status (below) |
@@ -1147,6 +1155,16 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 
 Any other key, a missing key or an unknown method raises `ValueError` before anything is read.
 The candidates are the entry form's names that resolve to a `player_id`, sorted by id.
+In a legacy January 1 spec, the model forecasts that calendar year and the feature builder
+adds the form candidates to the following year's cohort, as before. An explicit target adds
+them to the forecast season itself.
+
+The provisional 2027 draft spec uses `"target_season": 2027` and
+`"cutoff": "2027-01-17T12:00:00-05:00"`. The annual fit reads pre-2027 payouts and skill, and
+the spec supplies the remaining-event scope while the league's treatment of events underway
+is unconfirmed. Private retrospective form checks use the January 17 heuristic for 2024–2026.
+Those draft dates are unverified, and the 2024 workbook's December 2026 save date limits what
+it establishes about the original draft.
 
 ### Outputs (`<output-dir>/<run_id>/`)
 
@@ -1162,9 +1180,9 @@ The candidates are the entry form's names that resolve to a `player_id`, sorted 
   (the spec as given).
 - `comparison_key`: sha256 of the canonical JSON of what methods must share to be compared: the
   season, the scope events sorted by `event_id` (purse assumptions and weights included), the
-  entry form's resolved `(group, player_id)` pairs and the scoring and availability rules. It
-  never reads the method, seed, `run_id` or labels, so methods on one scope share it. It is not
-  identity: a run registered before it existed replays unchanged, and the backtest recomputes it.
+  entry form's resolved `(group, player_id)` pairs and the scoring and availability rules.
+  Explicit targets also include the cutoff with its time and offset as supplied. The key stays
+  independent of method, seed, `run_id` and labels. Backtest recomputes it on replay.
 
 CSVs are UTF-8 with `\n` line ends and pandas' shortest round-trip floats, so identical forecasts
 give identical bytes.
@@ -1339,10 +1357,9 @@ to `--report` (default `reports/backtest`). The protocol is `inclusive_position`
 
 ### Frozen folds and evidence limits
 
-- Each run is scored only on its own season, the first starting after its cutoff; its features
-  are as of the cutoff and its models fit on earlier seasons (Baseline models, Fit cutoffs and
-  folds). A list of runs with cutoffs a season apart is an expanding-window backtest whose folds
-  were frozen when they registered.
+- Each run is scored on its forecast season and fits on earlier seasons (Baseline models, Fit
+  cutoffs and folds). A list of runs for consecutive seasons is an expanding-window backtest
+  whose folds were frozen when they registered.
 - A season whose payouts are in the input root registers `exploratory`, so a backtest is a trial
   on inspected seasons, not prospective validation. A `prospective` run's input root lacks its
   season's outcomes, so it is listed unscored.
