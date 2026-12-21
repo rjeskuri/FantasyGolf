@@ -1622,10 +1622,41 @@ private output directories. Review the registered fit evidence (`pooled-evidence
 `boosted-evidence.json`, `blend-evidence.json`), `coverage.csv` for missing payouts,
 `common_set.csv` for exclusions and `cohort_scores.csv` for rookie and extreme-input support.
 Use `pairs.csv` for season-block uncertainty and `scores.csv` for error and calibration support.
-For an added-rounds comparison, use a separate manifest with the same folds, the expanded input
-snapshot and fresh run IDs. Compare metrics on candidates supported in both variants.
-Use `circuit_transfer.audit_added_inputs` at each cutoff with and without the held graduating
-cohort to record how much usable evidence the added rounds provide.
+
+`research_inputs.load_inputs` supplies neither `rounds` nor `round_skill`, so use the registry
+above for the baseline-only comparison and run the added-rounds comparison in Python.
+
+1. For each frozen decision, build the panel with `baseline_features.build_features`, using
+   `mode="complete-coverage"` and the same decision cutoff and target season. Normalize the
+   base and genuinely new rounds to the Circuit transfer and Round skill schema. Use an empty
+   frame with that schema if there are no base rounds. Preserve `InputBundle.inventory` and
+   record the round source hashes privately. Apply each feature fold's round-date and source
+   availability cutoffs from Pooled earnings shares before calling
+   `circuit_transfer.audit_added_inputs(base_rounds, new_rounds, fit_before=fit_day)`, where
+   `fit_day` is the fold's cutoff date. The audit summarizes the supplied rows.
+2. To repeat the comparison as a whole graduating-class holdout, freeze the resolved class IDs
+   from evidence available at the decision, such as the target panel's `known_graduate` rows.
+   Remove all their round observations by `player_id` from both variants before any transfer or
+   skill fit, including fits for earlier feature folds. In a copy of `FeatureBundle.labels`, set
+   their earlier `share_bps` to missing. Keep their candidate and prediction rows in both variants.
+3. For each variant, use `dataclasses.replace` on the `InputBundle` with a copy of its `features`
+   mapping plus `rounds` (base or base plus additions). The share methods call
+   `circuit_transfer.fit_transfer` and `round_skill.fit_round_skill` on eligible rounds for
+   each feature fold. To supply estimates yourself, call those functions in that order on the
+   same eligible fold rows and add `round_skill` instead, using the latest player posterior
+   with drift through the decision and the dated schema above. Call `baseline_models.forecast`
+   with the panel and each variant's bundle, holding the method, `fit_before`, seed and
+   `ForecastScope` fixed.
+4. Feed both `ForecastBundle.players` tables to `research_evaluation.evaluate` as season rows
+   with distinct `method` labels for the variants and the same `timing`, `evidence` and
+   `comparison_key` per season. Use `protocol={"top_k_ties": "inclusive_position"}` and the same
+   groups and weighted outcomes. Pass the diagnostics' `evaluation_cohorts` as a `cohorts` frame
+   with `timing`, `evidence`, `season`, `cohort` and `player_id`. Use
+   `baseline_features.event_coverage` to check the frozen scope's payouts. Score only folds with
+   complete payouts and eligible added evidence. Retain missing forecasts so `common_set` records
+   their exclusions. If the added snapshots were unavailable at every historical cutoff, report
+   no historical accuracy support. At a later decision, compare forecast support and expected
+   points. Score accuracy once eligible outcomes are available.
 
 ### Local reproduction
 
