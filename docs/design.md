@@ -1328,8 +1328,8 @@ age below 20 or at least 50. Cohort membership comes from the pooled run's decis
 A forecast is evidence only when it can be traced to its inputs and reproduced. A research run
 registers one method's forecast of one season, from one input root, under a `run_id`, and writes
 its per-player forecasts and one pick per entry-form group. `fantasygolf predict` and
-`fantasygolf backtest` drive it; both read only the input root (they never fetch) and write only
-the registry and, for `backtest`, the ledger or the evaluation report.
+`fantasygolf backtest` drive it offline from the input root and any frozen draft selection.
+They write the registry and, for `backtest`, the ledger or the evaluation report.
 
 ### Public interface
 
@@ -1352,6 +1352,7 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 | `target_season` | Optional integer. January 1 of this season selects the forecast season via `fit_before`. The declared cutoff controls the target row's dated evidence and the local date limit for complete event history. With a legacy date-only spec, `fit_before` is `cutoff` and the forecast season is the first starting on or after that date. |
 | `seed` | integer, passed to `forecast` |
 | `scope` | `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`: the season's events, purse assumptions and KFGL weights, the `ForecastScope` events |
+| `draft_evidence` | Optional path to a snapshot store's `manifests/` selection JSON, relative to the spec when given as a relative path. Requires `target_season`. Each supplied event has `event_id`, `start_date`, `weight` and optionally `event_class` (`major`, `signature_or_players`, `additional` or `regular`). |
 | `status` | optional: `prospective` or `exploratory` asks for that status (below) |
 | `timing` | optional: `preseason` (default), a forecast made at the cutoff, or `diagnostic`, one made with hindsight (realized purses, a declared field) |
 | `evidence` | optional: `proxy` (default) or `real`, when the input root's entry form is the season's actual form |
@@ -1373,6 +1374,9 @@ it establishes about the original draft.
 
 - `forecasts.csv`: one row per candidate, sorted by `player_id`: `player_id`, `expected_points`,
   `expected_starts`, `reason` (`forecast`'s `players`; a missing value has its reason).
+- `event_forecasts.csv` for event methods records player, event, start probability, conditional
+  payout and expected points. `weekly_choices.csv` records each player-week's probabilities
+  across events and `NO_START` for `weekly-choice-v1`.
 - `picks.csv`: one row per group 1..20: `group`, `entry_name` (the form's spelling), `player_id`,
   `expected_points`. The pick is the group's candidate with the highest expected points; equal
   forecasts go to the lower `player_id` (string order), whatever the form's order, through
@@ -1386,6 +1390,26 @@ it establishes about the original draft.
   entry form's resolved `(group, player_id)` pairs and the scoring and availability rules.
   Explicit targets also include the cutoff with its time and offset as supplied. The key stays
   independent of method, seed, `run_id` and labels. Backtest recomputes it on replay.
+
+Frozen runs compare on their resolved scope, purse provenance, cutoff and mapped access claims.
+Replay checks the selection's decision instant, each referenced snapshot's hash and selected
+row, and the registered CSV hashes against regenerated and persisted files. Input identity
+includes the selection bytes. Events dated on or before the cutoff's local date are listed as
+`already_started`. A declared class from the decision calendar sets the class for purse fallback
+and forecasts and is part of the registered scope, rules hash and comparison key. For events
+without a declaration, class inference uses the earlier series history, known major series and
+the supplied weight. A remaining event uses its published purse, then the latest earlier matching
+series and class, then the latest earlier season's class mean from completed regular-season events.
+Prior prices come from the historical calendar, with eligible frozen observations taking
+precedence. The manifest names the source and event IDs. An unresolved purse leaves event and
+season points blank while keeping supported start probabilities.
+
+To reproduce locally, use the offline `predict` command in the README with your frozen selection
+and explicit calendar. Inspect `draft_evidence` for selected snapshot hashes, access coverage,
+purse fallback counts and unresolved events. Register `event-base-v1` with the same spec under a
+different run ID to compare start and points coverage on matching rows. Where complete outcomes
+exist, use `weekly_choice.compare_participation` on the covered rows with the same conditional
+payouts. A prospective run reports forecast coverage while outcomes are pending.
 
 CSVs are UTF-8 with `\n` line ends and pandas' shortest round-trip floats, so identical forecasts
 give identical bytes.
@@ -1889,6 +1913,15 @@ and its opposite field has a higher start probability than a week with one event
   pulled toward the population, a long one is believed, and a player without history gets 0,
   the population's choice. With the test fixture, one start in one week moves a player's effect
   to 0.40, while 11 starts in 12 weeks give 1.31.
+
+Registered fits use each prior season's preseason cohort at audited events whose fields closed
+before the decision date. A dated week with an incomplete field is omitted so absence can label
+no start. A player-week with two starts is omitted in full. Historical access status is unknown.
+Forecasts map frozen fields and routes through the player crosswalk, which includes canonical
+PGA Tour IDs resolved from the draft form. Ambiguous IDs and conflicts between a listing and an
+exclusion stay unknown. General availability notices are informational.
+Documented event exclusions zero the corresponding choice. The weekly fit groups opposite-field
+events with regular events and shares conditional earnings with `event-base-v1`.
 
 The fit is the posterior mode (MAP) under the priors below: Newton's method with step halving on
 the log posterior, which is concave. A week holds one player, so the player block of the Hessian

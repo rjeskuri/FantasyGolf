@@ -66,6 +66,7 @@ from __future__ import annotations  # noqa: I001
 import hashlib
 import json
 import re
+import shutil
 from pathlib import Path
 
 import duckdb
@@ -74,6 +75,7 @@ import pytest
 
 from fantasygolf import research
 from fantasygolf.cli import main
+from fantasygolf.sources.snapshots import capture, freeze_selection, load_records, select_as_of
 from test_research_inputs import write_csv, write_overrides, write_workbook
 
 URL = "https://example.test"
@@ -158,6 +160,22 @@ BUDGET_2027 = 9_000_000.0 + 25_000_000.0 * 0.6 + 20_000_000.0 * 0.75
 SCOPE_2026 = [
     {"event_id": "R2026001", "start_date": "2026-01-15", "purse": 8_000_000.0, "weight": 1.0}
 ]
+
+DRAFT_STARTED = "R2027002"
+DRAFT_PUBLISHED = "R2027001"
+DRAFT_MATCHING = "R2027013"
+DRAFT_CLASS_MEAN = "R2027015"
+DRAFT_UNPRICED = "R2027014"  # major, with no earlier major purse in the fixture
+DRAFT_EVENTS = (DRAFT_PUBLISHED, DRAFT_MATCHING, DRAFT_CLASS_MEAN)
+DRAFT_HISTORICAL_MATCH = "R2026013"
+DRAFT_HISTORICAL_PURSE = 3_000_000
+DRAFT_PUBLISHED_PURSE = 11_700_000
+DRAFT_EXCLUDED, DRAFT_UNKNOWN = pid(1, 3), pid(2, 1)
+DRAFT_EARLY = "2027-01-12T17:00:00Z"
+DRAFT_UTC = "2027-01-17T17:00:00Z"
+DRAFT_LATE = "2027-01-29T17:00:00Z"
+EVENT_FORECASTS = "event_forecasts.csv"
+WEEKLY_CHOICES = "weekly_choices.csv"
 
 
 # ---------------------------------------------------------------- builders
@@ -313,7 +331,401 @@ def work(tmp_path, monkeypatch):
     return directory
 
 
+def draft_snapshot(root, key, value, *, retrieved=DRAFT_EARLY, published=None, verified=False):
+    """Append a fictional access-store observation using the normalized collector schema."""
+    url = f"{URL}/draft/{key}"
+    is_notice = key.startswith("availability/")
+    body = {**value, "kind": "withdrawal", "effective_from": published} if is_notice else value
+    return capture(
+        root,
+        {
+            "key": key,
+            "source_url": url,
+            "request": {"method": "GET", "url": url},
+            "response": {"status": 200, "body": body},
+            "value": value,
+            "state": "absent" if value is None else "observed",
+            "published_at": published,
+            "publication_verified": verified,
+            "retrieved_at": retrieved,
+            "effective_from": published if is_notice else None,
+            "effective_to": None,
+            "parser_version": "access/2" if is_notice or key.endswith("/routes") else "access/1",
+        },
+    )
+
+
+def draft_routes(excluded):
+    return {
+        "routes": [],
+        "exclusions": [
+            {
+                "rule": "Fictional invitation restriction",
+                "players": [excluded.removeprefix("pgatour:")],
+            }
+        ],
+    }
+
+
+def build_draft_run(directory: Path, *, include_unpriced=False, excluded=DRAFT_EXCLUDED) -> Path:
+    """A January decision using only fictional inputs and real snapshot-store files."""
+    inputs = build_inputs(directory / "inputs", seasons=(2024, 2025, 2026))
+    history = inputs / "raw" / "analytics-schedules" / "2026.json"
+    schedule = json.loads(history.read_text(encoding="utf-8"))
+    schedule["data"].append(
+        schedule_entry(
+            DRAFT_HISTORICAL_MATCH,
+            "Synthetic Bay Open",
+            2026,
+            "Mar 5 - 8",
+            DRAFT_HISTORICAL_PURSE,
+            "500 pts",
+        )
+    )
+    write_json(history, schedule)
+    paid = [(pid(3, 3), "1", 2_000_000), (pid(14, 1), "2", 1_000_000)]
+    with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            "INSERT INTO pga_archive.tournament_results VALUES (2026, ?, ?, ?, ?, ?, ?)",
+            [(DRAFT_HISTORICAL_MATCH, NAME[p], pos, p, money, OK) for p, pos, money in paid],
+        )
+
+    archive = directory / "evidence"
+    draft_snapshot(archive, f"{DRAFT_PUBLISHED}/purse", DRAFT_PUBLISHED_PURSE, retrieved=DRAFT_UTC)
+    draft_snapshot(archive, f"{DRAFT_MATCHING}/purse", None)
+    draft_snapshot(archive, "R2026001/purse", PURSE[2026])
+    draft_snapshot(archive, f"{DRAFT_HISTORICAL_MATCH}/purse", DRAFT_HISTORICAL_PURSE)
+    draft_snapshot(archive, f"{DRAFT_PUBLISHED}/routes", draft_routes(excluded))
+    draft_snapshot(archive, f"{DRAFT_CLASS_MEAN}/routes", draft_routes(excluded))
+    draft_snapshot(archive, f"{DRAFT_PUBLISHED}/field", {"listed": ["90303"], "alternates": []})
+    selection = freeze_selection(archive, DRAFT_UTC, select_as_of(load_records(archive), DRAFT_UTC))
+
+    # The asserted scope comes from this calendar even if the input root has a later schedule.
+    calendar = [
+        (DRAFT_STARTED, "2027-01-14", 1.0),
+        (DRAFT_PUBLISHED, "2027-01-21", 1.0),
+        (DRAFT_MATCHING, "2027-01-21", 1.0),
+        (DRAFT_CLASS_MEAN, "2027-01-28", 1.0),
+    ]
+    if include_unpriced:
+        calendar.append((DRAFT_UNPRICED, "2027-04-08", 0.75))
+    return write_spec(
+        directory,
+        cutoff=DRAFT_CUTOFF,
+        target_season=2027,
+        method="weekly-choice-v1",
+        draft_evidence=selection.relative_to(directory).as_posix(),
+        scope={"events": [dict(event_id=e, start_date=d, weight=w) for e, d, w in calendar]},
+    )
+
+
 # ---------------------------------------------------------------- tests
+
+
+def test_predict_uses_frozen_weekly_choices(tmp_path):
+    directory = tmp_path / "draft"
+    spec = build_draft_run(directory)
+    out = tmp_path / "out"
+    sources = {name: tree(directory / name) for name in ("inputs", "evidence")}
+
+    assert predict(spec, out) == 0, "an explicit January draft with frozen evidence must run"
+
+    run_dir = out / RUN_ID
+    manifest = manifest_of(out)
+    assert (manifest["method"], manifest["season"]) == ("weekly-choice-v1", 2027)
+    assert pd.Timestamp(manifest["cutoff"]) == pd.Timestamp(DRAFT_CUTOFF)
+    assert set(manifest["hashes"]) >= HASHES
+    assert all(SHA256.fullmatch(manifest["hashes"][name]) for name in HASHES)
+    for name in (*OUTPUTS, EVENT_FORECASTS, WEEKLY_CHOICES):
+        assert manifest["outputs"][name] == sha256(run_dir / name)
+
+    events = pd.read_csv(run_dir / EVENT_FORECASTS).set_index(["player_id", "event_id"])
+    players = pd.read_csv(run_dir / "forecasts.csv").set_index("player_id")
+    assert events.index.is_unique and players.index.is_unique
+    assert set(players.index) == set(NAME)
+    assert set(events.index) == {(player, event) for player in NAME for event in DRAFT_EVENTS}
+    assert events.loc[(DRAFT_UNKNOWN, DRAFT_PUBLISHED), "expected_points"] > 0
+    assert events.loc[(DRAFT_EXCLUDED, DRAFT_PUBLISHED), "expected_points"] == 0
+    assert events.loc[(DRAFT_EXCLUDED, DRAFT_MATCHING), "expected_points"] > 0
+    columns = (("expected_points", "expected_points"), ("p_start", "expected_starts"))
+    for event_column, player_column in columns:
+        totals = events[event_column].groupby("player_id").sum(min_count=1)
+        pd.testing.assert_series_equal(
+            totals,
+            players[player_column].sort_index(),
+            check_names=False,
+            check_exact=False,
+        )
+
+    # Match the benchmark's conditional payout at the same events and prices.
+    prices = {
+        DRAFT_PUBLISHED: DRAFT_PUBLISHED_PURSE,
+        DRAFT_MATCHING: DRAFT_HISTORICAL_PURSE,
+        DRAFT_CLASS_MEAN: (PURSE[2026] + DRAFT_HISTORICAL_PURSE) / 2,
+    }
+    benchmark = write_spec(
+        directory,
+        "benchmark.json",
+        run_id="benchmark",
+        method="event-base-v1",
+        cutoff=DRAFT_CUTOFF,
+        target_season=2027,
+        scope={
+            "events": [
+                {**event, "purse": prices[event["event_id"]]}
+                for event in json.loads(spec.read_text(encoding="utf-8"))["scope"]["events"]
+                if event["event_id"] in prices
+            ]
+        },
+    )
+    assert predict(benchmark, out) == 0
+    base = pd.read_csv(out / "benchmark" / EVENT_FORECASTS).set_index(["player_id", "event_id"])
+    pair = (DRAFT_UNKNOWN, DRAFT_PUBLISHED)
+    assert 0 < base.loc[pair, "p_start"] < 1
+    assert events.loc[pair, "expected_points"] / events.loc[pair, "p_start"] == pytest.approx(
+        base.loc[pair, "expected_points"] / base.loc[pair, "p_start"],
+    )
+
+    original = tree(run_dir)
+    assert research.run(spec, out, offline=True) == manifest
+    other_out = tmp_path / "replay"
+    replayed = research.run(spec, other_out, offline=True)
+    assert replayed["hashes"] == manifest["hashes"]
+    assert replayed["outputs"] == manifest["outputs"]
+    assert tree(other_out / RUN_ID) == original
+    assert tree(run_dir) == original
+    assert {name: tree(directory / name) for name in sources} == sources
+
+    changed = json.loads(spec.read_text(encoding="utf-8"))
+    changed["seed"] += 1
+    changed_spec = directory / "other-seed.json"
+    write_json(changed_spec, changed)
+    assert predict(changed_spec, out) != 0
+    assert tree(run_dir) == original
+
+    # A replay has to verify the recorded digest of the event CSV too.
+    manifest["outputs"][EVENT_FORECASTS] = "0" * 64
+    write_json(other_out / RUN_ID / "manifest.json", manifest)
+    altered = tree(other_out / RUN_ID)
+    assert predict(spec, other_out) != 0
+    assert tree(other_out / RUN_ID) == altered
+
+
+def test_draft_purse_fallback_ignores_later_publication(tmp_path):
+    spec = build_draft_run(tmp_path / "draft", include_unpriced=True)
+    archive = spec.parent / "evidence"
+    later_publications = zip(
+        (*DRAFT_EVENTS, DRAFT_UNPRICED),
+        range(25_000_000, 29_000_000, 1_000_000),
+        strict=True,
+    )
+    for event, purse in later_publications:
+        # One second after the deadline, expressed in Pacific time.
+        draft_snapshot(archive, f"{event}/purse", purse, retrieved="2027-01-17T09:00:01-08:00")
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0, "unresolved purses must be surfaced in the registration"
+
+    scope = manifest_of(out)["scope"]
+    events = {row["event_id"]: row for row in scope["events"]}
+    expected = {
+        DRAFT_PUBLISHED: (DRAFT_PUBLISHED_PURSE, "published", {DRAFT_PUBLISHED}),
+        DRAFT_MATCHING: (DRAFT_HISTORICAL_PURSE, "prior_event", {DRAFT_HISTORICAL_MATCH}),
+        DRAFT_CLASS_MEAN: (
+            (PURSE[2026] + DRAFT_HISTORICAL_PURSE) / 2,
+            "prior_class_mean",
+            {"R2026001", DRAFT_HISTORICAL_MATCH},
+        ),
+        DRAFT_UNPRICED: (None, "unavailable", set()),
+    }
+    assert set(events) == set(expected)
+    for event, (purse, source, basis) in expected.items():
+        row = events[event]
+        assert row["purse_source"] == source, event
+        assert row["purse"] == purse, event
+        assert set(filter(None, row["purse_basis"].split(","))) == basis, event
+
+    forecasts = pd.read_csv(out / RUN_ID / EVENT_FORECASTS)
+    missing = forecasts.loc[forecasts["event_id"].eq(DRAFT_UNPRICED)].set_index("player_id")
+    assert missing.loc[DRAFT_UNKNOWN, "p_start"] > 0
+    assert missing["expected_points"].isna().all(), "an unresolved purse became a points estimate"
+
+
+def test_draft_purse_fallback_uses_declared_event_class(tmp_path):
+    spec = build_draft_run(tmp_path / "draft")
+    schedules = spec.parent / "inputs" / "raw" / "analytics-schedules"
+    history = schedules / "2026.json"
+    schedule = json.loads(history.read_text(encoding="utf-8"))
+    schedule["data"].extend(
+        [
+            schedule_entry("R2026580", "Synthetic Coast", 2026, "Feb 5 - 8", 3_200_000, "300 pts"),
+            schedule_entry(
+                "R2026581", "Synthetic Hills", 2026, "Feb 12 - 15", 4_800_000, "300 pts"
+            ),
+        ]
+    )
+    write_json(history, schedule)
+
+    event = "R2027560"
+    # The later schedule classifies the new event as regular and supplies no purse.
+    later = schedule_entry(event, "Synthetic Valley", 2027, "Feb 4 - 7", 0, "500 pts")
+    del later["purse"]
+    write_json(
+        schedules / "2027.json",
+        {"url": f"{URL}/schedule/2027", "downloaded": DRAFT_LATE, "data": [later]},
+    )
+    config = json.loads(spec.read_text(encoding="utf-8"))
+    config["scope"]["events"] = [
+        {"event_id": event, "start_date": "2027-02-04", "weight": 1.0, "event_class": "additional"}
+    ]
+    write_json(spec, config)
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0, "a frozen event can declare its decision-time class"
+
+    (row,) = manifest_of(out)["scope"]["events"]
+    assert row["event_id"] == event
+    assert row["purse_source"] == "prior_class_mean"
+    assert row["purse"] == 4_000_000
+    assert set(row["purse_basis"].split(",")) == {"R2026580", "R2026581"}
+
+
+def test_draft_exclusion_matches_override_only_candidate(tmp_path):
+    # This form name has no directory entry, and the fixture has no cross-reference table.
+    player = "pgatour:99999"
+    spec = build_draft_run(tmp_path / "draft", excluded=player)
+    write_overrides(spec.parent / "inputs", [(UNRESOLVED, player, "2027-01-01", "2027-01-31")])
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0
+
+    events = pd.read_csv(out / RUN_ID / EVENT_FORECASTS).set_index(["player_id", "event_id"])
+    assert events.loc[(player, DRAFT_MATCHING), "p_start"] > 0
+    assert events.loc[(player, DRAFT_PUBLISHED), "p_start"] == 0
+
+
+def test_draft_forecast_ignores_future_starts_and_withdrawals(tmp_path):
+    spec = build_draft_run(tmp_path / "early")
+    later = tmp_path / "later"
+    shutil.copytree(spec.parent, later)
+    archive = later / "evidence"
+    # A fresh selection would use this verified backdated correction. Replay uses the freeze.
+    draft_snapshot(
+        archive,
+        f"{DRAFT_PUBLISHED}/routes",
+        draft_routes(DRAFT_UNKNOWN),
+        retrieved=DRAFT_LATE,
+        published="2027-01-16T17:00:00Z",
+        verified=True,
+    )
+    numeric = DRAFT_UNKNOWN.removeprefix("pgatour:")
+    draft_snapshot(
+        archive,
+        f"{DRAFT_PUBLISHED}/field",
+        {"listed": [numeric], "alternates": []},
+        retrieved=DRAFT_LATE,
+    )
+    draft_snapshot(
+        archive, f"{DRAFT_PUBLISHED}/leaderboard", {"started": [numeric]}, retrieved=DRAFT_LATE
+    )
+    draft_snapshot(archive, f"{DRAFT_PUBLISHED}/purse", 90_000_000, retrieved=DRAFT_LATE)
+    draft_snapshot(
+        archive,
+        f"availability/{numeric}/withdrawal/20270116T170000000000Z",
+        {"player_id": numeric, "kind": "injury"},
+        retrieved=DRAFT_LATE,
+        published="2027-01-16T17:00:00Z",  # An unverified publication claim.
+    )
+    inputs = later / "inputs"
+    write_json(
+        inputs / "raw" / "analytics-schedules" / "2027.json",
+        {
+            "url": f"{URL}/schedule/2027",
+            "downloaded": DRAFT_LATE,
+            "data": [
+                schedule_entry(
+                    DRAFT_PUBLISHED, "Synthetic Open", 2027, "Jan 21 - 24", 90_000_000, "500 pts"
+                ),
+                schedule_entry(
+                    "R2027077", "Unselected Exhibition", 2027, "Jan 28 - 31", 10_000_000, "500 pts"
+                ),
+            ],
+        },
+    )
+    with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            "INSERT INTO pga_archive.tournament_results VALUES (2027, ?, ?, ?, ?, ?, ?)",
+            [
+                (DRAFT_PUBLISHED, NAME[p], pos, p, money, OK)
+                for p, pos, money in (
+                    (DRAFT_UNKNOWN, "1", 90_000_000),
+                    (DRAFT_EXCLUDED, "WD", 0),
+                )
+            ],
+        )
+
+    out, later_out = tmp_path / "out", tmp_path / "later-out"
+    assert predict(spec, out) == 0
+    assert predict(later / spec.name, later_out) == 0
+    before, after = manifest_of(out), manifest_of(later_out)
+    assert before["comparison_key"] == after["comparison_key"]
+    for name in (*OUTPUTS, EVENT_FORECASTS, WEEKLY_CHOICES):
+        assert before["outputs"][name] == after["outputs"][name]
+        assert (out / RUN_ID / name).read_bytes() == (later_out / RUN_ID / name).read_bytes(), name
+
+
+def test_draft_evidence_identity_and_scope_are_checked(tmp_path):
+    spec = build_draft_run(tmp_path / "draft")
+    out = tmp_path / "out"
+    configuration = json.loads(spec.read_text(encoding="utf-8"))
+    selection = spec.parent / configuration["draft_evidence"]
+    selected = json.loads(selection.read_text(encoding="utf-8"))
+
+    assert predict(spec, out) == 0, "matching decision instants may use different offsets"
+
+    original = tree(out / RUN_ID)
+    registered = manifest_of(out)
+    evidence = registered["draft_evidence"]
+    assert evidence["selection_sha256"] == sha256(selection)
+    assert set(evidence["snapshot_hashes"]) == {row["hash"] for row in selected["selected"]}
+    scope = registered["scope"]
+    assert {row["event_id"] for row in scope["events"]} == set(DRAFT_EVENTS)
+    assert any(
+        row["event_id"] == DRAFT_STARTED and row["disposition"] == "already_started"
+        for row in scope["dispositions"]
+    )
+
+    # Supply the same freeze to a decision one second later on the same calendar date.
+    mismatch = spec.parent / "mismatch.json"
+    write_json(mismatch, {**configuration, "run_id": "mismatch", "cutoff": "2027-01-17T17:00:01Z"})
+    assert predict(mismatch, out) != 0
+    assert not (out / "mismatch").exists()
+
+    # Replace the reference's contents with a different valid selection for the same instant.
+    archive = selection.parent.parent
+    new_hash = draft_snapshot(archive, f"{DRAFT_MATCHING}/purse", 8_300_000, retrieved=DRAFT_UTC)
+    revised = select_as_of(load_records(archive), DRAFT_UTC).to_dict("records")
+    write_json(selection, {**selected, "selected": revised})
+    assert predict(spec, out) != 0, "a changed selection reused the registered run identity"
+    assert tree(out / RUN_ID) == original
+
+    replacement = spec.parent / "new-id.json"
+    write_json(replacement, {**configuration, "run_id": "new-id"})
+    assert predict(replacement, out) == 0, "the changed snapshot is valid under a new run id"
+    updated = manifest_of(out, "new-id")
+    assert updated["hashes"]["inputs"] != registered["hashes"]["inputs"]
+    assert updated["comparison_key"] != registered["comparison_key"]
+    assert updated["outputs"][EVENT_FORECASTS] != registered["outputs"][EVENT_FORECASTS]
+    assert updated["draft_evidence"]["selection_sha256"] == sha256(selection)
+
+    # Change an actual record's bytes without changing the selection or the record's file name.
+    record = archive / "records" / new_hash[:2] / f"{new_hash}.json"
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    write_json(record, {**payload, "value": 8_500_000})
+    updated_files = tree(out / "new-id")
+    assert predict(replacement, out) != 0, "replay trusted the claimed hash of a changed snapshot"
+    assert tree(out / "new-id") == updated_files
+    assert tree(out / RUN_ID) == original
 
 
 def test_predict_fixture_writes_twenty_group_choices(work, tmp_path):
