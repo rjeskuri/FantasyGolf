@@ -218,9 +218,24 @@ ranking page.
 | `membership` | `/players/priority-rankings` | `priorityRankings` | `tourCode`, `year`, `throughText`, ordered `categories[].players[].playerId` |
 | `purse` | `/schedule/{season}` | `schedule` | `tournaments[].purse`: `"$0"` until announced, which is `absent`, never 0 |
 
-Qualification routes and hard exclusions have no page to parse: they are documented by hand as
-recorded responses (`replay`) naming the rule and its source URL. A routes source configured with
-`"replay": []` reports `missing` until an official publication is recorded.
+Record qualification routes and hard exclusions by hand from edition-specific public publications.
+Use the actual document URL. Capture the published rule with `players` when their IDs are known,
+or with `players: []` when the rule is published and the qualifying players are still unknown.
+Use `membership` only for a route that applies to the entire selected tour ranking. Record an
+exclusion only for players explicitly ineligible for that event. For example, a recorded body is
+`{"routes": [{"rule": "Coastal Amateur champion exemption", "players": ["99101"]}], "exclusions": []}`.
+
+Record public injury absences, withdrawals and returns as `availability` sources with a source
+name, the notice URL and a `replay` list. Add one response per observation with a body such as
+`{"player_id": "99101", "kind": "return", "effective_from": "2027-01-12T15:00:00Z"}`.
+Use the actual retrieval timestamp in `retrieved_at` and the source's publication timestamp in
+`published_at` when known. Set `publication_verified` only with independent corroboration of that
+timestamp. Keep public playing status, player ID and effective time. Omit medical details, contact
+information, page HTML and unrelated metadata from the local inputs.
+
+Use `"replay": []` for an unchecked or unrecorded source. For a checked page that is inaccessible
+or supplies no edition-specific fact, record its actual retrieval timestamp and HTTP status with
+`body: null`. Coverage then shows `not_found` for a 404 and `unavailable` for other such checks.
 
 **Politeness.** One request at a time, at least 2 s apart, each URL fetched once per run (the 36
 purse sources share one schedule page), up to 3 tries with 2 and 4 s backoff on 429 and 5xx, and
@@ -257,13 +272,19 @@ file's `downloaded` as `retrieved_at` (else its mtime); never the event date.
 
 ### Refresh procedure
 
+Copy the tracked draft manifest into `data/evidence/inputs/draft.json` (ignored). Keep the live
+field, purse and ranking entries. Fill in the routes' `replay` lists and add availability sources
+with the public observations above. If the configured route URL differs from the publication,
+add a source with the publication's actual URL and retain the configured source's disposition.
+Keep source names, event or tour identifiers and URLs stable when adding versions of a source.
+
 ```sh
 # Local captures, labelled at each season's draft cutoff (all retrospective: captured in 2026).
 uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/local_captures.json \
     --decision-at 2026-01-17T12:00:00-05:00 --output-root data/evidence   # and 2018 ... 2025
 
-# The draft refresh: the same command now and on the day, only the cutoff changes.
-uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+# Run the draft refresh now and again before the draft with the same cutoff.
+uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/draft.json \
     --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
 ```
 
@@ -273,10 +294,13 @@ each rerun captures newer evidence before it and replaces the selection and the 
 before the draft (on the morning of the day, after a late withdrawal or a newly published purse),
 always with the draft's start as the cutoff (2027-01-17T12:00:00-05:00 unless the draft time
 changes): the last run before the cutoff is the decision record. Once the cutoff has passed the
-selection is final. Rerunning it is safe (new captures are retrospective) unless a verified
-backdated publication would change it; then the run exits 1, keeps the frozen file and its
-reports, and a later cutoff is needed. To rehearse it without touching the real store, point
-`--output-root` at a scratch folder.
+selection and existing reports are final. A run with a verified backdated publication that
+changes the selection exits 1. Use a later cutoff to inspect the revised evidence.
+
+For offline replay, save a copy of the populated manifest beside it, keep all source identities,
+and add `"replay": []` to each live entry. Existing replay lists can stay as they are. Run the
+same command with that copy and the same store. The empty lists reuse the captured records by
+key and URL. For a rehearsal, use a scratch copy of the store instead of the decision store.
 
 ### First run (2026-12-11)
 
@@ -288,6 +312,13 @@ access report at that cutoff holds 42,972 rows from the archived 2018 to 2026 fi
 sources are `retrospective`. Not acquired: any event's qualification criteria or exclusions,
 and any field version from before an event (no pre-decision archive such as the Wayback Machine
 was searched).
+
+### Draft refresh (2026-12-21)
+
+The initial pass against the 109 configured entries (08:56–08:57 UTC) found 31 published purses
+and 5 still unknown. All 36 fields and the 2027 priority ranking were `absent`. All 36 route
+entries started `missing`, pending review of their public sources. The ignored local manifest and
+coverage report hold the subsequent qualification and availability checks.
 
 ## Fixtures
 

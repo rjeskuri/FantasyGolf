@@ -106,28 +106,28 @@ python -m fantasygolf.sources.access refresh --manifest SOURCES.json \
 `main(argv) -> int` runs it in process. `CUTOFF` is ISO 8601 with a UTC offset; a naive time or a
 bare date exits 2 before anything is written, and a future cutoff is allowed. A malformed
 manifest exits 2 before any capture. Missing, 404, failed and conflicting sources are coverage
-dispositions and still exit 0. The only other failure is a passed cutoff whose frozen selection
-the store no longer reproduces (exit 1, the frozen file and its reports untouched).
+dispositions and still exit 0. A passed cutoff whose frozen selection the store no longer
+reproduces exits 1 and preserves the frozen file and reports.
 
 ### Manifest
 
 `{"sources": [...]}`; other top-level keys are ignored. Each source has a unique `source` name, a
-`kind` (`field`, `leaderboard`, `membership`, `routes`, `purse`), a `url`, `event` (every kind but
-membership) or `tour` (membership, with an optional integer `year`), and optionally `replay`: the
-recorded responses, each `{retrieved_at, status (default 200), body | file, published_at,
-publication_verified}`, `file` relative to the manifest. A source with `replay` never touches the
-network, whatever the cutoff; `"replay": []` is configured with no recorded response; a source
-without `replay` is fetched live and retrieved now (`docs/data-source.md`). Routes always need
-`replay`. Two sources with the same key and URL are refused.
+`kind` (`field`, `leaderboard`, `membership`, `routes`, `purse`, `availability`) and a `url`.
+Membership takes `tour` and an optional integer `year`. Field, leaderboard, routes and purse
+take `event`. `replay` holds recorded responses of the form
+`{retrieved_at, status (default 200), body | file, published_at, publication_verified}` with
+`file` relative to the manifest. An entry with `replay` works offline. An empty list adds no
+captures and reuses the source's existing records. An entry without `replay` fetches live.
+Routes and availability always need `replay`. Duplicate source keys and URLs are refused.
 
 ### Records
 
 One evidence key per event and kind, whichever source reports it: `<event>/<kind>`, and
-`tour:<tour>/membership`. Sources for one key that disagree make it `unresolved`. Each recorded
-response becomes one snapshot with `source_url` the source's `url`, `request` `{method: GET,
-url}`, `response` `{status, body}` (plus `error` for a live failure), the response's own
-`retrieved_at`, `published_at` and `publication_verified`, no effective dates, and
-`parser_version` `access/1`.
+`tour:<tour>/membership` for the ranking. Sources for one key that disagree make it `unresolved`.
+Each recorded response becomes one snapshot with `source_url` the source's `url`, `request`
+`{method: GET, url}`, `response` `{status, body}` (plus `error` for a live failure) and the
+response's own `retrieved_at`, `published_at` and `publication_verified`. Routes and availability
+store normalized response bodies and use `parser_version` `access/2`. Other sources use `access/1`.
 
 | kind | `value` when observed | `absent` when |
 |---|---|---|
@@ -136,32 +136,51 @@ url}`, `response` `{status, body}` (plus `error` for a live failure), the respon
 | `membership` | `{year, categories: [{name, players}]}` in ranking order | another tour or `year`, or no players |
 | `routes` | `{routes: [{rule, players} or {rule, membership}], exclusions: [{rule, players}]}` | never |
 | `purse` | whole dollars (`"$20,000,000"` is 20000000) | null, `"$0"`, no digits, or the event is not on the schedule |
+| `availability` | `{player_id, kind}` with `kind` either `injury` or `return` | never |
 
 A start needs a round-one score (45 to 120), a finishing position (`"T12"`, `"3"`), `"CUT"` or
 `"MC"`; `"WD"` without a round-one score is no start. Player ids are strings, numeric ones padded
-to five digits. A non-2xx status, an empty body or a body of the wrong shape is `unavailable`:
-a failed retrieval, never a value. Bodies are the page's kept queries (`{"queries": [...]}`),
-the bare data, or a cache file `{"url", "downloaded", "data"}` of the earlier collectors.
+to five digits. A non-2xx status, an empty body or a body of the wrong shape is `unavailable`.
+A qualification response needs at least one documented rule. A route with `players: []`
+preserves the published criteria without creating an access row. Bodies are the page's kept
+queries (`{"queries": [...]}`), the bare data, or an earlier collector's cache envelope
+`{"url", "downloaded", "data"}`.
+
+### Availability notices and replay
+
+Each valid response has one PGA TOUR `player_id`, `kind` (`injury`, `withdrawal` or `return`),
+and an offset-aware `effective_from`. Its key is `availability/<player>/<reported kind>/<effective UTC>`.
+This keeps repeated absences and returns independently selectable and groups repeated versions
+of the same dated status. The response retains those three fields only. The snapshot records
+`effective_from` and the selected value maps both `injury` and `withdrawal` to the replay kind
+`injury`. Invalid notices carry no body or fact.
+
+For downstream replay, read each `observed` availability row from the frozen selection. Take
+`player_id` and `kind` from its `value`. Join `hash` to `load_records(root)` and use the record's
+`retrieved_at` for `revealed_at` when availability is `captured` or `published_at` when it is
+`reconstructed`. The hash retains the source URL and provenance. Use each decision's own
+selection, since the selected version may differ across cutoffs. The effective date describes
+when the status applies.
 
 ### Selection and freezing
 
 Every refresh selects over the whole store with `select_as_of` and freezes only the keys
 knowable at the cutoff (`unobserved` rows are left out), through `freeze_provisional_selection`.
-Captures made after the cutoff therefore never change its frozen selection, whichever manifest
-made them, and rerunning a cutoff that has passed reproduces it.
+Late captures enter the selection only through verified pre-cutoff publication. Cutoffs that
+represent the same instant share a manifest, even with different UTC offsets.
 
 While the cutoff is still ahead of the wall clock at the run, its selection is provisional: a
 run whose selection differs (a live capture ahead of a future cutoff, a late withdrawal, a newly
 published purse) replaces the manifest and the cutoff's coverage and access reports, and exits
 0. So the draft refresh runs now and again as often as needed before the cutoff; the last run
 before it is the decision record. Once the cutoff has passed, evidence that would change the
-selection (a verified backdated publication) is refused: the run exits 1, the manifest and the
-reports stay as they were, and the decision needs a new cutoff. Snapshot records are never
-replaced either way.
+selection (a verified backdated publication) is refused. The run exits 1 and the revised evidence
+can be inspected at a later cutoff. When the selection is still the same, a rerun leaves any
+existing reports intact and can fill in a missing one. Snapshot records remain append-only.
 
 ### Coverage (`coverage/<cutoff UTC>.csv`)
 
-One row per manifest source for the cutoff, rewritten by each run at that cutoff, with
+One row per manifest source for the cutoff, updated on provisional runs, with
 `decision_at, source, event, tour, kind, disposition, key, url, versions` (the source's records
 in the store) and, for the selected record, `retrieved_at, published_at, availability,
 http_status`. The disposition is the first that applies:
@@ -172,7 +191,10 @@ http_status`. The disposition is the first that applies:
 4. `conflict`: the key is `unresolved` because sources disagree.
 5. `observed` (also through a verified earlier publication) or `absent`.
 
-The source's own record is chosen by the store's precedence applied to that source alone.
+The source's own record is chosen by the store's precedence applied to that source alone. For
+availability, `versions` counts all its notices and failed captures. The row shows the most
+recent knowable notice, or the most recent knowable failed capture if it has no usable notice.
+The frozen manifest holds all selected notice keys.
 
 ### Access (`access/<cutoff UTC>.csv`)
 
