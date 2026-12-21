@@ -12,7 +12,8 @@ This module imports no local analytics code beyond the snapshot store.
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -27,7 +28,7 @@ USABLE_REPORT_NAME = "international_usable_rounds.json"
 # Every link, whatever its date: the coverage report's view of the evidence, never a decision's.
 ALL_EVIDENCE = "9999-12-31T23:59:59+00:00"
 ROUND_FIELDS = ("player_id", "player_name", "round", "date", "score")
-# A round lacking one of these is not an observation; lacking another only leaves a cell empty.
+# Fields required for a round to appear in the normalized frame.
 REQUIRED = ("player_id", "round", "score")
 COLUMNS = [
     "player_id",
@@ -155,28 +156,17 @@ def normalize_rounds(
     of one event share an `event_id`, and their rounds merge into one row when both resolve to
     the same canonical player. The result does not depend on input order.
     """
-    ours = [record for record in records if str(record["key"]).startswith(KEY_PREFIX)]
-    documents = _observed_documents(ours, decision_at)
-    rows, _ = _merge_rounds(documents, _resolve_links(identity_links, decision_at))
-    return _round_frame(rows.values())
+    linked = _resolve_links(identity_links, decision_at)
+    rows, _, _ = _cutoff_rounds(records, linked, decision_at)
+    return _round_frame(rows)
 
 
 def usable_rounds(
     records: list[dict], identity_links: list[dict], decision_at: str
 ) -> tuple[pd.DataFrame, dict[str, dict[str, int]]]:
     """Linked, dated transfer observations and coverage by publishing circuit at the cutoff."""
-    ours = [record for record in records if str(record["key"]).startswith(KEY_PREFIX)]
     linked = _resolve_links(identity_links, decision_at)
-    documents = _observed_documents(ours, decision_at)
-    rows, conflicts = _merge_rounds(documents, linked)
-    publications = documents
-    if len({(r["key"], r["source_url"]) for r in ours}) > len({r["key"] for r in ours}):
-        # Retain each latest publication for diagnostics, even if pages for a single circuit
-        # event disagree and the snapshot selector withholds their results from normalization.
-        publications = _observed_documents(
-            [{**r, "key": json.dumps((r["key"], r["source_url"]))} for r in ours], decision_at
-        )
-        _, conflicts = _merge_rounds(publications, linked)
+    rows, conflicts, publications = _cutoff_rounds(records, linked, decision_at)
 
     coverage = {
         circuit: dict.fromkeys(
@@ -197,16 +187,16 @@ def usable_rounds(
         counts = coverage[circuit]
         for entry in document["value"]["rounds"]:
             counts["acquired_rows"] += 1
-            counts["unknown_dates"] += _blank(entry["date"])
+            counts["unknown_dates"] += _played_date(entry["date"]) is None
             counts["unresolved_links"] += (circuit, entry["player_id"]) not in linked
     for circuits in conflicts.values():
         for circuit in circuits:
             coverage[circuit]["conflicting_results"] += 1
 
-    frame = _round_frame([row for key, row in rows.items() if key not in conflicts])
+    frame = _round_frame(rows)
     cutoff_day = pd.Timestamp(datetime.fromisoformat(decision_at).astimezone(UTC).date())
     usable = frame.loc[frame["resolved"].eq(True) & frame["round_date"].le(cutoff_day)].copy()
-    publishers = {document["hash"]: document["value"]["circuit"] for document in documents}
+    publishers = {document["hash"]: document["value"]["circuit"] for document in publications}
     circuit_counts = usable.groupby("player_id")["circuits"].nunique()
     shared = {circuit: set() for circuit in coverage}
     for row in usable.itertuples(index=False):
@@ -216,11 +206,37 @@ def usable_rounds(
                 shared[circuit].add(row.player_id)
     for circuit, players in shared.items():
         coverage[circuit]["shared_players"] = len(players)
-    return usable.assign(state="observed", cohort=None, course=None), coverage
+    return usable.assign(
+        circuit=usable["circuits"].str.join("+"), state="observed", cohort=None, course=None
+    ), coverage
 
 
-def _observed_documents(records: list[dict], decision_at: str) -> list[dict]:
+def _cutoff_rounds(records: list[dict], linked: dict, decision_at: str) -> tuple[list, dict, list]:
+    ours = [record for record in records if str(record["key"]).startswith(KEY_PREFIX)]
+    documents = _observed_documents(ours, decision_at)
+    publications = documents
+    if len({(r["key"], r["source_url"]) for r in ours}) > len({r["key"] for r in ours}):
+        # Keep every latest observed publication, but admit rows only for keys where the
+        # snapshot selector found agreement across sources.
+        publications = _observed_documents(ours, decision_at, per_url=True)
+        admitted = {document["key"] for document in documents}
+        documents = [document for document in publications if document["key"] in admitted]
+
+    # Use the same event identity for admitted rows and conflicts. A withheld publication can
+    # carry the only declaration linking its event to a co-sanctioning circuit.
+    events = _events([document["value"] for document in publications])
+    rows, conflicts = _merge_rounds(documents, linked, events)
+    if len(publications) > len(documents):
+        _, conflicts = _merge_rounds(publications, linked, events)
+    return [row for key, row in rows.items() if key not in conflicts], conflicts, publications
+
+
+def _observed_documents(
+    records: list[dict], decision_at: str, *, per_url: bool = False
+) -> list[dict]:
     by_hash = {record["hash"]: record for record in records}
+    if per_url:
+        records = [{**r, "key": json.dumps((r["key"], r["source_url"]))} for r in records]
     selected = select_as_of(records, decision_at)
     return [
         by_hash[digest]
@@ -229,20 +245,22 @@ def _observed_documents(records: list[dict], decision_at: str) -> list[dict]:
     ]
 
 
-def _merge_rounds(documents: list[dict], linked: dict) -> tuple[dict, dict]:
-    events = _events([document["value"] for document in documents])
+def _merge_rounds(documents: list[dict], linked: dict, events: dict) -> tuple[dict, dict]:
     groups: dict[tuple, list[tuple[dict, dict]]] = {}
     for document in documents:
         value = document["value"]
         circuit = value["circuit"]
         event_id = events[(circuit, value["event"]["id"])][0]
         for entry in value["rounds"]:
-            if any(_blank(entry[name]) for name in REQUIRED):
+            number = _positive_integer(entry["round"])
+            score = _positive_integer(entry["score"])
+            if _blank(entry["player_id"]) or number is None or score is None:
                 continue
             player_id = linked.get((circuit, entry["player_id"]))
             # Unlinked rounds keep their circuit-local identity: never merged by name.
             who = (player_id,) if player_id else (None, circuit, entry["player_id"])
-            groups.setdefault((who, event_id, int(entry["round"])), []).append((document, entry))
+            evidence = {**entry, "date": _played_date(entry["date"]), "score": score}
+            groups.setdefault((who, event_id, number), []).append((document, evidence))
     rows, conflicts = {}, {}
     for key, members in groups.items():
         who, event_id, number = key
@@ -260,14 +278,14 @@ def _round_frame(rows) -> pd.DataFrame:
         key=lambda r: (r["event_id"], r["round"], r["player_id"] or "", r["source_player_ids"]),
     )
     frame = pd.DataFrame(ordered, columns=COLUMNS)
-    frame["round_date"] = pd.to_datetime(frame["round_date"])
+    frame["round_date"] = pd.array(frame["round_date"], dtype="datetime64[s]")
     return frame
 
 
 def _row(player_id, event_id: str, number: int, members: list, events: dict) -> dict | None:
     """The observation for one group, or None when its sources disagree on the score or date."""
-    scores = {int(entry["score"]) for _, entry in members}
-    dates = {entry["date"] for _, entry in members if not _blank(entry["date"])}
+    scores = {entry["score"] for _, entry in members}
+    dates = {entry["date"] for _, entry in members if entry["date"] is not None}
     if len(scores) > 1 or len(dates) > 1:
         return None
     names = {entry["player_name"] for _, entry in members if not _blank(entry["player_name"])}
@@ -426,16 +444,23 @@ def _record(source: dict, body: dict, value: dict) -> dict:
 
 
 def _incomplete(source_id: str, value: dict) -> list[dict]:
-    """One entry per missing field of each round, saying what happens to that round."""
+    """One disposition per missing or invalid field of an acquired round."""
     entries = []
     for entry in value["rounds"]:
         for name in ROUND_FIELDS:
-            if not _blank(entry[name]):
-                continue
-            if name in REQUIRED:
-                disposition = f"round excluded: no {name} published, so it is not an observation"
+            if _blank(entry[name]):
+                if name in REQUIRED:
+                    disposition = (
+                        f"round excluded: no {name} published, so it is not an observation"
+                    )
+                else:
+                    disposition = f"round kept with an empty {name}"
+            elif name in ("round", "score") and _positive_integer(entry[name]) is None:
+                disposition = f"round excluded: invalid {name}, expected a positive integer"
+            elif name == "date" and _played_date(entry[name]) is None:
+                disposition = "round kept with an unknown date: expected a valid YYYY-MM-DD date"
             else:
-                disposition = f"round kept with an empty {name}"
+                continue
             entries.append(
                 {
                     "source": source_id,
@@ -447,6 +472,29 @@ def _incomplete(source_id: str, value: dict) -> list[dict]:
                 }
             )
     return entries
+
+
+def _positive_integer(value) -> int | None:
+    """Parse integral JSON numbers and numeric strings that fit in an int64 column."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        return None
+    if number.is_finite() and 0 < number <= 2**63 - 1 and number == number.to_integral_value():
+        return int(number)
+    return None
+
+
+def _played_date(value) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        played = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return played if played.isoformat() == value else None
 
 
 def _text(value) -> str | None:
