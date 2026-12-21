@@ -232,8 +232,9 @@ schema below. It imports no local analytics code beyond the snapshot store.
 
 | function | does |
 |---|---|
-| `collect_international(source_manifest: Path, snapshot_root: Path, output_root: Path) -> CoverageReport` | Captures each acquired public source as one `observed` snapshot (key `international/<circuit>/<circuit event id>`, `source_url` the manifest `url`, `response` the recorded body, `value` the parsed rounds, `parser_version` `international-rounds-v1`), then writes the coverage report to `<output_root>/international_coverage.json` and returns it. The same manifest again captures the same snapshots and writes nothing new to the store. |
+| `collect_international(source_manifest: Path, snapshot_root: Path, output_root: Path, *, decision_at: str \| None = None) -> CoverageReport` | Captures each acquired public source as one `observed` snapshot (key `international/<circuit>/<circuit event id>`, `source_url` the manifest `url`, `response` the recorded body, `value` the parsed rounds, `parser_version` `international-rounds-v1`), then writes the coverage report to `<output_root>/international_coverage.json` and returns it. A cutoff also writes `international_usable_rounds.json`. The same manifest again captures the same snapshots and writes nothing new to the store. |
 | `normalize_rounds(records, identity_links, decision_at: str) -> DataFrame` | One row per (player, event, round) observation from the records available at `decision_at`, in the round schema. The result does not depend on the order of either input. |
+| `usable_rounds(records, identity_links, decision_at: str) -> tuple[DataFrame, dict]` | Returns the model-ready subset and coverage indexed by publishing circuit. Rows have `state="observed"`, nullable `cohort` and `course`, and keep the normalized provenance, including `circuits`. The transfer node `circuit` joins the sorted sanctioning circuits with `+`. |
 
 `records` is `load_records(snapshot_root)` (other keys are ignored); `identity_links` is the
 links file's `links` list.
@@ -252,15 +253,16 @@ the same columns.
 | `circuits` | the circuits sanctioning the event: two for a co-sanctioned event |
 | `event_id` | one id per real event: `<circuit>:<event id>`, joined with `+` for a co-sanctioned event (`DPWT:E2024-011+SUN:SS-24-07`) |
 | `event_name` | the event's published name |
-| `round` | round number |
-| `round_date` | the date the round was played (a timestamp; missing when unpublished) |
-| `score` | strokes; never missing |
+| `round` | positive integer round number |
+| `round_date` | the date the round was played, from a valid `YYYY-MM-DD` value, represented as a timestamp |
+| `score` | strokes as a positive integer |
 | `source_urls` | every source URL the observation came from |
 | `snapshot_hashes` | every archived snapshot it came from |
 
-Rows are ordered by event, round, player id, then circuit-local ids. A round without a player
-id, round number or score is not an observation: it is left out of the rows and listed in the
-coverage report's `incomplete_records`.
+Rows are ordered by event, round, player id, then circuit-local ids. The coverage report's
+`incomplete_records` lists missing fields and malformed dates, rounds and scores. A missing
+player ID or a missing or invalid round number or score excludes the row from normalization.
+A missing or invalid date leaves the round undated unless another publisher supplies it.
 
 ### Linkage evidence
 
@@ -269,8 +271,9 @@ through a name. Links are evidence like any snapshot and are chosen with `select
 they follow the store's precedence:
 
 - A link is available at `decision_at` when `retrieved_at <= decision_at`, or when
-  `publication_verified` and `published_at <= decision_at`; compared as instants. A link
-  retrieved after the decision does not resolve it, so the decision's rows stay as they were.
+  `publication_verified` and `published_at <= decision_at`, compared as instants. The same
+  availability rule applies to results, independently of the date played. Later retrievals can
+  enter an earlier decision only through verified publication of the exact evidence.
 - Per evidence URL the latest available link wins. Available links from different evidence that
   name different canonical ids leave the player unresolved.
 - An unresolved row stays in the frame, flagged, with no canonical id, so it cannot enter a
@@ -281,15 +284,18 @@ they follow the store's precedence:
 An observation is identified by (player, event, round): the canonical id when resolved, else
 (circuit, circuit-local id); `event_id` as above; the round number.
 
-- Co-sanctioned event ids are joined from the `co_sanctioned_with` declarations of every selected
-  document, so either circuit's page is enough to join them.
+- Co-sanctioned event ids are joined from the `co_sanctioned_with` declarations in the latest
+  available publications, so either circuit's page is enough to join them. Conflict reporting
+  and observation selection use those same event ids.
 - Rounds of one observation merge into one row holding every source URL and snapshot hash, so a
   co-sanctioned round counts once with both references kept.
 - Merging goes through identity links only. If a player is unresolved in one circuit's page of a
   co-sanctioned event, that page's round stays its own unresolved row.
 - Sources that disagree on a merged round's score or date make it no observation: it is left out.
-- Per key the store's selection picks the document: the latest available capture of a page, and
-  two pages for the same circuit event must agree or the event contributes nothing.
+- Each page contributes its latest available evidence. When pages for the same circuit event
+  agree, the observation keeps all their references. When the pages disagree, that circuit
+  event's pages are withheld and any conflicting round is also excluded from the co-sanctioned
+  event.
 
 ### Coverage report
 
@@ -299,7 +305,7 @@ An observation is identified by (player, event, round): the canonical id when re
 |---|---|
 | `acquired_sources` | `{source, circuit, url, event_id, rounds, snapshot_hash}` per acquired source |
 | `unavailable_sources` | `{source, circuit, url, disposition}` per source not acquired; a paid source and a missing recording have different dispositions |
-| `incomplete_records` | `{source, event_id, source_player_id, round, field, disposition}` per missing field of an acquired round |
+| `incomplete_records` | `{source, event_id, source_player_id, round, field, disposition}` per missing or invalid field of an acquired round |
 | `weak_overlap` | `{circuit, shared_players, players}` per acquired circuit whose linked canonical players number fewer than the manifest's `min_shared_players` |
 | `min_shared_players` | the threshold used |
 
@@ -307,6 +313,29 @@ Shared players are counted against every link in the links file, whatever its da
 that disagrees still leaves a player unlinked): the report describes the evidence as it stands,
 not a decision. A circuit with nothing acquired is an
 acquisition gap in `unavailable_sources`, never a weak-overlap entry.
+
+### Coverage at a decision cutoff
+
+The cutoff report uses only publications and links available at `decision_at`. A usable
+observation has a resolved ID, a score and an evidenced played date through the cutoff's UTC day.
+An explicit unknown date stays unknown on the source row. Another publisher's evidence can
+supply the date for the same linked observation. The transfer fit applies its own strictly earlier
+`fit_before` date.
+
+| `by_circuit` field | counted per publishing circuit |
+|---|---|
+| `acquired_rows` | rows in the latest available recording of each source, including incomplete rows |
+| `unknown_dates` | acquired rows with a missing or invalid played date |
+| `unresolved_links` | acquired rows without a resolvable canonical player at the cutoff |
+| `conflicting_results` | observation groups with incompatible scores or dates, counted once in each participating publication circuit |
+| `usable_observations` | unique model rows supported by that circuit's publications |
+| `shared_players` | distinct usable players from that circuit who have usable rounds in more than one transfer circuit group |
+
+The exclusion counts can overlap. A co-sanctioned round can appear in the coverage of both
+publishers while remaining one model row. Co-sanctioning alone creates no cross-circuit overlap.
+The cutoff report carries the manifest's weak-overlap threshold and the circuits below it. The
+model's fitted overlap status also accounts for connectivity to the anchor and any reference
+rounds included in the fit.
 
 ## Complete cohorts (`fantasygolf.sources.cohorts`)
 
@@ -466,6 +495,16 @@ a listed-but-missing round is never a zero or a precise score. `.cohorts` has on
 `players`, `base_observed`, `added_observed`, `gained_observed`, `players_gaining`,
 `mean_abs_score_change`, `mean_base_sd` and `mean_added_sd`. The audit is a local report for the
 paired evaluation; examples use synthetic ids.
+
+For international acquisition, compare the original and expanded cutoff reports first. Read a
+report's `rounds` with `pd.read_json(StringIO(json.dumps(report["rounds"])), orient="table")`.
+Combine the retained baseline with available dated, resolved reference rounds at the same cutoff,
+deduplicating any co-sanctioned observations shared with the reference by verified event and player
+IDs. Call `audit_added_inputs(base_rounds, new_rounds, fit_before=fit_day)` with only genuinely new
+round keys as `new_rounds`. Report removed and revised keys from the coverage comparison, separately
+from the additions audit. Save `.players`, `.cohorts` and the before-and-after `fit_transfer(...).circuits`
+tables locally so weak and disconnected groups remain visible. The audit compares scores and
+observation counts. International earnings never contribute league points.
 
 ## Round skill (`fantasygolf.round_skill`)
 
