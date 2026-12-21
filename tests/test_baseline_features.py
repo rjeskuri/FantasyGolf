@@ -443,6 +443,9 @@ def check(values: pd.Series, expected: dict, where: str) -> None:
         got = values[column]
         if want is None:
             assert missing(got), f"{where} {column}: {got!r} should be unknown"
+        elif pd.api.types.is_bool(want):
+            assert pd.api.types.is_bool(got), f"{where} {column}: expected a boolean, got {got!r}"
+            assert bool(got) is bool(want), f"{where} {column}: {got!r} != {want!r}"
         elif isinstance(want, str):
             assert got == want, f"{where} {column}: {got!r} != {want!r}"
         else:
