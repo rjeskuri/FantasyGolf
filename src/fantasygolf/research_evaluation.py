@@ -73,12 +73,12 @@ def evaluate(
     known = set(outcomes["season"])
     realized = outcomes.groupby(["season", "player_id"], as_index=False)["points"].sum()
     season_rows = f.loc[f["event_id"].isna() & f["season"].isin(known)]
-    seasons = season_rows.loc[season_rows["expected_points"].notna()]
+    seasons = season_rows.loc[np.isfinite(season_rows["expected_points"].astype(float))]
     seasons = seasons[[*METHOD, "season", "player_id", "expected_points", "points_lo", "points_hi"]]
     seasons = seasons.merge(realized.rename(columns={"points": "realized"}), how="left")
     seasons = seasons.astype({"realized": float}).fillna({"realized": 0.0})
     probabilities = _probabilities(f.loc[f["event_id"].notna()], outcomes, rule)
-    common_set, decisions = _decisions(seasons, groups)
+    common_set, decisions = _decisions(seasons, groups, season_rows[SCOPE].drop_duplicates())
     included = common_set.loc[common_set["included"], [*LABELS, "season", "player_id"]]
     paired = seasons.merge(included.drop_duplicates())  # payout errors on the common set only
     totals = decisions.groupby(SCOPE, as_index=False)[["points", "regret"]].sum()
@@ -98,21 +98,24 @@ def evaluate(
 def _cohort_scores(
     paired: pd.DataFrame, cohorts: pd.DataFrame, season_rows: pd.DataFrame
 ) -> pd.DataFrame:
-    """Season-point errors for overlapping preseason cohorts on the same paired candidates."""
+    """Season-point errors for declared cohorts, including those with no paired candidates."""
     block = [*LABELS, "season"]
     candidate = [*block, "player_id"]
-    expected = season_rows[[*METHOD, "season"]].drop_duplicates().groupby(block).size()
-    finite = paired.loc[np.isfinite(paired["expected_points"].astype(float))]
-    covered = finite[[*METHOD, "season", "player_id"]].drop_duplicates()
-    counts = covered.groupby(candidate).size().rename("covered").reset_index()
-    counts = counts.merge(expected.rename("expected"), on=block)
-    matched = counts.loc[counts["covered"].eq(counts["expected"]), candidate]
-    members = finite.merge(matched, on=candidate).merge(cohorts.drop_duplicates(), on=candidate)
+    keys = [*METHOD, "cohort"]
+    methods = season_rows[[*METHOD, "season"]].drop_duplicates()
+    declared = methods.merge(cohorts[[*block, "cohort"]].drop_duplicates(), on=block)
+    members = paired.merge(cohorts.dropna(subset=["player_id"]).drop_duplicates(), on=candidate)
+    members["error"] = members["expected_points"] - members["realized"]
+    by_cohort = dict(list(members.groupby(keys)["error"]))
     rows = []
-    for (*key, cohort), group in members.groupby([*METHOD, "cohort"]):
-        error = group["expected_points"] - group["realized"]
+    order = declared[keys].drop_duplicates().sort_values(keys)
+    for *key, cohort in order.itertuples(index=False, name=None):
+        error = by_cohort.get((*key, cohort), pd.Series(dtype=float))
         rows.append(dict(cohort=cohort, **_metric(key, "points", "mae", error.abs())))
         rows.append(dict(cohort=cohort, **_metric(key, "points", "rmse", error**2, np.sqrt)))
+        if cohort == "extreme input":
+            excess = error.clip(lower=0)
+            rows.append(dict(cohort=cohort, **_metric(key, "points", "overprediction", excess)))
     columns = [*METHOD, "cohort", "target", "metric", "value", "n", "status"]
     return pd.DataFrame(rows, columns=columns)
 
@@ -209,11 +212,10 @@ def _metric(key: tuple, target: str, metric: str, values, finish=float) -> dict:
     }
 
 
-def _decisions(seasons: pd.DataFrame, groups: pd.DataFrame):
+def _decisions(seasons: pd.DataFrame, groups: pd.DataFrame, scopes: pd.DataFrame):
     """The common candidate set of every timing, evidence and season, and every method's pick
     among each group's kept candidates."""
     form = groups.dropna(subset=["player_id"])[["season", "evidence", "group", "player_id"]]
-    scopes = seasons[SCOPE].drop_duplicates()
     candidates = scopes.merge(form.drop_duplicates(), on=["season", "evidence"]).merge(
         seasons[[*SCOPE, "player_id", "expected_points", "realized"]], how="left"
     )
@@ -260,16 +262,20 @@ def _summary(totals: pd.DataFrame) -> pd.DataFrame:
 
 def _pairs(totals: pd.DataFrame) -> pd.DataFrame:
     """Per ordered pair of methods, the season-total differences over their common seasons."""
-    points = totals[SCOPE + ["points"]]
-    pairs = points.merge(points, on=[*LABELS, "season"], suffixes=("", "_versus"))
+    pairs = totals.merge(totals, on=[*LABELS, "season"], suffixes=("", "_versus"))
     pairs = pairs.loc[pairs["method"].ne(pairs["method_versus"])]
-    pairs = pairs.assign(diff=pairs["points"] - pairs["points_versus"])
+    pairs = pairs.assign(
+        points_diff=pairs["points"] - pairs["points_versus"],
+        regret_diff=pairs["regret"] - pairs["regret_versus"],
+    )
     return (
         pairs.rename(columns={"method_versus": "versus"})
         .groupby(["method", "versus", *LABELS], as_index=False)
         .agg(
             seasons=("season", "size"),
-            points_diff_mean=("diff", "mean"),
-            points_diff_se=("diff", _se),
+            points_diff_mean=("points_diff", "mean"),
+            points_diff_se=("points_diff", _se),
+            regret_diff_mean=("regret_diff", "mean"),
+            regret_diff_se=("regret_diff", _se),
         )
     )
