@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import platform
 import re
 import sys
+from collections import Counter, defaultdict
 from datetime import date
 from importlib import metadata
 from pathlib import Path
@@ -24,20 +26,30 @@ from pathlib import Path
 import pandas as pd
 
 import fantasygolf
-from fantasygolf import baseline_features, baseline_models, pl_forecast, season_simulation
+from fantasygolf import (
+    baseline_features,
+    baseline_models,
+    event_scoring,
+    pl_forecast,
+    season_simulation,
+    weekly_choice,
+)
 from fantasygolf.baseline_features import build_features
-from fantasygolf.baseline_models import METHODS, ForecastScope, forecast
+from fantasygolf.baseline_models import METHODS, ForecastScope, _describe, forecast
 from fantasygolf.entry_form import GROUPS
 from fantasygolf.event_draws import KEY, EventDraws
 from fantasygolf.picks import rank_tiers
 from fantasygolf.research_evaluation import evaluate
 from fantasygolf.research_inputs import InputBundle, load_inputs
+from fantasygolf.sources import access, snapshots
 
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.csv"
 PICKS = "picks.csv"
 DRAWS = "draws.csv"
 COVERAGE = "coverage.csv"
+EVENT_FORECASTS = "event_forecasts.csv"
+WEEKLY_CHOICES = "weekly_choices.csv"
 DRAW_KEY = ("seed", *KEY)  # what picks and policies join draws on
 STATUSES = ("exploratory", "prospective")
 REQUIRED = ("run_id", "input_root", "method", "cutoff", "seed", "scope")
@@ -85,7 +97,7 @@ def register_run(spec: dict, root: Path) -> Path:
     """Register `spec` (a `run.json` object with an absolute `input_root`) as `root/<run_id>/`
     and return that directory. The same spec again rewrites nothing; a different spec, input or
     model under a registered `run_id` raises ValueError."""
-    record, bundle = _prepare(spec, None)
+    record, bundle, _ = _prepare(spec, None)
     root = Path(root)
     if _registered(record, root) is None:
         record["status"] = _status(record, bundle, root)
@@ -351,23 +363,27 @@ def _run(
     spec: dict, base: Path, root: Path, *, mode=FEATURE_MODE
 ) -> tuple[dict, dict, InputBundle]:
     """The run's manifest (registered, or written now), its record and its inputs."""
-    record, bundle = _prepare(spec, base, mode=mode)
+    record, bundle, access_rows = _prepare(spec, base, mode=mode)
     registered = _registered(record, root)
     if registered is None:
         record["status"] = _status(record, bundle, root)
-    files = _outputs(record, bundle)
+    files = _outputs(record, bundle, access_rows)
     digests = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
-    if registered is not None and registered["outputs"]:
-        if registered["outputs"] != digests:
-            changed = sorted(n for n in digests if registered["outputs"].get(n) != digests[n])
-            raise ValueError(f"run {record['run_id']} does not reproduce {', '.join(changed)}")
+    directory = root / record["run_id"]
+    if registered is not None and (
+        registered["outputs"] or any((directory / name).exists() for name in files)
+    ):
+        if registered["outputs"] != digests or any(
+            _sha((directory / name).read_bytes()) != digest for name, digest in digests.items()
+        ):
+            raise ValueError(f"run {record['run_id']} does not reproduce its registered outputs")
         return registered, record, bundle
     manifest_text = _json({**(registered or record), "outputs": digests})
-    _write(root / record["run_id"], {**files, MANIFEST: manifest_text})
+    _write(directory, {**files, MANIFEST: manifest_text})
     return json.loads(manifest_text), record, bundle
 
 
-def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict, InputBundle]:
+def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE):
     """The run's record (everything in its manifest but `status` and `outputs`) and inputs."""
     spec = _validate(spec)
     target_season = spec.get("target_season")
@@ -388,7 +404,33 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
     )
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
-    sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in MODEL_MODULES}
+    modules = MODEL_MODULES
+    if spec["method"] == baseline_models.WEEKLY:
+        modules += (weekly_choice,)
+    scope, evidence, access_rows = spec["scope"], None, None
+    if "draft_evidence" in spec:
+        path = Path(spec["draft_evidence"])
+        if not path.is_absolute() and base is None:
+            raise ValueError("a relative draft_evidence resolves against its run.json's folder")
+        raw, rows, observed = snapshots.read_selection(
+            base / path if base else path, spec["cutoff"]
+        )
+        scope = _draft_scope(spec, bundle, cutoff, observed)
+        access_rows = _draft_access(scope, bundle, season, observed)
+        selection_coverage = Counter()
+        for row in rows:
+            head, _, kind = row["key"].partition("/")
+            selection_coverage[f"{head if head == 'availability' else kind}:{row['state']}"] += 1
+        evidence = {
+            "selection_sha256": _sha(raw),
+            "snapshot_hashes": sorted({row["hash"] for row in rows if row["hash"]}),
+            "selection_coverage": dict(selection_coverage),
+            "access_coverage": access_rows["status"].value_counts().to_dict(),
+            "purse_coverage": dict(Counter(e["purse_source"] for e in scope["events"])),
+            "unresolved_events": [e["event_id"] for e in scope["events"] if e["purse"] is None],
+        }
+        modules += (sys.modules[__name__], access, snapshots, event_scoring)
+    sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in modules}
     package = Path(fantasygolf.__file__).parent
     code = {p.relative_to(package).as_posix(): _sha(p.read_bytes()) for p in package.rglob("*.py")}
     environment = {
@@ -396,19 +438,19 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
         "platform": f"{sys.platform}-{platform.machine()}",
         "packages": {name: metadata.version(name) for name in PACKAGES},
     }
+    inventory = dict(zip(bundle.inventory["path"], bundle.inventory["sha256"], strict=True))
+    input_identity = inventory if evidence is None else [inventory, evidence["selection_sha256"]]
     hashes = {
-        "inputs": _digest(
-            dict(zip(bundle.inventory["path"], bundle.inventory["sha256"], strict=True))
-        ),
+        "inputs": _digest(input_identity),
         "model": _digest({"method": spec["method"], "features": mode, "code": sources}),
-        "rules": _digest({"season": season, "scope": spec["scope"], "pick": PICK_RULE}),
+        "rules": _digest({"season": season, "scope": scope, "pick": PICK_RULE}),
         "code": _digest(code),
         "environment": _digest(environment),
     }
     form = bundle.groups.dropna(subset=["player_id"])
     comparison = {
         "season": season,
-        "events": sorted(spec["scope"]["events"], key=lambda event: event["event_id"]),
+        "events": sorted(scope["events"], key=lambda event: event["event_id"]),
         "groups": sorted(
             {(int(g), p) for g, p in zip(form["group"], form["player_id"], strict=True)}
         ),
@@ -417,6 +459,9 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
     }
     if target_season is not None:
         comparison["cutoff"] = spec["cutoff"]
+    if evidence is not None:
+        comparison["access"] = access_rows.to_dict("records")
+        comparison["dispositions"] = scope["dispositions"]
     record = {
         "run_id": spec["run_id"],
         "method": spec["method"],
@@ -424,14 +469,106 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
         "cutoff": spec["cutoff"],
         "season": season,
         "seed": spec["seed"],
-        "scope": spec["scope"],
+        "scope": scope,
         "status": None,
         **{key: spec.get(key, values[0]) for key, values in LABELS.items()},
         "hashes": hashes,
         "comparison_key": _digest(comparison),
         "spec": spec,
     }
-    return record, bundle
+    if evidence is not None:
+        record["draft_evidence"] = evidence
+    return record, bundle, access_rows
+
+
+def _draft_scope(spec, bundle, cutoff, observed):
+    remaining, dispositions = [], []
+    for event in sorted(spec["scope"]["events"], key=lambda e: e["event_id"]):
+        if date.fromisoformat(event["start_date"]) <= cutoff:
+            dispositions.append({**event, "disposition": "already_started"})
+        else:
+            remaining.append(event)
+    season = spec["target_season"]
+    schedules = bundle.features["schedules"]
+    target = _describe(
+        pd.DataFrame(remaining, columns=["event_id", "start_date", "weight"]),
+        schedules,
+        prior_season=season,
+    ).assign(year=season)
+    rules = baseline_features._event_rules(schedules)
+    playoff = rules["start_date"].where(rules["series"].eq(baseline_features.PLAYOFF))
+    boundary = playoff.groupby(rules["year"]).transform("min")
+    prior = rules.loc[
+        rules["year"].lt(season)
+        & rules["end_date"].lt(pd.Timestamp(cutoff))
+        & rules["status"].eq("COMPLETED")
+        & rules["pointed"]
+        & (boundary.isna() | rules["start_date"].lt(boundary))
+    ]
+    known = pd.concat([_describe(prior, schedules), target], ignore_index=True)
+    values = {key: value for key, value in observed.items() if type(value) in (int, float)}
+    frozen = known["event_id"].map(lambda e: values.get(f"{e}/purse"))
+    frozen = frozen.where(frozen.gt(0) & frozen.lt(math.inf))
+    purse = frozen.combine_first(known["purse"])
+    known = known.assign(
+        purse_usd=purse.where(purse.gt(0) & purse.lt(math.inf)), published_at=spec["cutoff"]
+    )
+    names = {"year": "season", "series": "event_key", "kind": "event_class"}
+    prices = event_scoring.purse_as_of(
+        target.rename(columns=names), known.rename(columns=names), spec["cutoff"]
+    )
+    return {
+        "events": [
+            {
+                **event,
+                "purse": None if pd.isna(p.purse_usd) else p.purse_usd,
+                "purse_source": p.source,
+                "purse_basis": p.basis,
+            }
+            for event, p in zip(remaining, prices.itertuples(index=False), strict=True)
+        ],
+        "dispositions": dispositions,
+    }
+
+
+def _draft_access(scope, bundle, season, observed):
+    def publication(key):
+        value = observed.get(key)
+        if key.endswith("/leaderboard"):
+            return None
+        if key.endswith("/membership") and value and value.get("year") != season:
+            return None
+        return value
+
+    def source_id(value):
+        raw = str(value).strip().removeprefix("pgatour:")
+        return raw.zfill(5) if raw.isascii() and raw.isdecimal() else None
+
+    links = defaultdict(set)
+    for pid in bundle.features["players"]["player_id"].dropna():
+        links[source_id(pid)].add(pid)
+    identity = bundle.features["identity"]
+    xref = identity.loc[identity["source"].eq("pgatour")].dropna(subset=["player_id"])
+    for row in xref.itertuples():
+        links[source_id(row.source_player_id)].add(row.player_id)
+    candidates = set(bundle.groups["player_id"].dropna())
+    rows = []
+    for event in scope["events"]:
+        eid, claims = event["event_id"], defaultdict(set)
+        for ids, status, _ in access._claims(eid, publication, lambda key: key):
+            for raw in ids:
+                key = source_id(raw)
+                matches = links.get(key, ()) if key else ()
+                if len(matches) == 1:
+                    pid = next(iter(matches))
+                    if pid in candidates:
+                        claims[pid].add(status)
+        for pid, states in sorted(claims.items()):
+            if "excluded" in states and states.intersection({"listed", "alternate"}):
+                continue
+            status = next(s for s in ("excluded", "listed", "alternate", "possible") if s in states)
+            rows.append((pid, eid, status))
+    return pd.DataFrame(rows, columns=["player_id", "event_id", "status"])
 
 
 def _validate(spec) -> dict:
@@ -440,7 +577,7 @@ def _validate(spec) -> dict:
         raise ValueError("a run spec is a JSON object")
     spec = json.loads(json.dumps(spec))
     missing = [key for key in REQUIRED if key not in spec]
-    unknown = sorted(set(spec) - {*REQUIRED, "status", "target_season", *LABELS})
+    unknown = sorted(set(spec) - {*REQUIRED, "status", "target_season", "draft_evidence", *LABELS})
     if missing or unknown:
         raise ValueError(f"run spec: missing {missing}, unknown {unknown}")
     if not isinstance(spec["run_id"], str) or not RUN_ID.fullmatch(spec["run_id"]):
@@ -458,12 +595,24 @@ def _validate(spec) -> dict:
     events = scope.get("events") if isinstance(scope, dict) else None
     if set(scope or ()) != {"events"} or not isinstance(events, list) or not events:
         raise ValueError("scope must be {'events': [...]} with at least one event")
+    frozen = "draft_evidence" in spec
+    if frozen and (not isinstance(spec["draft_evidence"], str) or not spec["draft_evidence"]):
+        raise ValueError("draft_evidence must be a selection path")
+    if (frozen or spec["method"] == baseline_models.WEEKLY) and "target_season" not in spec:
+        raise ValueError("draft evidence and weekly choice require an explicit target_season")
+    keys = set(EVENT_KEYS) - ({"purse"} if frozen else set())
+    seen = {weekly_choice.NO_START}
     for event in events:
-        if not isinstance(event, dict) or set(event) != set(EVENT_KEYS):
-            raise ValueError(f"every scope event has exactly {EVENT_KEYS}, got {event!r}")
+        if not isinstance(event, dict) or set(event) != keys:
+            raise ValueError(f"every scope event has exactly {sorted(keys)}, got {event!r}")
         date.fromisoformat(event["start_date"])
-        if not all(isinstance(event[k], int | float) for k in ("purse", "weight")):
+        numbers = (event[k] for k in keys & {"weight", "purse"})
+        if not all(isinstance(n, int | float) and math.isfinite(n) for n in numbers):
             raise ValueError(f"purse and weight must be numbers, got {event!r}")
+        eid = event["event_id"]
+        if not isinstance(eid, str) or not eid or "/" in eid or eid in seen:
+            raise ValueError(f"scope has an invalid or duplicate event_id: {eid!r}")
+        seen.add(eid)
     if "target_season" in spec and spec["target_season"] is None:
         raise ValueError("target_season must be an integer calendar year")
     return spec
@@ -506,8 +655,8 @@ def _status(record: dict, bundle: InputBundle, root: Path) -> str:
     return requested or ("exploratory" if inspected else "prospective")
 
 
-def _outputs(record: dict, bundle: InputBundle) -> dict[str, bytes]:
-    """`forecasts.csv` and `picks.csv` of the run, as bytes."""
+def _outputs(record: dict, bundle: InputBundle, access_rows) -> dict[str, bytes]:
+    """The run's player, pick and supported event outputs as bytes."""
     groups = bundle.groups
     candidates = tuple(sorted(groups["player_id"].dropna().unique()))
     events = pd.DataFrame(record["scope"]["events"], columns=list(EVENT_KEYS))
@@ -527,9 +676,15 @@ def _outputs(record: dict, bundle: InputBundle) -> dict[str, bytes]:
         seed=record["seed"],
         inputs=bundle,
         scope=ForecastScope(candidates=candidates, events=events),
+        access=access_rows,
     )
     players = result.players[["player_id", "expected_points", "expected_starts", "reason"]]
-    return {FORECASTS: _csv(players), PICKS: _csv(_picks(groups, players))}
+    files = {FORECASTS: _csv(players), PICKS: _csv(_picks(groups, players))}
+    if record["method"] not in baseline_models.SEASONAL:
+        files[EVENT_FORECASTS] = _csv(result.events)
+    if result.weekly_choices is not None:
+        files[WEEKLY_CHOICES] = _csv(result.weekly_choices)
+    return files
 
 
 def _picks(groups: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
