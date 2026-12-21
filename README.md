@@ -59,17 +59,21 @@ or `"real"` when the input root's `manual/entry_form.xlsx` is that season's actu
 
 ### Backtest
 
-`backtest` takes a list of specs, runs each one (registering or replaying it) and scores every
-run whose season has payouts in its input root, on that season's scope events:
+`backtest` registers or replays each run spec and scores it when every edition in its explicit
+scope has complete payout evidence.
 
 ```sh
 uv run fantasygolf backtest --manifest runs/backtest.json --output-dir reports/runs --offline
 ```
 
 It writes `scores.csv`, `probabilities.csv`, `reliability.csv`, `decisions.csv`,
-`common_set.csv`, `summary.csv`, `pairs.csv` and `evaluation.json` to `reports/backtest`
+`common_set.csv`, `summary.csv`, `pairs.csv`, `coverage.csv` and `evaluation.json` to `reports/backtest`
 (`--report` to change it):
 
+- `coverage.csv` records each event's payout and starter-field checks and any gap.
+  Incomplete runs are listed as unscored in `evaluation.json` and add no metric rows or samples.
+  If every run is incomplete, the metric CSVs contain headers only. A documented zero payout
+  still scores zero. DNS and missed cuts earn zero KFGL points in the evaluation.
 - Metrics: Brier score, log loss and a reliability table for every entry, cut, win, top-5 and
   top-10 probability a method gives; a missing probability is `unsupported`, never a zero. The
   registered methods forecast season points only, so their probabilities are all unsupported.
@@ -98,6 +102,11 @@ With `--reference DIR` (the frozen `kfgl_form_player_forecasts.csv` and `kfgl_fo
 `backtest` checks the runs against those reports instead, and writes `ledger.csv` and
 `summary.json` to `reports/reproduction` (`--ledger` to change it). `docs/design.md` (Research
 runs, Backtest evaluation) has the schemas.
+
+For a local reproduction, use dated season forms where available and label substitute forms
+`proxy`. Keep frozen references read-only and the reference and evaluation registries separate.
+Use fresh run IDs when inputs change. Check event coverage separately, compare prior purses and
+weights, and rerun offline to compare report bytes. [Local reproduction procedure](docs/design.md#local-reproduction).
 
 ### Fixed-team replay
 
@@ -130,10 +139,9 @@ change it), byte for byte the same on every replay:
 
 - Rules: `basis` is `historical` or `harmonized` (anything else exits 1); results of different
   rule versions, bases or evidence labels are never compared with each other.
-- Limits: a calendar event without payouts leaves its phase incomplete (points blank, a lower
-  bound, an infinite upper bound), never a zero or an exact total; no historical rank is given
-  without every opponent's complete total, so the report's ranks are blank; a frozen team holds
-  its slots all season, with no lineup actions.
+- Failed payout coverage or an unfilled slot leaves the phase total blank, with a lower
+  bound from known points and an infinite upper bound. Unfilled slots appear in the group report.
+  Ranks need complete opponent totals. The frozen team holds its slots all season.
 - Reconciliation: `league_replay.reconcile_envelope` checks a replay against an observed total
   and names each exception (`window_mismatch`, `scope_mismatch`, `rule_mismatch`,
   `unexplained_payment`, `actions_missing`, `outside_envelope`); a PGA-only subtotal is never
@@ -175,7 +183,8 @@ is ignored, replays `hold`, `immediate` and `wait` against the season's audited 
 writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
 modelled gain, label) and `policy_backtest_summary.csv` (mean and sd across seasons). Its
 recorded actions apply in date order, those dated in the playoffs when the playoffs begin, under
-the playoff allowances.
+the playoff allowances. Incomplete phases leave realized totals and paired gains blank and
+contribute no seasons to the summary. The limits report names the events with gaps.
 
 Limits: decisions see only what was revealed by then, never a realized future; the scenarios
 are independent draws around the run's frozen forecasts, not a full-field simulation; the trade

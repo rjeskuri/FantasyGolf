@@ -187,33 +187,53 @@ def reproduce(manifest: Path, output_dir: Path, reference: Path, ledger: Path, *
     return summary
 
 
+def _scoring_evidence(
+    bundle: InputBundle, season: int, event_ids
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Audit the requested editions and return identified payouts from complete boards."""
+    coverage = baseline_features.event_coverage(bundle, season=season, event_ids=event_ids)
+    coverage = coverage.astype({"payout_complete": bool, "field_complete": bool}).set_index(
+        "event_id"
+    )
+    paid = bundle.labels["payouts"]
+    usable = (
+        paid["year"].eq(season)
+        & paid["event_id"].isin(coverage.index[coverage["payout_complete"]])
+        & paid["player_id"].fillna("").str.strip().ne("")
+    )
+    paid = paid.loc[usable].assign(pos=lambda p: p["pos"].fillna("").str.strip().str.upper())
+    return coverage, paid
+
+
+def _kfgl_money(paid: pd.DataFrame) -> pd.Series:
+    """Default KFGL scoring treats missed cuts and DNS as non-earners."""
+    return paid["money"].mask(paid["pos"].isin(baseline_features.MISSED_CUT | {"DNS"}), 0.0)
+
+
 def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bool) -> dict:
     """Run every spec in the file `manifest` (one run spec or a list) as `run` does, score each
     run's forecasts and picks against its season's KFGL points in its input root with
     `research_evaluation.evaluate`, write the report's tables and `evaluation.json` to `report`
-    and return that summary. A run whose season has no outcomes there is listed unscored."""
+    and return that summary. Incomplete scopes are listed unscored with their event audit."""
     if not offline:
         raise ValueError("research runs read only their input root: run them offline")
     path = Path(manifest)
     forecasts, outcomes, groups, runs, seen, scopes, forms = [], [], [], [], set(), {}, {}
+    audits = []
     for spec in _specs(path):
         run_manifest, record, bundle = _run(spec, path.parent, Path(output_dir))
         season, evidence = record["season"], record["evidence"]
         weights = {e["event_id"]: e["weight"] for e in record["scope"]["events"]}
-        coverage = baseline_features.event_coverage(bundle, season=season, event_ids=weights)
-        paid = bundle.labels["payouts"].dropna(subset=["player_id"])
-        paid = paid.loc[
-            paid["year"].eq(season)
-            & paid["event_id"].isin(coverage.loc[coverage["eligible"], "event_id"])
-        ]
-        scorable = bool(coverage["eligible"].all() and not paid.empty)
+        coverage, paid = _scoring_evidence(bundle, season, weights)
+        audits.append(coverage.reset_index().assign(run_id=record["run_id"]))
+        scorable = bool(coverage["payout_complete"].all())
         keys = ("run_id", "method", "cutoff", "season", *LABELS, "comparison_key")
         runs.append(
             {
                 **{key: record[key] for key in keys},
                 "status": run_manifest["status"],
                 "events": len(weights),
-                "events_with_outcomes": sorted(set(paid["event_id"])),
+                "events_with_outcomes": sorted(coverage.index[coverage["payout_complete"]]),
                 "scored": scorable,
             }
         )
@@ -230,17 +250,15 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         if forms.setdefault((season, evidence), pairs) != pairs:
             raise ValueError(f"the {evidence} runs of season {season} read different entry forms")
         groups.append(form.assign(season=season, evidence=evidence))
-        finish = pd.to_numeric(paid["pos"].astype(str).str.removeprefix("T"), errors="coerce")
+        field_known = paid["event_id"].map(coverage["field_complete"])
+        finish = pd.to_numeric(paid["pos"].str.removeprefix("T"), errors="coerce")
         outcomes.append(
             paid[["event_id", "player_id"]].assign(
                 season=season,
-                entered=paid["pos"].ne("DNS"),
-                made_cut=finish.notna(),  # a numbered finish; CUT, MC, WD, DQ and DNS have none
-                finish=finish,
-                points=paid["money"].mask(
-                    paid["pos"].str.strip().str.upper().isin(baseline_features.MISSED_CUT), 0.0
-                )
-                * paid["event_id"].map(weights),
+                entered=paid["pos"].ne("DNS").where(field_known),
+                made_cut=finish.notna().where(field_known),
+                finish=finish.where(field_known),
+                points=_kfgl_money(paid) * paid["event_id"].map(weights),
             )
         )
         ours = pd.read_csv(
@@ -255,7 +273,26 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
             )
         )
     if not forecasts:
-        raise ValueError(f"no run of {path} has outcomes of its season to score")
+        # Use the evaluation's normal schemas even when every run failed coverage.
+        forecasts.append(
+            pd.DataFrame(
+                columns=["method", "season", "player_id", "event_id", *LABELS, "comparison_key"]
+            )
+        )
+        outcomes.append(
+            pd.DataFrame(
+                columns=[
+                    "season",
+                    "event_id",
+                    "player_id",
+                    "entered",
+                    "made_cut",
+                    "finish",
+                    "points",
+                ]
+            )
+        )
+        groups.append(pd.DataFrame(columns=["season", "evidence", "group", "player_id"]))
     outcomes = pd.concat(outcomes, ignore_index=True).drop_duplicates()
     if outcomes.duplicated(["season", "event_id", "player_id"]).any():
         raise ValueError("the runs of one season read different outcomes")
@@ -275,6 +312,7 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         ],
     }
     files = {f"{name}.csv": _csv(getattr(result, name)) for name in TABLES}
+    files[COVERAGE] = _csv(pd.concat(audits, ignore_index=True))
     _write(Path(report), {**files, "evaluation.json": _json(summary)})
     return summary
 
@@ -458,9 +496,16 @@ def _validate(spec) -> dict:
     events = scope.get("events") if isinstance(scope, dict) else None
     if set(scope or ()) != {"events"} or not isinstance(events, list) or not events:
         raise ValueError("scope must be {'events': [...]} with at least one event")
+    seen = set()
     for event in events:
         if not isinstance(event, dict) or set(event) != set(EVENT_KEYS):
             raise ValueError(f"every scope event has exactly {EVENT_KEYS}, got {event!r}")
+        event_id = event["event_id"]
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise ValueError(f"event_id must be a nonempty string, got {event_id!r}")
+        if event_id in seen:
+            raise ValueError(f"duplicate scope event {event_id}")
+        seen.add(event_id)
         date.fromisoformat(event["start_date"])
         if not all(isinstance(event[k], int | float) for k in ("purse", "weight")):
             raise ValueError(f"purse and weight must be numbers, got {event!r}")

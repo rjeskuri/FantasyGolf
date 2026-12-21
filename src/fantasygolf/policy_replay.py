@@ -287,7 +287,14 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
         labels[season] = case.label
         limits += [(season, limit) for limit in case.limits]
         limits.append((season, NO_INJURIES))
-        observations = _results(case)
+        audit, paid = research._scoring_evidence(case.bundle, season, case.events["event_id"])
+        gaps = audit.loc[~audit["payout_complete"], "reason"]
+        event_phases = case.events.set_index("event_id")["phase"]
+        incomplete = set(event_phases.loc[gaps.index])
+        limits.extend(
+            (season, f"{event_phases[event]}: {event}: {reason}") for event, reason in gaps.items()
+        )
+        observations = _results(case, paid)
         replayed = {
             policy: _replay(
                 case.state, observations, case.provider, policy=policy, rules=case.rules,
@@ -311,11 +318,14 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
         realized = {p: _realized(r.state) for p, r in replayed.items()}
         for policy in POLICIES:
             gain = modelled[policy] - modelled["hold"]
-            for phase in (p for p in PHASES if p in set(case.events["phase"])):
-                points = realized[policy].get(phase, 0.0)
+            for phase in (p for p in PHASES if p in set(event_phases)):
+                if phase in incomplete:
+                    rows.append((season, policy, phase, np.nan, np.nan, np.nan, case.label))
+                    continue
+                points = realized[policy][phase]
                 mine = gain[gain.index.get_level_values("phase") == phase]
                 rows.append(
-                    (season, policy, phase, points, points - realized["hold"].get(phase, 0.0),
+                    (season, policy, phase, points, points - realized["hold"][phase],
                      float(mine.mean()) if len(mine) else 0.0, case.label)
                 )  # fmt: skip
     frame = pd.DataFrame(rows, columns=BACKTEST)
@@ -522,12 +532,9 @@ def _assumed(action: Action, first: str) -> str:
     )
 
 
-def _results(case: _Case) -> pd.DataFrame:
-    """The season's audited payouts at the scope events as `result` observations: money x the
-    event's weight, revealed `REVEALED` after the event starts."""
+def _results(case: _Case, paid: pd.DataFrame) -> pd.DataFrame:
+    """Audited KFGL points as `result` observations, revealed after the event starts."""
     events = case.events.set_index("event_id")
-    paid = case.bundle.labels["payouts"].dropna(subset=["player_id", "money"])
-    paid = paid.loc[paid["year"].eq(case.record["season"]) & paid["event_id"].isin(events.index)]
     revealed = paid["event_id"].map(lambda e: pd.Timestamp(events.at[e, "starts_at"]) + REVEALED)
     return pd.DataFrame(
         {
@@ -535,7 +542,7 @@ def _results(case: _Case) -> pd.DataFrame:
             "kind": "result",
             "event_id": paid["event_id"],
             "player_id": paid["player_id"],
-            "points": paid["money"].astype(float) * paid["event_id"].map(events["weight"]),
+            "points": research._kfgl_money(paid) * paid["event_id"].map(events["weight"]),
         },
         columns=OBSERVATION,
     ).reset_index(drop=True)
