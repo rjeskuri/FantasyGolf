@@ -38,7 +38,7 @@ from fantasygolf.baseline_features import (
     _counted_events,
     _historical_coverage,
 )
-from fantasygolf.research_inputs import InputBundle
+from fantasygolf.research_inputs import ARCHIVED, InputBundle
 
 INCUMBENT = "incumbent-v1"
 EVENT_BASE = "event-base-v1"
@@ -130,6 +130,7 @@ def forecast(
     seed: int,
     inputs: InputBundle,
     scope: ForecastScope,
+    season_estimator: str | None = None,
 ) -> ForecastBundle:
     """Forecast the first season starting on or after `fit_before` (an ISO date) with `method`,
     fitted only on earlier seasons. `features` is `build_features(inputs, ...)`'s bundle; `seed`
@@ -138,9 +139,14 @@ def forecast(
         raise ValueError(f"method must be one of {METHODS}, got {method!r}")
     cutoff = date.fromisoformat(fit_before)
     complete = features.mode == COMPLETE
+    archived = inputs.input_profile == ARCHIVED
     season = cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
     data = features.features.merge(features.labels[[*KEY, "share_bps"]], on=KEY, validate="1:1")
     data = data.loc[data["year"].le(season)].reset_index(drop=True)
+    if archived and method != POOLED:
+        # The archive's estimators filled structural feature gaps, keeping label gaps masked.
+        columns = _columns("interactions")
+        data[columns] = data[columns].fillna(0)
     current = data.loc[data["year"].eq(season)].set_index("player_id")
     scope_events = scope.events[["event_id", "start_date", "purse", "weight"]].assign(
         start_date=lambda e: pd.to_datetime(e["start_date"])
@@ -156,9 +162,10 @@ def forecast(
     diagnostics = None
     if method in SEASONAL:
         if method == INCUMBENT:
-            selected = _select(data, season, complete=complete)
+            fit_options = {"complete": complete, "archived": archived}
+            selected = season_estimator or _select(data, season, **fit_options)
             share = (
-                _season_shares(data, season, selected, complete=complete)
+                _season_shares(data, season, selected, **fit_options)
                 if selected
                 else pd.Series(np.nan, index=current.index)
             )
@@ -256,7 +263,7 @@ def _preprocessing(complete: bool) -> tuple:
     return scaler
 
 
-def _fit_season(train, test, submodel: str, *, complete: bool = False) -> pd.Series:
+def _fit_season(train, test, submodel: str, *, complete=False, archived=False) -> pd.Series:
     """Share forecasts (bps) of one season model for `test`, fitted on `train` as the reference
     `pathways.compare` fits it; `separate` fits established and limited players apart."""
     out = pd.Series(np.nan, index=test.index)
@@ -267,14 +274,15 @@ def _fit_season(train, test, submodel: str, *, complete: bool = False) -> pd.Ser
         if te.empty or (complete and tr.empty):
             continue
         model = make_pipeline(
-            *_preprocessing(complete), TweedieRegressor(power=1, alpha=0.35, max_iter=400)
+            *_preprocessing(complete and not archived),
+            TweedieRegressor(power=1, alpha=0.35, max_iter=400),
         )
         model.fit(tr[columns], tr["share_bps"])
         out.loc[te.index] = model.predict(te[columns])
     return out.mask(test["last_status"].eq("deceased"), 0.0)
 
 
-def _select(data: pd.DataFrame, season: int, *, complete: bool = False) -> str | None:
+def _select(data: pd.DataFrame, season: int, *, complete=False, archived=False) -> str | None:
     """The season model with the lowest mean MAE (bps) over the folds 2018 to `season - 2` and
     the selection cohorts, each fold fitted on every earlier season with known labels."""
     known = data.loc[data["share_bps"].notna()]
@@ -285,7 +293,7 @@ def _select(data: pd.DataFrame, season: int, *, complete: bool = False) -> str |
         if train.empty or test.empty:
             continue
         for submodel in SUBMODELS:
-            predicted = _fit_season(train, test, submodel, complete=complete)
+            predicted = _fit_season(train, test, submodel, complete=complete, archived=archived)
             for _, rows in test.groupby("cohort"):
                 error = (predicted.loc[rows.index] - rows["share_bps"]).abs().mean()
                 errors[submodel].append(
@@ -302,11 +310,13 @@ def _select(data: pd.DataFrame, season: int, *, complete: bool = False) -> str |
     return min(SUBMODELS, key=means.__getitem__)
 
 
-def _season_shares(data, season: int, submodel: str, *, complete: bool = False) -> pd.Series:
+def _season_shares(
+    data, season: int, submodel: str, *, complete=False, archived=False
+) -> pd.Series:
     """`submodel`'s share forecasts (bps) of `season`'s rows, by `player_id`."""
     train = data.loc[data["year"].lt(season) & data["share_bps"].notna()]
     test = data.loc[data["year"].eq(season)]
-    shares = _fit_season(train, test, submodel, complete=complete)
+    shares = _fit_season(train, test, submodel, complete=complete, archived=archived)
     return pd.Series(shares.to_numpy(), index=test["player_id"])
 
 
@@ -428,12 +438,13 @@ def _event_model(
     if pool.empty:
         return empty
     history, entries = _history(inputs, season, cutoff)
+    archived = inputs.input_profile == ARCHIVED
     frames = []
     for year, members in data.loc[data["year"].lt(season)].groupby("year"):
         held = history.loc[history["year"].eq(year)]
         if held.empty:
             continue
-        if cutoff is not None:
+        if cutoff is not None and not archived:
             past = history.loc[history["year"].between(year - HISTORY, year - 1), "event_id"]
             starters = entries.loc[entries["event_id"].isin(past), "player_id"]
             # The earnings cohort can include players known only from incomplete fields.
@@ -464,12 +475,12 @@ def _event_model(
     train["purse_share_bps"] = train["money"] * 1e4 / train["purse"]
     scoped = _describe(events, inputs.features["schedules"])
     test = _event_rows(pool, scoped, history, entries, season)
-    prep = _preprocessing(cutoff is not None)
-    start = make_pipeline(*prep, LogisticRegression(max_iter=250, C=0.5))
+    impute = cutoff is not None and not archived
+    start = make_pipeline(*_preprocessing(impute), LogisticRegression(max_iter=250, C=0.5))
     start.fit(train[START_COLUMNS].astype(float), train["started"].astype(int))
     entered = train.loc[train["started"]]
     payout = make_pipeline(
-        *_preprocessing(cutoff is not None), TweedieRegressor(power=1, alpha=0.5, max_iter=400)
+        *_preprocessing(impute), TweedieRegressor(power=1, alpha=0.5, max_iter=400)
     )
     payout.fit(entered[PAYOUT_COLUMNS].astype(float), entered["purse_share_bps"])
     p_start = start.predict_proba(test[START_COLUMNS].astype(float))[:, 1]

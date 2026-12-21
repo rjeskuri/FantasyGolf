@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from fantasygolf.research_inputs import (
+    ARCHIVED,
     BACKFILL_SOURCE,
     RECONCILED,
     UNPOINTED,
@@ -181,17 +182,22 @@ def build_features(
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    archived = bundle.input_profile == ARCHIVED
+    if archived:
+        mode = COMPLETE
     cutoff = _decision_cutoff(decision_at, target_season)
     inputs = _Inputs.from_bundle(bundle, mode, cutoff)
     decided = cutoff.tz_localize(None)
     last = decided.year + 1 if target_season is None else target_season
     first = last if inputs.first is None else min(inputs.first, last)
+    if archived:
+        first = min(2014, last)
     frames = [
         _season(inputs, year, decided, decision=year == last, explicit=year == target_season)
         for year in range(first, last + 1)
     ]
     base = pd.concat([f for f in frames if len(f)] or frames[-1:], ignore_index=True)
-    observed = _design(base, impute=False)
+    observed = _design(base, impute=False, archived=archived)
     features = _design(base, impute=True) if mode == INCUMBENT else observed
     evidence = pd.concat([base[KEY], observed[FEATURES].notna()], axis=1)
     return FeatureBundle(
@@ -407,7 +413,7 @@ def _audit_board(board, field, season, purse, verified_archive):
             basis = "reviewed total"
         elif source == BACKFILL_SOURCE:
             basis = "backfill audit"
-        elif source == "archive" and verified_archive:
+        elif source in {"archive", "results"} and verified_archive:
             basis = "verified total"
     reconciled = basis in {"reviewed total", "backfill audit", "verified total"} or (
         has_purse and pd.notna(paid) and RECONCILED[0] <= paid / purse <= RECONCILED[1]
@@ -450,6 +456,9 @@ def _historical_coverage(bundle: InputBundle, cutoff: pd.Timestamp) -> pd.DataFr
     reports = [event_coverage(bundle, season=int(y)) for y in sorted(years) if y <= cutoff.year]
     nonempty = [report for report in reports if not report.empty]
     coverage = pd.concat(nonempty or reports[:1], ignore_index=True)
+    if bundle.input_profile == ARCHIVED:
+        excluded = bundle.coverage.loc[bundle.coverage["kind"].eq("archive scope"), "source"]
+        coverage = coverage.loc[~coverage["event_id"].isin(excluded)]
     return coverage.assign(eligible=coverage["eligible"] & coverage["end_date"].le(cutoff))
 
 
@@ -494,6 +503,7 @@ class _Inputs:
     developmental: pd.DataFrame
     candidates: frozenset
     first: int | None  # the earliest season any input names
+    college: pd.DataFrame | None = None
 
     @classmethod
     def from_bundle(cls, bundle: InputBundle, mode: str, cutoff: pd.Timestamp) -> _Inputs:
@@ -517,6 +527,10 @@ class _Inputs:
             coverage = _historical_coverage(bundle, cutoff.tz_localize(None))
             events = coverage.loc[coverage["eligible"]]
             events = events.assign(weighted_purse=events["purse"] * events["weight"])
+            if bundle.input_profile == ARCHIVED:
+                scoped = bundle.coverage["kind"].eq("archive entrants")
+                scoped = bundle.coverage.loc[scoped, "source"]
+                coverage["field_complete"] |= coverage["event_id"].isin(scoped)
             years = coverage.groupby("year")[["eligible", "field_complete"]].all()
             covered = frozenset(years.index[years["eligible"]])
             fields_covered = frozenset(years.index[years["eligible"] & years["field_complete"]])
@@ -553,6 +567,7 @@ class _Inputs:
             ),
             candidates=frozenset(bundle.groups["player_id"].dropna()),
             first=min(years, default=None),
+            college=dated("college", "known_on") if "college" in features else None,
         )
 
 
@@ -575,6 +590,9 @@ def _season(
         .set_index("player_id")
     )
     players = set(past["player_id"]) | set(sg["player_id"]) | set(promoted.index)
+    feeder = _feeder(inputs.developmental, year, known_by)
+    if inputs.college is not None:
+        players.update(feeder.index)
     if decision:
         players |= inputs.candidates
     # Every column is reindexed to the cohort: pandas would give an empty frame the index of the
@@ -616,10 +634,20 @@ def _season(
     )
     d["last_status"] = dated["event"].reindex(d.index)
     d["restricted"] = d["last_status"].isin(RESTRICTED).astype(int)
-    feeder = _feeder(inputs.developmental, year, known_by)
     d = d.join(feeder)
     d["graduate_strength"] = ((31 - promoted["class_rank"]) / 30).clip(0, 1).reindex(cohort)
     d["college_strength"] = np.nan
+    if inputs.college is not None:
+        classes = inputs.college
+        ranked = (
+            classes.loc[classes["class_year"].lt(year) & classes["known_on"].le(known_by)]
+            .sort_values(["class_year", "known_on"], kind="stable")
+            .drop_duplicates("player_id", keep="last")
+            .set_index("player_id")
+        )
+        d["college_strength"] = (
+            (26 - ranked["rank"]) / 25 * 0.65 ** (year - 1 - ranked["class_year"])
+        )
     d["recent_feeder"] = (d.index.isin(feeder.index) | d.index.isin(promoted.index)).astype(int)
     target = skill.loc[skill["year"].eq(year)].set_index("player_id")["total"]
     d["target_sg"] = target.reindex(cohort)
@@ -673,7 +701,7 @@ def _feeder(results: pd.DataFrame, year: int, known_by: pd.Timestamp) -> pd.Data
     return f
 
 
-def _design(base: pd.DataFrame, *, impute: bool) -> pd.DataFrame:
+def _design(base: pd.DataFrame, *, impute: bool, archived: bool = False) -> pd.DataFrame:
     """The derived columns of the reference `design`; `impute` applies its fills."""
     d = base.copy()
     if impute:
@@ -698,7 +726,7 @@ def _design(base: pd.DataFrame, *, impute: bool) -> pd.DataFrame:
     d["kft_starts_log"] = np.log1p(d["kft_starts"])
     if impute:
         d[CORE + FEEDER] = d[CORE + FEEDER].fillna(0)
-    else:
+    elif not archived:
         d[UNSOURCED] = np.nan
     for name in VARY:
         d[f"limited_{name}"] = d[name] * (1 - d["established"])

@@ -31,7 +31,7 @@ from fantasygolf.entry_form import GROUPS
 from fantasygolf.event_draws import KEY, EventDraws
 from fantasygolf.picks import rank_tiers
 from fantasygolf.research_evaluation import evaluate
-from fantasygolf.research_inputs import InputBundle, load_inputs
+from fantasygolf.research_inputs import ARCHIVED, InputBundle, load_inputs
 
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.csv"
@@ -57,6 +57,13 @@ TABLES = ("scores", "probabilities", "reliability", "decisions", "common_set", "
 PACKAGES = ("duckdb", "numpy", "pandas", "scikit-learn", "scipy")
 IDENTITY = ("inputs", "model", "rules")  # with the spec; `code` and `environment` are provenance
 MODEL_MODULES = (baseline_features, baseline_models)
+# Only these reviewed archive-only revisions preserve the preceding portable fingerprints.
+PORTABLE_MODEL_SOURCES = {
+    "aaaea326303f029117ee478339dfc408d715b28c022c899068cc845a71b46b21":
+        "41e474bb57151fe6ea93d53e712b11ead5b75de4419dff47a3a3d9c86c4c93ce",
+    "47fef2fb281b74de7e59555aec24463db126fdef96d75862680b744f7cadcdfa":
+        "3937680cb0a91201eb10ade8baa0fc2e29c6cbdcd38a784b76b4d6842edb6e48",
+}  # fmt: skip
 # The frozen reports `reproduce` compares with, and the reference method each ported method
 # reproduces; incumbent-v1 reproduces the season model the reference selected before the draft.
 REFERENCE_FORECASTS = "kfgl_form_player_forecasts.csv"
@@ -325,7 +332,9 @@ def _compare(run_manifest: dict, directory: Path, frozen: pd.DataFrame, frozen_p
     name = REFERENCE_METHODS.get(method)
     if method == baseline_models.INCUMBENT:  # the season model the reference selected
         chosen = frozen_picks["year"].eq(season) & frozen_picks[SELECTED].eq(True)
-        name = next(iter(frozen_picks.loc[chosen, "method"].unique()), None)
+        name = run_manifest["spec"].get("season_estimator") or next(
+            iter(frozen_picks.loc[chosen, "method"].unique()), None
+        )
     column = next((c for c in frozen if name and c.startswith(f"{name}_forecast_")), None)
     if column is None:
         return pd.DataFrame(columns=LEDGER), None
@@ -355,6 +364,15 @@ def _compare(run_manifest: dict, directory: Path, frozen: pd.DataFrame, frozen_p
         status=_statuses(picked, picked.eq(listed["pick"])),
     )
     rows = pd.concat([forecasts, chosen], ignore_index=True)
+    if (
+        method == baseline_models.INCUMBENT
+        and run_manifest.get("input_profile") == ARCHIVED
+        and "season_estimator" not in run_manifest["spec"]
+    ):
+        selected = run_manifest["selected_estimator"]
+        status = "match" if selected == name else "discrepancy"
+        columns = ["kind", "reference", "reproduced", "status"]
+        rows.loc[len(rows), columns] = ["selection", name, selected, status]
     return rows.assign(run_id=run_manifest["run_id"], season=season, method=method)[LEDGER], column
 
 
@@ -378,6 +396,8 @@ def _run(
     files = _outputs(record, bundle)
     digests = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     if registered is not None and registered["outputs"]:
+        if registered.get("selected_estimator") != record.get("selected_estimator"):
+            raise ValueError(f"run {record['run_id']} does not reproduce its season selection")
         if registered["outputs"] != digests:
             changed = sorted(n for n in digests if registered["outputs"].get(n) != digests[n])
             raise ValueError(f"run {record['run_id']} does not reproduce {', '.join(changed)}")
@@ -390,6 +410,9 @@ def _run(
 def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict, InputBundle]:
     """The run's record (everything in its manifest but `status` and `outputs`) and inputs."""
     spec = _validate(spec)
+    archived = spec.get("input_profile") == ARCHIVED
+    if archived:
+        mode = FEATURE_MODE
     target_season = spec.get("target_season")
     cutoff = baseline_features._decision_cutoff(spec["cutoff"], target_season).date()
     # Legacy runs infer the first season starting on or after the cutoff.
@@ -404,7 +427,10 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
     if not root.is_dir():
         raise ValueError(f"input root {root} is not a directory")
     bundle = load_inputs(
-        root, decision_date=cutoff.isoformat(), require_evidence_offsets=target_season is not None
+        root,
+        decision_date=cutoff.isoformat(),
+        require_evidence_offsets=target_season is not None,
+        input_profile=spec.get("input_profile"),
     )
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
@@ -414,6 +440,8 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
 
         modules += (pooled_share, round_skill, circuit_transfer)
     sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in modules}
+    if not archived:
+        sources = {name: PORTABLE_MODEL_SOURCES.get(sha, sha) for name, sha in sources.items()}
     package = Path(fantasygolf.__file__).parent
     code = {p.relative_to(package).as_posix(): _sha(p.read_bytes()) for p in package.rglob("*.py")}
     environment = {
@@ -421,11 +449,16 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
         "platform": f"{sys.platform}-{platform.machine()}",
         "packages": {name: metadata.version(name) for name in PACKAGES},
     }
+    source_hashes = dict(zip(bundle.inventory["path"], bundle.inventory["sha256"], strict=True))
+    model = {"method": spec["method"], "features": mode, "code": sources}
+    profile = {}
+    if archived:
+        profile = {"input_profile": ARCHIVED, "source_hashes": source_hashes}
+        model.update(input_profile=ARCHIVED, season_estimator=spec.get("season_estimator"))
+        sources["fantasygolf.research_inputs"] = code["research_inputs.py"]
     hashes = {
-        "inputs": _digest(
-            dict(zip(bundle.inventory["path"], bundle.inventory["sha256"], strict=True))
-        ),
-        "model": _digest({"method": spec["method"], "features": mode, "code": sources}),
+        "inputs": _digest(source_hashes),
+        "model": _digest(model),
         "rules": _digest({"season": season, "scope": spec["scope"], "pick": PICK_RULE}),
         "code": _digest(code),
         "environment": _digest(environment),
@@ -442,6 +475,8 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
     }
     if target_season is not None:
         comparison["cutoff"] = spec["cutoff"]
+    if archived:
+        comparison.update(profile, cutoff=spec["cutoff"])
     record = {
         "run_id": spec["run_id"],
         "method": spec["method"],
@@ -452,6 +487,7 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
         "scope": spec["scope"],
         "status": None,
         **{key: spec.get(key, values[0]) for key, values in LABELS.items()},
+        **profile,
         "hashes": hashes,
         "comparison_key": _digest(comparison),
         "spec": spec,
@@ -465,7 +501,8 @@ def _validate(spec) -> dict:
         raise ValueError("a run spec is a JSON object")
     spec = json.loads(json.dumps(spec))
     missing = [key for key in REQUIRED if key not in spec]
-    unknown = sorted(set(spec) - {*REQUIRED, "status", "target_season", *LABELS})
+    optional = ("status", "target_season", "input_profile", "season_estimator")
+    unknown = sorted(set(spec) - {*REQUIRED, *optional, *LABELS})
     if missing or unknown:
         raise ValueError(f"run spec: missing {missing}, unknown {unknown}")
     if not isinstance(spec["run_id"], str) or not RUN_ID.fullmatch(spec["run_id"]):
@@ -474,6 +511,17 @@ def _validate(spec) -> dict:
         raise ValueError("input_root must be a path string")
     if spec["method"] not in METHODS:
         raise ValueError(f"method must be one of {METHODS}, got {spec['method']!r}")
+    if "input_profile" in spec:
+        if spec["input_profile"] != ARCHIVED:
+            raise ValueError(f"unknown input_profile {spec['input_profile']!r}")
+        if spec.setdefault("timing", "diagnostic") != "diagnostic":
+            raise ValueError(f"{ARCHIVED} requires diagnostic timing")
+    if "season_estimator" in spec and (
+        spec.get("input_profile") != ARCHIVED
+        or spec["method"] != baseline_models.INCUMBENT
+        or spec["season_estimator"] not in baseline_models.SUBMODELS
+    ):
+        raise ValueError(f"season_estimator requires {ARCHIVED} and an incumbent submodel")
     if not isinstance(spec["seed"], int) or isinstance(spec["seed"], bool):
         raise ValueError(f"seed must be an integer, got {spec['seed']!r}")
     for key, values in {"status": STATUSES, **LABELS}.items():
@@ -552,7 +600,10 @@ def _outputs(record: dict, bundle: InputBundle) -> dict[str, bytes]:
         seed=record["seed"],
         inputs=bundle,
         scope=ForecastScope(candidates=candidates, events=events),
+        season_estimator=record["spec"].get("season_estimator"),
     )
+    if bundle.input_profile == ARCHIVED and result.method == baseline_models.INCUMBENT:
+        record["selected_estimator"] = result.selected
     players = result.players[["player_id", "expected_points", "expected_starts", "reason"]]
     files = {FORECASTS: _csv(players), PICKS: _csv(_picks(groups, players))}
     if result.diagnostics is not None:

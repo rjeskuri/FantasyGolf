@@ -1451,6 +1451,33 @@ agree.
 The reports forecast each season's own entry form, so a reproduction spec per season points at
 an input root whose `manual/entry_form.xlsx` is that season's form.
 
+### Archived training profile
+
+For each historical form, stage the owner’s read-only DuckDB, form and reviewed form identity
+overrides, dated graduate, card and status CSVs, raw college classes, PGA and developmental
+calendars, feeder finals, and original payout boards and field corrections under a private
+input root. Include the feeder player directories for college resolution. Follow the existing
+portable paths and use the 2026 public schedule for that year. Use original captures and the
+two frozen reference reports only as the respective input and ledger sources.
+
+- Write `archived-sources.json` with `required` listing the relative file paths to hash and use.
+  Record the 61 excluded early editions in `excluded_editions`, and use
+  `unlinked_unpaid_editions` for the retained payout boards whose annual start counts cover
+  identified players only. The event fit still requires a complete field. Map each 2026 purse
+  adjustment to its raw Official Money leaderboard path in `paid_totals` for cent reconciliation.
+- Use `"input_profile": "archived-v1"`, an explicit target season and a January 1 cutoff
+  such as `"2024-01-01T00:00:00Z"`. Historical captures can establish an event's close without
+  establishing publication time. The profile therefore requires diagnostic timing.
+- Fit from 2014 onward. Earlier results supply lags and earlier skill seasons count toward
+  experience. The first training season has an unavailable rolling share when its third payout
+  lag predates the archive. Use the owner’s frozen prior-purse event scopes for holdouts.
+  Replay the selected incumbent and each fixed `season_estimator` (`shared_core`,
+  `shared_pathways`, `interactions`, `separate`), plus lagged earnings, rolling earnings and
+  event-base, using the README command.
+  The ledger checks automatic selection independently. Compare challengers with the same
+  archive bytes and scope in their own backtest. Keep the portable comparison in a separate run.
+  The existing-field, world-top-50 and combined event columns require separate access evidence.
+
 ### Rulings
 
 - `code` and `environment` are provenance, not identity: a replay under changed code or
