@@ -174,7 +174,11 @@ def build_features(
     return FeatureBundle(features=features, labels=base[[*KEY, *LABELS]], evidence=evidence)
 
 
-def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFrame:
+def _counted_events(
+    schedules: pd.DataFrame,
+    payouts: pd.DataFrame,
+    verified_archive_editions: frozenset[str] = frozenset(),
+) -> pd.DataFrame:
     """The events incumbent-v1 counts, with `year`, `event_id`, `series`, `weight` and
     `weighted_purse`: completed, before the season's first playoff event, and reconciled."""
     s = schedules.loc[
@@ -206,7 +210,8 @@ def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFr
         unpaid=payouts["money"].isna(),
         duplicate=payouts["player_id"].notna()
         & payouts.duplicated(["event_id", "player_id"], keep=False),
-        verified=payouts["source"].isin([VERIFIED_SOURCE, BACKFILL_SOURCE]),
+        verified=payouts["source"].isin([VERIFIED_SOURCE, BACKFILL_SOURCE])
+        | (payouts["source"].eq("archive") & payouts["event_id"].isin(verified_archive_editions)),
         backfill=payouts["source"].eq(BACKFILL_SOURCE),
     )
     audit = paid.groupby("event_id").agg(
@@ -271,7 +276,7 @@ class _Inputs:
             return table.loc[table["player_id"].notna()]
 
         features, payouts = bundle.features, bundle.labels["payouts"]
-        events = _counted_events(features["schedules"], payouts)
+        events = _counted_events(features["schedules"], payouts, bundle.verified_archive_editions)
         skill = known(features["skill"]).astype({"year": int})
         players = known(features["players"]).drop_duplicates("player_id")
         graduates = known(features["graduates"])

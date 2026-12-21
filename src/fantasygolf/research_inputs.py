@@ -43,6 +43,7 @@ OVERRIDES = "manual/identity_overrides.csv"
 ENTRY_FORM = "manual/entry_form.xlsx"
 AUDITED = "winner and payout match"
 BACKFILL_SOURCE = "verified backfill"
+ARCHIVE_VERIFICATION = "archive_payout_verification"
 RECONCILED = (0.97, 1.03)  # paid total over advertised purse
 BACKFILL_EDITIONS = "manual/payout_backfill_editions.csv"
 PLAYER_ID = re.compile(r"pgatour:(?:[0-9]{5}|[1-9][0-9]{5,})")
@@ -87,6 +88,15 @@ class InputBundle:
     coverage: pd.DataFrame
     inventory: pd.DataFrame
 
+    @property
+    def verified_archive_editions(self) -> frozenset[str]:
+        """Retained archive editions independently reconciled to a documented paid total."""
+        if self.coverage.empty:
+            return frozenset()
+        verified = self.coverage["kind"].eq(ARCHIVE_VERIFICATION)
+        verified &= self.coverage["status"].eq("verified")
+        return frozenset(self.coverage.loc[verified, "source"])
+
 
 def load_inputs(input_root: Path, *, output_root: Path | None = None) -> InputBundle:
     """Read `input_root` without writing to it; with `output_root` (which must lie outside it)
@@ -106,7 +116,7 @@ def load_inputs(input_root: Path, *, output_root: Path | None = None) -> InputBu
     schedules = _schedules(src, purses)
     players = _frame(db["main.players"], "players", dates=["birth_date"])
     identity = _Identity(players, overrides)
-    payouts = _payouts(src, db, boards, corrections, schedules, players, identity)
+    payouts = _payouts(src, db, boards, editions, corrections, schedules, players, identity)
     entrants = payouts.loc[payouts["pos"].ne("DNS")]
     incomplete = set(entrants.loc[entrants["player_id"].isna(), "event_id"])
     features = {
@@ -473,6 +483,22 @@ def _historical_backfill(read, event_id, event, rows, winners):
     return {winner} if players[winner]["player"]["amateur"] is True else set()
 
 
+def _check_competition_positions(rows):
+    ranks = {}
+    for row in rows.values():
+        pos = row["pos"]
+        if FINISH.fullmatch(pos):
+            ranks.setdefault(int(pos.lstrip("T")), []).append(pos)
+    expected = 1
+    for rank, positions in sorted(ranks.items()):
+        _require(rank == expected, "impossible finish position for complete board")
+        _require(
+            len(positions) == 1 or all(pos.startswith("T") for pos in positions),
+            "contradictory outright finish positions",
+        )
+        expected += len(positions)
+
+
 def _verify_backfill(read, event_id, event, payload, stamp):
     version = payload["version"]
     _require(type(version) is int and version == 2, "unsupported envelope version")
@@ -517,6 +543,7 @@ def _verify_backfill(read, event_id, event, payload, stamp):
         _require(completed and tour["roundStatus"] == "OFFICIAL", "edition status is incomplete")
         dates = _span(start.year, tour["displayDate"])
         _require(dates == (start.date(), end.date()), "documented edition dates disagree")
+        _check_competition_positions(rows)
     entry = read(f"raw/entry-archive/{event_id}.json")
     _require(entry and entry["id"] == event_id, "missing or mismatched starter field edition")
     starters = {"pgatour:" + pid.zfill(5) for pid in entry["started"]}
@@ -537,40 +564,57 @@ def _verify_backfill(read, event_id, event, payload, stamp):
 
 
 def _backfill_audit(read, event, url, repair, winners, zero_evidence, total):
-    editions = read(BACKFILL_EDITIONS)
-    basis = None
-    if editions is not None:
+    cent_sources = []
+    for path in (EDITIONS, BACKFILL_EDITIONS):
+        editions = read(path)
+        if editions is None:
+            continue
         found = editions.loc[editions["event_id"].eq(event["event_id"])]
-        _require(len(found) <= 1, "duplicate documented paid-total edition")
-        for ref in found.itertuples():
+        if found.empty:
+            continue
+        _require(len(found) == 1, "duplicate documented paid-total edition")
+        ref = found.iloc[0]
+        _require(ref.year == str(event["year"]), "documented paid-total season disagrees")
+        source = ref.source_url
+        _require(source != url, "paid-total evidence must be independent")
+        if path == BACKFILL_EDITIONS:
             dates = (event["start_date"].date().isoformat(), event["end_date"].date().isoformat())
-            if (ref.start_date, ref.end_date) != dates or ref.year != str(event["year"]):
-                raise ValueError("documented paid-total dates or season disagree")
-            _provenance(ref.source_url, ref.retrieved_at)
-            _require(ref.source_url != url, "paid-total evidence must be independent")
-            if pd.notna(ref.winner_ids) and set(ref.winner_ids.split("|")) != winners:
-                raise ValueError("documented winners disagree")
-            if pd.notna(ref.official_total):
-                documented = float(ref.official_total)
-                if not np.isfinite(documented * 100) or documented <= 0:
-                    raise ValueError("invalid documented paid total")
-                official = repair.rename(columns={"money": "official_usd"}).assign(evidence=url)
-                if not audit_payouts(official, documented).ok:
-                    raise ValueError("documented paid total does not reconcile to the cent")
-                basis = f"cent reconciliation ({ref.source_url}, {ref.retrieved_at})"
-                if pd.notna(ref.winner_ids):
-                    zero_evidence = zero_evidence | winners
+            _require(
+                (ref.start_date, ref.end_date) == dates, "documented paid-total dates disagree"
+            )
+            _provenance(source, ref.retrieved_at)
+            source += f" retrieved {ref.retrieved_at}"
+        else:
+            _require(re.fullmatch(r"https?://[^\s]+", source), "missing paid-total source URL")
+        has_winners = pd.notna(ref.winner_ids)
+        if has_winners and set(ref.winner_ids.split("|")) != winners:
+            raise ValueError(f"documented winners disagree in {path} ({source})")
+        if pd.notna(ref.official_total):
+            documented = float(ref.official_total)
+            _require(
+                np.isfinite(documented * 100) and documented > 0, "invalid documented paid total"
+            )
+            official = repair.rename(columns={"money": "official_usd"}).assign(evidence=url)
+            audit = audit_payouts(official, documented)
+            if not audit.ok:
+                raise ValueError(
+                    f"documented paid total in {path} ({source}) does not reconcile to the cent "
+                    f"(board {audit.paid_usd:.2f}, documented {audit.documented_usd:.2f})"
+                )
+            cent_sources.append(source)
+            if has_winners:
+                zero_evidence = zero_evidence | winners
     zero_winners = winners & set(repair.loc[repair["money"].eq(0), "player_id"])
     _require(zero_winners <= zero_evidence, "zero-paid winner lacks documented corroboration")
-    if basis is None:
-        ratio = total / event["purse"]
-        if not RECONCILED[0] <= ratio <= RECONCILED[1]:
-            raise ValueError(f"paid/purse ratio {ratio:.2%} outside 97–103%")
-        basis = f"advertised purse reconciliation ({ratio:.2%}, allowed 97–103%)"
-    return basis
+    if cent_sources:
+        return f"cent reconciliation ({', '.join(cent_sources)})", True
+    ratio = total / event["purse"]
+    if not RECONCILED[0] <= ratio <= RECONCILED[1]:
+        raise ValueError(f"paid/purse ratio {ratio:.2%} outside 97–103%")
+    return f"advertised purse reconciliation ({ratio:.2%}, allowed 97–103%)", False
 
 
-def _backfills(src, schedules, reviewed):
+def _backfills(src, schedules, reviewed, editions):
     pattern = "raw/payout-backfill/*.json"
     files = src.glob(pattern)
     if not files:
@@ -583,6 +627,8 @@ def _backfills(src, schedules, reviewed):
 
         def read(path, *, raw=False, trace=trace):
             trace.append(path)
+            if path == EDITIONS:
+                return editions
             if path.endswith(".csv"):
                 return csv(path)
             if raw:
@@ -604,7 +650,9 @@ def _backfills(src, schedules, reviewed):
                 repair, winners, amateur, total = _verify_backfill(
                     read, event_id, event, envelope["data"], _provenance(url, timestamp)
                 )
-                reason = _backfill_audit(read, event, url, repair, winners, amateur, total)
+                reason, cent_reconciled = _backfill_audit(
+                    read, event, url, repair, winners, amateur, total
+                )
                 status = "accepted"
         except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
             reason = f"invalid payout or edition evidence: {exc}"
@@ -612,7 +660,7 @@ def _backfills(src, schedules, reviewed):
         count = len(repair) if status == "accepted" else 0
         disposition = src.cover("payout_backfill", rel, status, count, detail)
         if status == "accepted":
-            yield event_id, repair, disposition
+            yield event_id, repair, disposition, cent_reconciled
 
 
 def _archive_disposition(prior, repair, start, identity):
@@ -629,10 +677,11 @@ def _archive_disposition(prior, repair, start, identity):
         return None
     old = set(zip(ids, prior["pos"], prior["money"], strict=True))
     new = set(repair[["player_id", "pos", "money"]].itertuples(index=False, name=None))
-    return "superseded" if old == new else "conflict"
+    same_season = prior["year"].eq(repair["year"].iat[0]).all()
+    return "superseded" if old == new and same_season else "conflict"
 
 
-def _payouts(src, db, boards, corrections, schedules, players, identity) -> pd.DataFrame:
+def _payouts(src, db, boards, editions, corrections, schedules, players, identity) -> pd.DataFrame:
     """Select complete repairs where needed, preserving reviewed and sound archive boards."""
     frames, covered = [], set()
     reviewed = set(boards["event_id"]) if boards is not None else set()
@@ -661,12 +710,17 @@ def _payouts(src, db, boards, corrections, schedules, players, identity) -> pd.D
         covered |= set(archive["event_id"])
         archive_groups = archive.groupby("event_id")
     repairs = set()
-    for event_id, repair, disposition in _backfills(src, schedules, reviewed):
+    backfills = _backfills(src, schedules, reviewed, editions)
+    for event_id, repair, disposition, cent_reconciled in backfills:
         prior = archive_groups.get_group(event_id) if event_id in covered else None
         status = _archive_disposition(prior, repair, starts[event_id], identity)
         if status:
             disposition["status"] = status
             disposition["detail"] += " | complete audited archive retained"
+            if status == "superseded" and cent_reconciled:
+                src.cover(
+                    ARCHIVE_VERIFICATION, event_id, "verified", len(repair), disposition["detail"]
+                )
         else:
             repairs.add(event_id)
             frames.append(repair.assign(source=BACKFILL_SOURCE, resolution="source_id"))

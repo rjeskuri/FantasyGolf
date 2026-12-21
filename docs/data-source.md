@@ -587,9 +587,13 @@ A documented winner backed by a reconciled paid total can corroborate a zero-pai
 a historical results record that identifies the winner as an amateur and confirms zero payment.
 
 The optional `payout_backfill_editions.csv` gives independent paid totals and winner IDs (separated
-by `|`), with edition dates, source URL and retrieval timestamp. Without a documented paid total,
-the loader records the advertised-purse check. The loader inventories and reports each repair and
-the sources it reads for validation. Missing or contradictory required evidence rejects the repair.
+by `|`), with edition dates, source URL and retrieval timestamp. The loader also checks independent
+paid totals and winner IDs in `historical_payout_editions.csv` against its season and source URL,
+including when the companion player CSV is missing. Without a documented paid total, the loader
+records the advertised-purse check. Missing or contradictory required evidence rejects the repair.
+The loader inventories and reports each repair and the sources it reads for validation. When a
+retained archive board exactly matches a repair reconciled to the cent, `coverage.csv` records the
+verification under the edition ID alongside the repair disposition.
 
 `identity_overrides.csv` holds the dated evidence that a published name means one player id:
 `effective_from` and `effective_to` are ISO dates, inclusive, and a blank `effective_to` is
@@ -631,7 +635,7 @@ zero-filled and nothing raises.
 | `tour_departures.csv`, `tour_graduates.csv` | `status`, `graduates` are empty |
 | `historical_field_corrections.csv` | archive rows without an id resolve by override or name only |
 | `historical_payout_editions.csv` | the boards cannot be reconciled, so they are not applied (the boards file's coverage row says so); schedule purses are as published |
-| `historical_payout_players.csv` | the ordinary archive, backfill and results selection applies |
+| `historical_payout_players.csv` | the ordinary archive, backfill and results selection applies, with purses and independent paid totals still available from the edition CSV |
 | a payout backfill or required evidence | no `verified backfill` rows for that edition; the archive's fallback guard still applies |
 | `identity_overrides.csv` | names resolve by directory match only, so namesakes stay unresolved |
 | `entry_form.xlsx` | `groups` is empty |
