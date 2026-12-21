@@ -1453,30 +1453,48 @@ an input root whose `manual/entry_form.xlsx` is that season's form.
 
 ### Archived training profile
 
-For each historical form, stage the owner’s read-only DuckDB, form and reviewed form identity
-overrides, dated graduate, card and status CSVs, raw college classes, PGA and developmental
-calendars, feeder finals, and original payout boards and field corrections under a private
-input root. Include the feeder player directories for college resolution. Follow the existing
-portable paths and use the 2026 public schedule for that year. Use original captures and the
-two frozen reference reports only as the respective input and ledger sources.
+From a clean checkout, stage the owner’s offline package under `data/private/`. Put each form’s
+input tree in `archive/2024`, `archive/2025` or `archive/2026`. Stage the read-only DuckDB,
+form, reviewed form overrides, graduate, card and status CSVs, raw college classes, feeder
+player directories and finals, calendars, and original payout boards and field corrections at
+their input paths. Use `raw/pgatour-public/2026/schedule.json` for the 2026 calendar.
+[Input paths and capture formats](data-source.md#portable-baseline-inputs)
 
-- Write `archived-sources.json` with `required` listing the relative file paths to hash and use.
-  Record the 61 excluded early editions in `excluded_editions`, and use
-  `unlinked_unpaid_editions` for the retained payout boards whose annual start counts cover
-  identified players only. The event fit still requires a complete field. Map each 2026 purse
-  adjustment to its raw Official Money leaderboard path in `paid_totals` for cent reconciliation.
-- Use `"input_profile": "archived-v1"`, an explicit target season and a January 1 cutoff
-  such as `"2024-01-01T00:00:00Z"`. Historical captures can establish an event's close without
-  establishing publication time. The profile therefore requires diagnostic timing.
-- Fit from 2014 onward. Earlier results supply lags and earlier skill seasons count toward
-  experience. The first training season has an unavailable rolling share when its third payout
-  lag predates the archive. Use the owner’s frozen prior-purse event scopes for holdouts.
-  Replay the selected incumbent and each fixed `season_estimator` (`shared_core`,
-  `shared_pathways`, `interactions`, `separate`), plus lagged earnings, rolling earnings and
-  event-base, using the README command.
-  The ledger checks automatic selection independently. Compare challengers with the same
-  archive bytes and scope in their own backtest. Keep the portable comparison in a separate run.
-  The existing-field, world-top-50 and combined event columns require separate access evidence.
+The owner supplies one `archived-sources.json` in each input tree. Create and retain the
+coverage and disposition entries when reviewing the original source package, before staging
+the files in the checkout. The manifest uses these keys.
+
+| Key | JSON value and source |
+|---|---|
+| `expected_sources` | Array of relative paths exported from the reviewed source package. Include the whole benchmark inventory, especially standalone sources such as `manual/tour_graduates.csv`, player directories, field corrections and selected payout repairs. Keep this list when a staging copy is incomplete. |
+| `required` | Array of relative paths staged for the run, normally the same list. The loader hashes each file and requires the database, form, cards and a college CSV. Retained feeder finals and payouts must have calendar entries even if a calendar is omitted from this list. An early year with no observed payouts needs no substitute calendar or synthetic results. |
+| `excluded_editions` | Array of PGA edition IDs excluded from annual scope. Use the owner’s reviewed early-edition dispositions, identified by comparing the historical calendars with the retained payout boards and auditing paid identities and totals against the purse or official total. The benchmark excludes 37 editions lacking payout boards, 16 with unreconciled payouts and eight with unresolved paid identities. |
+| `unlinked_unpaid_editions` | Array of retained edition IDs with reconciled money and unresolved unpaid entrants, identified from the original boards after applying reviewed identity and finish corrections. The 43 benchmark editions supply annual counts for identified players. The event fit still requires complete fields. |
+| `paid_totals` | Object mapping edition IDs to the relative paths of raw Official Money leaderboards. The owner supplies the three 2026 checks from the archive's payout review. The loader reconciles each board to its recorded total to the cent. |
+| `retrospective_closes` | Object mapping feeder-final paths to lowercase SHA-256 digests of the original JSON envelopes. For this diagnostic replay, the owner reviews finals captured after the last benchmark cutoff whose calendar close was in an earlier year. Use the calendar and envelope `downloaded` timestamp to identify those finals and `shasum -a 256` on each original file. The loader records the assumed close and verifies the digest. |
+
+The date of a recorded feeder observation controls its availability by default. Its event
+close determines the season it describes. The digest-bound exception assumes the designated
+retrospective finals were observable at close. Raw college links use archived directory
+identities and feeder names observable by the class evidence date. A form override establishes
+the identity of a form entry. The dated replay leaves one 2021 class link unresolved because
+the first matching feeder result closed in 2022. This changes forecasts from fits that use
+college strength. The profile requires diagnostic timing.
+
+In `data/private/archive-runs.json`, use the owner’s archived prior-purse scope and each
+corresponding input tree (for example, `"input_root": "archive/2024"`). Set
+`"input_profile": "archived-v1"`, `"evidence": "real"`, seed 11, the target season and its
+January 1 UTC cutoff. Fit from 2014 onward. Earlier payouts supply lags and earlier skill
+seasons count toward experience. The first rolling share is unavailable if its third payout
+lag predates the archive.
+
+Use the README backtest command for lagged earnings, rolling earnings, event-base and five
+incumbent specs per form. Set `season_estimator` to `shared_core`, `shared_pathways`,
+`interactions` or `separate` in the four fixed fits and omit it for automatic selection.
+Use the frozen forecast and pick CSVs only as ledger references. The existing-field,
+world-top-50 and combined event columns require separate access evidence. For challenger
+scoring, use the same archive bytes and scope and run backtest without `--reference`.
+Report portable-profile comparisons in a separate registry and ledger.
 
 ### Rulings
 

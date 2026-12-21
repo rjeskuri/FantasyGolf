@@ -59,10 +59,11 @@ or `"real"` when the input root's `manual/entry_form.xlsx` is that season's actu
 
 ### Backtest
 
-For the 2024–2026 archived benchmark, stage the owner’s source snapshots and a
-private `archived-sources.json` for each form. Use `"input_profile": "archived-v1"`
-in each run spec and the frozen prior-purse scope. The profile records diagnostic
-timing and has its own comparison key. [Archive setup](docs/design.md#archived-training-profile)
+For the 2024–2026 archived benchmark, stage the owner’s source snapshots, independent
+coverage lists and reviewed payout dispositions for each form. Use
+`"input_profile": "archived-v1"` and the owner’s prior-purse scope in each run spec.
+The profile records diagnostic timing and has its own comparison key.
+[Archive setup and manifest schema](docs/design.md#archived-training-profile)
 
 ```sh
 uv run fantasygolf backtest --manifest data/private/archive-runs.json --offline \

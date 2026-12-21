@@ -59,7 +59,7 @@ IDENTITY = ("inputs", "model", "rules")  # with the spec; `code` and `environmen
 MODEL_MODULES = (baseline_features, baseline_models)
 # Only these reviewed archive-only revisions preserve the preceding portable fingerprints.
 PORTABLE_MODEL_SOURCES = {
-    "aaaea326303f029117ee478339dfc408d715b28c022c899068cc845a71b46b21":
+    "0b1029bfec0dba45fa9a0d6f6c6ec669097d456e2e9faf0764ca56c69daad349":
         "41e474bb57151fe6ea93d53e712b11ead5b75de4419dff47a3a3d9c86c4c93ce",
     "47fef2fb281b74de7e59555aec24463db126fdef96d75862680b744f7cadcdfa":
         "3937680cb0a91201eb10ade8baa0fc2e29c6cbdcd38a784b76b4d6842edb6e48",
@@ -402,7 +402,10 @@ def _run(
             changed = sorted(n for n in digests if registered["outputs"].get(n) != digests[n])
             raise ValueError(f"run {record['run_id']} does not reproduce {', '.join(changed)}")
         return registered, record, bundle
-    manifest_text = _json({**(registered or record), "outputs": digests})
+    completed = {**(registered or record), "outputs": digests}
+    if "selected_estimator" in record:
+        completed["selected_estimator"] = record["selected_estimator"]
+    manifest_text = _json(completed)
     _write(root / record["run_id"], {**files, MANIFEST: manifest_text})
     return json.loads(manifest_text), record, bundle
 

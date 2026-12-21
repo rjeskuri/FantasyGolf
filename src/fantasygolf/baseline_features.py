@@ -666,10 +666,11 @@ def _season(
 
 def _feeder(results: pd.DataFrame, year: int, known_by: pd.Timestamp) -> pd.DataFrame:
     """Korn Ferry and Q-school features of the players with a result in `year - 1`."""
+    closed = "closed_on" if "closed_on" in results else "known_on"
     history = results.loc[
-        results["known_on"].lt(pd.Timestamp(year, 1, 1)) & results["known_on"].le(known_by)
+        results[closed].lt(pd.Timestamp(year, 1, 1)) & results["known_on"].le(known_by)
     ]
-    last = history.loc[history["known_on"].ge(pd.Timestamp(year - 1, 1, 1))]
+    last = history.loc[history[closed].ge(pd.Timestamp(year - 1, 1, 1))]
     current = last.loc[last["route"].eq("kft")]
     by = current.groupby("player_id")
     f = pd.DataFrame(index=pd.Index(last["player_id"].unique(), name="player_id"))
@@ -681,7 +682,7 @@ def _feeder(results: pd.DataFrame, year: int, known_by: pd.Timestamp) -> pd.Data
     f["kft_top10s"] = current["finish"].le(10).groupby(current["player_id"]).sum()
     f["kft_top10"] = f["kft_top10s"] / (f["kft_starts"] + 3)
     f["kft_finish"] = by["percentile"].mean()
-    two_back = history["known_on"].between(
+    two_back = history[closed].between(
         pd.Timestamp(year - 2, 1, 1), pd.Timestamp(year - 1, 1, 1), inclusive="left"
     )
     older = history.loc[history["route"].eq("kft") & two_back].groupby("player_id")
