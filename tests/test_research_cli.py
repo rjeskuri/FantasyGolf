@@ -488,12 +488,16 @@ def test_missing_payouts_preserve_a_forecast_cohort_gap(work, tmp_path):
 
     assert predict(spec, out) == 0
 
-    assert manifest_of(out)["season"] == 2027
+    manifest = manifest_of(out)
+    assert manifest["season"] == 2027
+    assert manifest["feature_mode"] == "complete-coverage"
     forecasts = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")
-    assert forecasts.loc[pid(1, 1), "expected_points"] == 0  # Skill keeps him in the cohort.
+    skill = forecasts.loc[pid(1, 1)]  # Skill keeps him in the cohort.
+    assert pd.isna(skill["expected_points"])
+    assert skill["reason"] == "no lag1_share_bps"
     gap = forecasts.loc[pid(12, 1)]  # Form only, with no skill season.
     assert pd.isna(gap["expected_points"])
-    assert isinstance(gap["reason"], str) and gap["reason"].strip()
+    assert gap["reason"] == "no season-2027 feature row: not in that season's cohort"
 
 
 def test_target_season_labels_cannot_change_draft_forecasts(tmp_path):
