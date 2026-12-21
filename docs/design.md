@@ -1308,7 +1308,7 @@ They write the registry and, for `backtest`, the ledger or the evaluation report
 | `target_season` | Optional integer. January 1 of this season selects the forecast season via `fit_before`. The declared cutoff controls the target row's dated evidence and the local date limit for complete event history. With a legacy date-only spec, `fit_before` is `cutoff` and the forecast season is the first starting on or after that date. |
 | `seed` | integer, passed to `forecast` |
 | `scope` | `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`: the season's events, purse assumptions and KFGL weights, the `ForecastScope` events |
-| `draft_evidence` | Optional path to a snapshot store's `manifests/` selection JSON, relative to the spec when given as a relative path. Requires `target_season`. Each supplied event has `event_id`, `start_date` and `weight`. |
+| `draft_evidence` | Optional path to a snapshot store's `manifests/` selection JSON, relative to the spec when given as a relative path. Requires `target_season`. Each supplied event has `event_id`, `start_date`, `weight` and optionally `event_class` (`major`, `signature_or_players`, `additional` or `regular`). |
 | `status` | optional: `prospective` or `exploratory` asks for that status (below) |
 | `timing` | optional: `preseason` (default), a forecast made at the cutoff, or `diagnostic`, one made with hindsight (realized purses, a declared field) |
 | `evidence` | optional: `proxy` (default) or `real`, when the input root's entry form is the season's actual form |
@@ -1351,8 +1351,11 @@ Frozen runs compare on their resolved scope, purse provenance, cutoff and mapped
 Replay checks the selection's decision instant, each referenced snapshot's hash and selected
 row, and the registered CSV hashes against regenerated and persisted files. Input identity
 includes the selection bytes. Events dated on or before the cutoff's local date are listed as
-`already_started`. A remaining event uses its published purse, then the latest earlier matching
-series and class, then the latest earlier season's class mean from completed regular events.
+`already_started`. A declared class from the decision calendar sets the class for purse fallback
+and forecasts and is part of the registered scope, rules hash and comparison key. For events
+without a declaration, class inference uses the earlier series history, known major series and
+the supplied weight. A remaining event uses its published purse, then the latest earlier matching
+series and class, then the latest earlier season's class mean from completed regular-season events.
 Prior prices come from the historical calendar, with eligible frozen observations taking
 precedence. The manifest names the source and event IDs. An unresolved purse leaves event and
 season points blank while keeping supported start probabilities.
@@ -1870,8 +1873,9 @@ and its opposite field has a higher start probability than a week with one event
 Registered fits use each prior season's preseason cohort at audited events whose fields closed
 before the decision date. A dated week with an incomplete field is omitted so absence can label
 no start. A player-week with two starts is omitted in full. Historical access status is unknown.
-Forecasts map frozen fields and routes through the player crosswalk. Ambiguous IDs and conflicts
-between a listing and an exclusion stay unknown. General availability notices are informational.
+Forecasts map frozen fields and routes through the player crosswalk, which includes canonical
+PGA Tour IDs resolved from the draft form. Ambiguous IDs and conflicts between a listing and an
+exclusion stay unknown. General availability notices are informational.
 Documented event exclusions zero the corresponding choice. The weekly fit groups opposite-field
 events with regular events and shares conditional earnings with `event-base-v1`.
 

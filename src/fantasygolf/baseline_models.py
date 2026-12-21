@@ -53,6 +53,7 @@ FIRST_FOLD = 2018
 SELECTION_COHORTS = ("established", "limited with feeder")
 
 # event-base-v1, frozen from the reference `event_forecast.event_frames` and `run_events`.
+EVENT_CLASSES = ("major", "signature_or_players", "additional", "regular")
 EVENT_FEATURES = [
     "previous_class_rate",
     "previous_field_size",
@@ -82,7 +83,7 @@ EVENT_VALUES = ["p_start", "conditional_share", "points_if_started", "expected_p
 class ForecastScope:
     """What every method shares: `candidates` (player ids, the rows of every output) and
     `events`, the forecast season's events with `event_id`, `start_date`, `purse` (the purse
-    assumption) and `weight`."""
+    assumption), `weight` and an optional decision-time `event_class`."""
 
     candidates: tuple[str, ...]
     events: pd.DataFrame
@@ -141,7 +142,10 @@ def forecast(
     data = features.features.merge(features.labels[[*KEY, "share_bps"]], on=KEY, validate="1:1")
     data = data.loc[data["year"].le(season)].reset_index(drop=True)
     current = data.loc[data["year"].eq(season)].set_index("player_id")
-    scope_events = scope.events[["event_id", "start_date", "purse", "weight"]].assign(
+    event_columns = ["event_id", "start_date", "purse", "weight"]
+    if "event_class" in scope.events:
+        event_columns.append("event_class")
+    scope_events = scope.events[event_columns].assign(
         start_date=lambda e: pd.to_datetime(e["start_date"]),
         purse=lambda e: e["purse"].astype(float),
     )
@@ -332,7 +336,7 @@ def _kinds(series: pd.Series, weight: pd.Series, fedex: pd.Series, name: pd.Seri
 
 
 def _describe(events: pd.DataFrame, schedules: pd.DataFrame, *, prior_season=None) -> pd.DataFrame:
-    """`events` (with `event_id` and `weight`) with their `series` and `kind`."""
+    """Add `series` and `kind`, honoring any class declared in the supplied events."""
     series = events["event_id"].map(_series)
     listed = schedules.drop_duplicates("event_id").set_index("event_id")
     keys = events["event_id"]
@@ -347,6 +351,9 @@ def _describe(events: pd.DataFrame, schedules: pd.DataFrame, *, prior_season=Non
         keys.map(listed["fedex_points"]),
         keys.map(listed["name"]),
     )
+    if "event_class" in events:
+        declared = events["event_class"]
+        kind = declared.where(declared.notna(), kind)
     return events.assign(series=series, kind=kind)
 
 

@@ -40,7 +40,7 @@ from fantasygolf.entry_form import GROUPS
 from fantasygolf.event_draws import KEY, EventDraws
 from fantasygolf.picks import rank_tiers
 from fantasygolf.research_evaluation import evaluate
-from fantasygolf.research_inputs import InputBundle, load_inputs
+from fantasygolf.research_inputs import PLAYER_ID, InputBundle, load_inputs
 from fantasygolf.sources import access, snapshots
 
 MANIFEST = "manifest.json"
@@ -490,11 +490,9 @@ def _draft_scope(spec, bundle, cutoff, observed):
             remaining.append(event)
     season = spec["target_season"]
     schedules = bundle.features["schedules"]
-    target = _describe(
-        pd.DataFrame(remaining, columns=["event_id", "start_date", "weight"]),
-        schedules,
-        prior_season=season,
-    ).assign(year=season)
+    calendar = pd.DataFrame(remaining, columns=["event_id", "start_date", "weight", "event_class"])
+    target = _describe(calendar, schedules, prior_season=season)
+    target = target.drop(columns="event_class").assign(year=season)
     rules = baseline_features._event_rules(schedules)
     playoff = rules["start_date"].where(rules["series"].eq(baseline_features.PLAYOFF))
     boundary = playoff.groupby(rules["year"]).transform("min")
@@ -544,14 +542,16 @@ def _draft_access(scope, bundle, season, observed):
         raw = str(value).strip().removeprefix("pgatour:")
         return raw.zfill(5) if raw.isascii() and raw.isdecimal() else None
 
+    candidates = set(bundle.groups["player_id"].dropna())
+    directory = set(bundle.features["players"]["player_id"].dropna())
     links = defaultdict(set)
-    for pid in bundle.features["players"]["player_id"].dropna():
-        links[source_id(pid)].add(pid)
+    for pid in directory | candidates:
+        if isinstance(pid, str) and PLAYER_ID.fullmatch(pid) and pid != "pgatour:00000":
+            links[pid.removeprefix("pgatour:")].add(pid)
     identity = bundle.features["identity"]
     xref = identity.loc[identity["source"].eq("pgatour")].dropna(subset=["player_id"])
     for row in xref.itertuples():
         links[source_id(row.source_player_id)].add(row.player_id)
-    candidates = set(bundle.groups["player_id"].dropna())
     rows = []
     for event in scope["events"]:
         eid, claims = event["event_id"], defaultdict(set)
@@ -601,10 +601,14 @@ def _validate(spec) -> dict:
     if (frozen or spec["method"] == baseline_models.WEEKLY) and "target_season" not in spec:
         raise ValueError("draft evidence and weekly choice require an explicit target_season")
     keys = set(EVENT_KEYS) - ({"purse"} if frozen else set())
+    optional = {"event_class"} if frozen else set()
     seen = {weekly_choice.NO_START}
     for event in events:
-        if not isinstance(event, dict) or set(event) != keys:
-            raise ValueError(f"every scope event has exactly {sorted(keys)}, got {event!r}")
+        if not isinstance(event, dict) or set(event) - optional != keys:
+            extra = " and may include event_class" if frozen else ""
+            raise ValueError(f"every scope event requires {sorted(keys)}{extra}, got {event!r}")
+        if "event_class" in event and event["event_class"] not in baseline_models.EVENT_CLASSES:
+            raise ValueError(f"event_class must be one of {baseline_models.EVENT_CLASSES}")
         date.fromisoformat(event["start_date"])
         numbers = (event[k] for k in keys & {"weight", "purse"})
         if not all(isinstance(n, int | float) and math.isfinite(n) for n in numbers):
@@ -659,7 +663,7 @@ def _outputs(record: dict, bundle: InputBundle, access_rows) -> dict[str, bytes]
     """The run's player, pick and supported event outputs as bytes."""
     groups = bundle.groups
     candidates = tuple(sorted(groups["player_id"].dropna().unique()))
-    events = pd.DataFrame(record["scope"]["events"], columns=list(EVENT_KEYS))
+    events = pd.DataFrame(record["scope"]["events"], columns=[*EVENT_KEYS, "event_class"])
     target_season = record["spec"].get("target_season")
     fit_before = (
         record["cutoff"] if target_season is None else date(target_season, 1, 1).isoformat()

@@ -59,10 +59,13 @@ or `"real"` when the input root's `manual/entry_form.xlsx` is that season's actu
 
 For a frozen draft run, set `"method": "weekly-choice-v1"` and add `"draft_evidence"` with the
 selection JSON path relative to the spec. Keep `target_season` and its offset-aware cutoff, and
-supply calendar events with `event_id`, `start_date` and `weight`. The manifest records events on
-or before the cutoff date as `already_started` and resolves remaining purses from the frozen
-publication, a prior matching edition, or the latest prior class mean. Unavailable points stay
-blank. Event methods write `event_forecasts.csv` with `player_id`, `event_id`, `p_start` and
+supply calendar events with `event_id`, `start_date` and `weight`. An optional `event_class` from
+the decision-time calendar (`major`, `signature_or_players`, `additional` or `regular`) sets the
+class for purse fallback and forecasts. If omitted, the run infers the class using earlier
+editions and the supplied weight. The manifest records events on or before the cutoff date as
+`already_started` and resolves remaining purses from the frozen publication, a prior matching
+edition, or the latest prior class mean. Unavailable points stay blank. Event methods write
+`event_forecasts.csv` with `player_id`, `event_id`, `p_start` and
 `expected_points`. Weekly choice also writes `weekly_choices.csv` with a `NO_START` row in each
 player-week. Replay with the same offline command and inspect `draft_evidence` in the manifest
 for selection, access and purse coverage and unresolved events.
