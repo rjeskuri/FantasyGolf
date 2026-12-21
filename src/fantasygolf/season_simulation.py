@@ -21,6 +21,7 @@ from fantasygolf.event_draws import (
     COVERAGE_COLUMNS,
     KEY,
     MODES,
+    MONEY,
     EventDraws,
     format_disposition,
 )
@@ -33,12 +34,12 @@ ORDERING_VERSION = "round-score-v1"
 MECHANISM_VERSION = "round-score-mechanisms-v1"
 KERNEL_COLUMNS = [
     "player_id", "status", "order", "position", "rounds_played", "strokes", "cut_strokes",
-    "official_usd", "bonus_usd", "eligible_usd", "points", "available", "reason",
+    *MONEY, "available", "reason",
 ]  # fmt: skip
 START_COLUMNS = ["draw_id", "week", "event_id", "player_id", "team_id"]
 RESULT_COLUMNS = [
     *KEY, "week", *COMMON_RESULT_COLUMNS[len(KEY):],
-    "team_id", "skill", "rounds_played", "strokes", "cut_strokes", "bonus_usd", "format_version",
+    "team_id", "skill", "rounds_played", "strokes", "cut_strokes", "format_version",
 ]  # fmt: skip
 PATH_KEY = ["draw_id", "player_id", "date"]
 

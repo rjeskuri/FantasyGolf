@@ -21,16 +21,21 @@ from fantasygolf.event_draws import (
     COVERAGE_COLUMNS,
     KEY,
     MODES,
-    MONEY,
-    RESULT_COLUMNS,
     UNSUPPORTED,
     EventDraws,
     format_disposition,
+)
+from fantasygolf.event_draws import (
+    RESULT_COLUMNS as COMMON_RESULT_COLUMNS,
 )
 from fantasygolf.event_scoring import EventRules, settle_event
 
 ORDERING_VERSION = "plackett-luce-v1"
 STATUSES = ("finished", "cut", "withdrawn")
+MONEY = ["official_usd", "bonus_usd", "eligible_usd", "points"]
+RESULT_COLUMNS = [
+    *COMMON_RESULT_COLUMNS,
+]
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -192,6 +197,11 @@ def _settle(work: pd.DataFrame, event_rules: Mapping[str, EventSetup]) -> pd.Dat
     rows["draw_id"] = np.concatenate(draws)
     rows["event_id"] = np.concatenate(events)
 
+    bonus = rows["kind"] == "bonus"
+    # Unsupported formats have no payout kind and unknown amounts in both columns.
+    rows["bonus_usd"] = rows["official_usd"].where(bonus | rows["kind"].isna(), 0.0)
+    rows["official_usd"] = rows["official_usd"].mask(bonus, 0.0)
+
     by = rows.groupby(KEY, sort=False)
     out = by[MONEY].sum().mask(rows[MONEY].isna().groupby([rows[k] for k in KEY]).any())
     out["available"] = by["available"].all()
@@ -213,6 +223,7 @@ def _individual_only(finishes: pd.DataFrame, rules: EventRules) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "player_id": finishes["player_id"],
+            "kind": None,
             "official_usd": math.nan,
             "eligible_usd": math.nan,
             "points": math.nan,

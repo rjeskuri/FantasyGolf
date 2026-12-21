@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 KEY = ["draw_id", "event_id", "player_id"]
-MONEY = ["official_usd", "eligible_usd", "points"]
+MONEY = ["official_usd", "bonus_usd", "eligible_usd", "points"]
 RESULT_COLUMNS = [
     *KEY,
     "status",

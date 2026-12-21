@@ -1543,8 +1543,8 @@ pays each partner the documented per-partner amount once.
 
 - a tie of n at position p pools the documented amounts of p .. p+n-1 and splits them evenly, and
   positions past the schedule pay 0;
-- a cut entrant gets the missed-cut payment under the rule's eligibility; a withdrawn entrant is
-  paid nothing, no missed-cut payment either;
+- a cut entrant gets the missed-cut payment under the rule's eligibility. A withdrawn entrant
+  receives zero purse money, including zero missed-cut payment;
 - `official_usd` is purse money only (position or missed cut); a documented bonus is paid to an
   entrant, whatever his status, in `bonus_usd`, and never in `official_usd`, `eligible_usd` or
   `points`;
@@ -1564,11 +1564,11 @@ Both models return one `results` row per `fields` start, in input order, and car
 |---|---|
 | `draw_id`, `event_id`, `player_id`, `week` | the start, with `week` present when supplied (required by the season simulator) |
 | `status`, `order`, `position` | `status` is `finished`, `cut`, `withdrawn` or null for an unsupported format. `order` runs from 1 through the number of finishers and cuts, per competition unit. `position` is the best occupied order in a finisher's tie block and is null for cuts and withdrawals. |
-| `official_usd`, `eligible_usd`, `points`, `available`, `reason` | settlement amounts and the kernel's availability and reason |
+| `official_usd`, `bonus_usd`, `eligible_usd`, `points`, `available`, `reason` | purse money, separate bonus payments, KFGL-eligible money, points and the kernel's availability and reason |
 | `rule_version`, `mechanism_version`, `ordering_version` | settlement rules, the simulator's cut/tie/withdrawal mechanisms and its ordering algorithm, respectively |
 
 Season results add `team_id` (NaN when absent), `skill`, `rounds_played` (float), `strokes`,
-`cut_strokes`, `bonus_usd` and the input `format_version`. Their `mechanism_version` is
+`cut_strokes` and the input `format_version`. Their `mechanism_version` is
 `round-score-mechanisms-v1`, which identifies the score-based cut and ties, best-ball team handling
 and withdrawal timing. Their `ordering_version` is `round-score-v1`. `finish_event` returns
 `player_id` and the finish and settlement columns, including `order`.
@@ -1923,18 +1923,25 @@ draw's finishes.
 
 ### Results
 
-PL uses the shared result schema and registers through `research.register_draws`. Its rows keep
-the `EventSetup.mechanism_version` and PL's `ORDERING_VERSION`. PL sums each money or points column
-over the player's kernel rows, propagating unknown amounts. `available` requires all of the
-player's kernel rows to be available. A withdrawal zeros the known amounts.
+`EventDraws.results` has `draw_id`, `event_id`, `player_id` (`week` when given), `status`
+(`finished` | `cut` | `withdrawn`), `order` (NaN when withdrawn), `position` (finished players
+only, else NaN), `official_usd`, `bonus_usd`, `eligible_usd`, `points`, `available` (all of the
+player's kernel rows), `reason`, `rule_version`, `mechanism_version` and `ordering_version`.
+Rows keep the order of `fields`, and empty results retain these columns.
 
-Match play, team and other unsupported formats retain their entrants and carry an
-`unsupported_format` coverage disposition with a reason. Status, order, position and amounts are
-missing. Team coverage cites `ORDERING_VERSION` because team partners require a shared finish.
-For a supported format with an unresolved scoring rule, PL keeps its simulated ranks and reports
-the kernel's row availability, reason and any unknown amounts.
+`official_usd` sums finish payouts and missed-cut payments. `bonus_usd` sums bonus payments and
+is zero for a supported player with no bonus. `eligible_usd` and `points` sum their respective
+values over the player's kernel rows. Each total is NaN if any of its contributing values is
+unknown. For a withdrawn entrant, known dollar and point totals are zero and unknown totals
+remain NaN.
 
-### Model scope
+Unsupported formats such as match play keep a row per entrant with `available` False, NaN for
+all dollar and point totals, and the kernel's reason. PL also reports `team` events as
+unavailable with a reason naming `ORDERING_VERSION`, since partners must share one finish. An
+unresolved scoring rule, such as a missing event-class weight, preserves known dollars along
+with the kernel's `available` flag, reason and unknown values.
+
+### Not a round-score simulator
 
 PL draws finishing orders directly from one strength per player; it simulates no scores. So it
 has no course, round or weather effects and no score-based cut line or ties: the cut is a fixed
@@ -1943,6 +1950,11 @@ count of positions plus ties, and ties are a per-pair chance, both approximation
 and the cut from simulated round scores and carries player form across a season; this challenger
 draws every event independently given the strengths. Both return `EventDraws` keyed the same way
 and settle through `settle_event`, so they compare on identical keys.
+
+PL records match play, team and other unsupported formats as `unsupported_format` in `coverage`.
+Their result rows have missing status, order and position. Events with supported formats keep
+their simulated ranks when a scoring rule is unresolved. Use `research.register_draws` to register
+PL draws, coverage and version metadata.
 
 ### Rulings
 
