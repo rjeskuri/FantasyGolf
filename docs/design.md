@@ -784,7 +784,8 @@ Realized outcomes, kept apart from the features: no name is in both.
   match`; the reviewed boards, which replace the archive for their event whatever its status; and
   `main.results` rows for events that neither the archive (any status) nor a board covers. An
   archive event that failed its audit is therefore left out rather than refilled. Unresolved rows
-  stay, with a missing `player_id`. Event-level purse reconciliation is the model's step.
+  stay, with a missing `player_id`. The loader validates reviewed boards to the cent against
+  their editions' `official_total`. The model reconciles archive and results boards to the purse.
 - `resolution` says how `player_id` was found: `source_id` (the source carried it),
   `field_correction`, `override` or `name_match` (see Identity resolution); missing when
   unresolved. A consumer that trusts only dated evidence drops `name_match` rows.
@@ -850,8 +851,9 @@ what was observed apart from what the incumbent imputed. The module imports noth
 
 | name | does |
 |---|---|
-| `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1") -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name (schedules, payouts, skill, graduates) through the decision season. `mode` is `incumbent-v1` or `strict-as-of`; any other mode, or a `decision_at` that is not an ISO date, raises `ValueError`. |
-| `FeatureBundle` | Frozen dataclass of three DataFrames with the same rows in the same order, keyed by `year` (int, the season forecast) and `player_id`: `features`, `labels`, `evidence`. |
+| `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1") -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name through the decision season. Accepts `incumbent-v1`, `strict-as-of` or `complete-coverage` and an ISO decision date. |
+| `FeatureBundle` | Frozen dataclass with `features`, `labels` and `evidence` keyed by `year` (the season forecast) and `player_id`, and `mode` naming the feature rules used. |
+| `event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> DataFrame` | One row per expected regular-season edition, or per distinct id in an explicit scope. Includes editions without payouts. |
 
 - `features`: what is known before the season (below). No outcome is a feature, and no column is
   in both `features` and `labels`.
@@ -859,7 +861,8 @@ what was observed apart from what the incumbent imputed. The module imports noth
   `target_sg` (the season's strokes-gained total).
 - `evidence`: one boolean column per feature, named like it. True where the value rests on
   observed inputs (a documented zero included), False where it was imputed or its input is
-  unavailable. It is the same in both modes and True exactly where `strict-as-of` has a value.
+  unavailable. `incumbent-v1` and `strict-as-of` share masks. `complete-coverage` also masks
+  lags whose season fails the corresponding coverage check.
 
 ### Seasons, cutoffs and cohorts
 
@@ -876,24 +879,75 @@ what was observed apart from what the incumbent imputed. The module imports noth
   season only the entry-form candidates with a `player_id`. Nothing from season `Y` or later
   reaches row `Y`'s features, evidence or cohort, so appending seasons changes no earlier row.
 
-### Counted events and labels
+### Event calendar and weights
 
-- An event counts when it is `COMPLETED`, starts in its season's calendar year, has published
-  FedEx points (series 027, 028 and 060 need none, nor a 2027 `Additional Event`) and starts
-  before the season's first series-027 (playoff) event.
-- Weight 0.75 for a major (series 014, 026, 033, 100; the 2020-21 second-staging ids map to their
-  series), 0.6 for THE PLAYERS (011), the 2023 designated events and from 2024 a `700 pts` event,
-  1.0 otherwise.
-- It counts only when reconciled (paid total within 97-103% of the purse, a reviewed board, which
-  `load_inputs` reconciled to the cent, or any 2026 event, the reference's exemption) with no paid
-  row lacking a `player_id`, no missing money, no player listed twice and a positive purse.
-- A missed cut (`CUT`, `MC`, `MISSED CUT`) earns 0 KFGL money and a `DNS` row is no start.
-  `points` = money x weight; the budget is the sum of purse x weight over the season's counted
-  events; `exposure` = entered weighted purse / budget, `share_bps` = 1e4 x points / budget,
-  `conditional_bps` = 1e4 x points / entered weighted purse.
-- A season's outcomes are known when it has at least one counted event. In a known past season a
-  cohort member who did not start has 0 for every label but `conditional_bps` (missing); a season
-  with no counted event has unknown labels. `target_sg` is the published total, else missing.
+- The regular scope starts from the season's schedule. Editions must start in the season's
+  calendar year and have published FedEx points. Series 027, 028 and 060 and 2027 events named
+  `Additional Event` are exempt from the points requirement. The first series-027 playoff
+  start ends the scope. A missing, undated, conflicting or otherwise unsupported playoff
+  boundary leaves regular-season eligibility unknown. The boundary must be `COMPLETED`.
+- `event_coverage` uses the cached `raw/analytics-schedules/<year>.json` and
+  `raw/pgatour-public/<year>/schedule.json` calendars. It retains expected editions with missing
+  or unsupported evidence, including unfinished and undated editions. A documented cancellation
+  in a supported calendar drops out of the default scope, as do wraparound starts from another
+  calendar year and events at or after the playoff boundary.
+- `event_ids` defines the scope directly, including fall or playoff editions if requested.
+  Unknown and canceled editions get their own ineligible rows. The edition must still appear in
+  the requested season's supported calendar with valid dates and completed status.
+- Weight 0.75 for a major (series 014, 026, 033, 100), 0.6 for THE PLAYERS (011), the 2023
+  designated events and from 2024 a `700 pts` event, and 1.0 otherwise. The 2020–21
+  second-staging ids map to their historical series.
+
+### Event coverage columns
+
+| column | evidence |
+|---|---|
+| `year`, `event_id`, `series` | Requested season, edition id and historical series after aliasing. |
+| `start_date`, `end_date`, `calendar_source` | Scheduled dates and the retained calendar file. A conflicting calendar still fails the audit. |
+| `weight`, `purse`, `purse_source` | League weight, available purse used for the budget and its source (`reviewed edition` or `schedule`). |
+| `source`, `paid_total` | Payout board source or conflicting source names, and the sum of available numeric money before league adjustments. A partial sum can appear for an incomplete board. |
+| `reconciliation_basis`, `reconciled` | The basis (`purse` or `reviewed total`) and whether the money total clears that check. |
+| `payout_complete` | Supported, dated, completed edition with a positive purse, a supported reconciled board, valid money, unique payouts and every positive payment resolved to a player. |
+| `field_complete` | Complete payout evidence and a matching `fields` roster with every starter resolved. `DNS` rows are excluded. An unresolved zero-dollar starter can leave the payout complete. |
+| `eligible` | Complete payout evidence and an established playoff boundary for the default scope. An explicit scope needs no playoff boundary. |
+| `reason` | First calendar, payout, boundary or entrant gap. Empty when all checks pass. |
+
+`archive` and `results` boards reconcile when their total is 97–103% of the purse. A `reviewed
+board` carries the loader's cent-level reconciliation against the independently declared
+`official_total`, which can differ from the purse. Strict coverage accepts this reconciliation
+and still checks the board and purse. Missing, nonfinite or negative money, duplicate or
+conflicting payouts, unsupported boards and unresolved positive payments block payout
+completeness even when the available money adds up. The historical 2026 exemption applies only
+to the frozen calculation.
+
+### Annual labels and `complete-coverage` features
+
+The budget is the sum of purse x weight over counted editions. A missed cut (`CUT`, `MC`,
+`MISSED CUT`) earns 0 KFGL money. `points` = money x weight, `share_bps` = 1e4 x points / budget,
+`exposure` = entered weighted purse / budget and `conditional_bps` = 1e4 x points / entered
+weighted purse.
+
+- `complete-coverage` requires a nonempty regular scope with every edition eligible and ended
+  by `decision_at` before producing annual `points`, `share_bps` or earnings lags. A missing
+  edition leaves the whole season's earnings unknown. Complete payout evidence gives a
+  documented non-earner zero even when an unresolved non-earner leaves the entrant roster
+  incomplete.
+- `exposure`, `starts`, `major_starts`, `conditional_bps` and the exposure and starts lags also
+  require complete fields for every edition. A documented non-starter has zero starts and
+  exposure. Its conditional share is missing because it has no entered purse. `target_sg`
+  comes from the published season total independently of payout and entrant coverage.
+- Missing season inputs stay missing in the features and their evidence masks are False. An
+  unknown earnings lag leaves its derived shares unknown, including `rolling_share_bps` if any
+  of the three seasons is missing. Documented zeroes retain True evidence masks.
+
+### Frozen event and label calculation
+
+`incumbent-v1` and `strict-as-of` count the completed, calendar-year editions before the
+completed series-027 boundary that pass the points rule and reconciliation. The frozen check
+accepts reviewed boards and exempts 2026 from the total check. It requires a positive purse, no
+missing money or duplicate player payouts, and resolved positive payments. At least one counted
+edition establishes the season budget and labels. The frozen labels treat an absent past player
+as a non-starter with zero earnings.
 
 ### Features: `incumbent-v1`
 
@@ -936,9 +990,9 @@ result, `previous_kft_scoring` without a `Y-2` result, the Q-school columns with
 
 ### Compatibility assumptions
 
-- Inputs are task 2's normalized tables. Payouts are what `load_inputs` keeps (audited archive,
-  reviewed boards, `main.results`) with its identity resolution; the reference's unreviewed
-  payout backfill is not in the bundle, and `fields` is not read.
+- The frozen paths use the normalized payouts and identity resolution from `load_inputs`
+  (audited archive, reviewed boards and `main.results`). Their participation history checks
+  entrant ids directly in payouts. `complete-coverage` also checks the normalized `fields`.
 - The bundle has no college classes, no PGA TOUR Q-school route (`load_inputs` labels every
   Q-school `kft_qschool`), no historical tour-card list and no entry-form ages. So
   `college_strength`, `pga_qschool` and `q_card` come out 0, pre-ranking card holders are not
@@ -1032,18 +1086,23 @@ their weight from the counted-event rules of Baseline features; scope events fro
 - `fit_before` is an ISO date; the forecast season is the first season starting on or after it:
   its year when it is 1 January, else the next (2023-12-01 and 2024-01-01 forecast 2024,
   2023-01-01 forecasts 2023).
-- Every model reads only seasons before the forecast season. The incumbent trains on the feature
-  rows of earlier seasons whose `share_bps` is known; the event model cuts schedules and payouts
-  to earlier seasons before counting events, and its event features of a season read only the
-  three seasons before it. The forecast season supplies features and nothing labelled; its
-  events come from the scope.
+- Every fit reads only seasons before the forecast season. The season model trains on rows
+  with known `share_bps`. Event features read the preceding three seasons. The forecast
+  season supplies preseason features and the forecast scope supplies its events.
 - incumbent-v1 scores folds `Y` = 2018 to season - 2, each fitted on the seasons before `Y` with
   known labels, then refits the selected model on every season before the forecast season. A
   fold without labelled rows or training rows is skipped; with no fold left it raises
   `ValueError`.
-- event-base-v1 fits once on every earlier season's event rows, the reference's final fold. Its
-  training events are the counted events of Baseline features whose non-`DNS` entrants all have
-  a `player_id`, the reference's `fields`.
+- In `complete-coverage`, event-base-v1 and the capped event benchmark use eligible past
+  editions with `field_complete` and an end date by the cutoff. These editions can supply
+  participation and conditional payout observations even if other boards in their season are
+  missing. A player absent from a complete field is a known non-starter for that edition.
+  Frozen fits use the reference's counted events with ids for every non-`DNS` entrant.
+- Each `complete-coverage` regression or classifier fits its own median fills and missingness
+  indicators on its training rows before scaling. Each season validation fold fits preprocessing
+  afresh, and the event payout fit uses only training starters. An entirely missing training
+  column uses a numeric zero placeholder with a missingness indicator. Validation and forecast
+  rows use the fitted transforms. Labels, raw lags and evidence masks retain their missingness.
 
 ### Selection
 
@@ -1055,9 +1114,12 @@ method it is given.
 
 ### Input and output contract
 
-- `features` is `build_features(inputs, ...)`'s bundle in `incumbent-v1` mode, whose model
-  columns are filled; `strict-as-of` leaves them missing, which the fits refuse. `inputs` is the
-  bundle it was built from: the event models read its schedules and payouts.
+- Use `build_features(inputs, ...)` in `incumbent-v1` for the filled frozen design or in
+  `complete-coverage` for research fits with training-only imputation. `strict-as-of` exposes
+  the unfilled legacy panel. `inputs` is the bundle the features were built from.
+- The direct earnings benchmarks use the available lag or rolling share as-is. An unavailable
+  share gives a missing forecast with a reason. Research fits with insufficient complete training
+  evidence also report an unavailable forecast.
 - `players`: one row per candidate, in `scope.candidates` order: `player_id`, `expected_points`,
   `expected_starts` (the sum of `p_start`), `reason`.
 - `events`: one row per candidate and scope event: `player_id`, `event_id`, `purse` and `weight`
@@ -1138,7 +1200,7 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 | `run_id` | the run's name in its registry: letters, digits, `.`, `_`, `-` |
 | `input_root` | an input root laid out like `data/` (Portable baseline inputs), read with `load_inputs` and never written to; a relative path resolves against the spec file's folder, never the working directory |
 | `method` | a `baseline_models` method, which names its version (`incumbent-v1`, `earnings-lag1`, ...) |
-| `cutoff` | ISO date; the season is the first starting on or after it (2027 for `2026-12-01`), as `forecast` reads `fit_before`; the features are `build_features(..., decision_at=cutoff)` in `incumbent-v1` mode |
+| `cutoff` | ISO date. The forecast season is the first starting on or after it (2027 for `2026-12-01`). The same cutoff is passed to feature building and fitting. |
 | `seed` | integer, passed to `forecast` |
 | `scope` | `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`: the season's events, purse assumptions and KFGL weights, the `ForecastScope` events |
 | `status` | optional: `prospective` or `exploratory` asks for that status (below) |
@@ -1157,9 +1219,9 @@ The candidates are the entry form's names that resolve to a `player_id`, sorted 
   forecasts go to the lower `player_id` (string order), whatever the form's order, through
   `picks.rank_tiers` on the candidates sorted by id. A name that resolves to no player is never
   picked; a group with no forecast candidate keeps its row with the other columns blank.
-- `manifest.json`: `run_id`, `method`, `cutoff`, `season`, `seed`, `scope`, `status`, `timing`,
-  `evidence`, `hashes`, `comparison_key`, `outputs` (file name -> sha256 of its bytes) and `spec`
-  (the spec as given).
+- `manifest.json` records `run_id`, `method`, `feature_mode`, `cutoff`, `season`, `seed`, `scope`,
+  `status`, `timing`, `evidence`, `hashes`, `comparison_key`, `outputs` (file name -> sha256)
+  and `spec` (the spec as given).
 - `comparison_key`: sha256 of the canonical JSON of what methods must share to be compared: the
   season, the scope events sorted by `event_id` (purse assumptions and weights included), the
   entry form's resolved `(group, player_id)` pairs and the scoring and availability rules. It
@@ -1178,6 +1240,11 @@ give identical bytes.
 | `environment` | the Python implementation and version, platform and the versions of duckdb, numpy, pandas, scikit-learn and scipy |
 
 ### Registration and replay
+
+New research registrations use `complete-coverage` for every method, including a run of the
+`incumbent-v1` model. `backtest --reference` selects the frozen `incumbent-v1` feature mode and
+its 2026 exemption. The manifest's `feature_mode` identifies which path ran and contributes to
+the model hash. The two modes require separate run ids or registries.
 
 A registered run never changes. Running its `run_id` again compares the spec and the `inputs`,
 `model` and `rules` hashes with the registered ones: any difference raises `ValueError` (the
@@ -1324,13 +1391,14 @@ replaying), then builds the frames from the registry and each run's input root:
 - forecasts: the run's `forecasts.csv` as season rows, `kind` `learned`, with the run's `method`,
   `season`, `timing`, `evidence` and `comparison_key`. Registered runs carry no event rows, so
   every probability target is reported `unsupported`.
-- outcomes: the input root's payouts of the run's season at its scope events: `points` = money x
-  the scope weight, `entered` unless `DNS`, `finish` the numbered position (`T4` is 4), `made_cut`
-  when there is one.
+- outcomes: the input root's payouts for the explicitly requested scope, when every edition
+  passes payout coverage. `points` = KFGL money x scope weight. `entered` excludes `DNS`,
+  `finish` is the numbered position (`T4` is 4), and `made_cut` requires a numbered finish.
 - groups: the input root's entry form, resolved candidates only, under the run's `evidence`.
 
-A run whose season has no payouts at its scope events is listed with `scored: false`. The command
-refuses (exit 1) two scored runs of one method, season and labels, runs of one season with other
+A run with incomplete scope payouts is listed with `scored: false` when the report contains a
+scorable run. The command refuses (exit 1) two scored runs of one method, season and labels,
+runs of one season with other
 scope events or weights, other entry forms under one evidence label, or other outcomes. It writes
 the report's tables as CSV and `evaluation.json` (`protocol`, `runs`: each run's `run_id`,
 `method`, `cutoff`, `season`, `timing`, `evidence`, `comparison_key`, `status`, `events`,

@@ -4,8 +4,7 @@
 `annual_outcomes`, `schedules` and `payout_audit`) and its pathway design
 (`pathways.pathway_features` and `design`) from an `InputBundle`, as of a decision date. Features,
 labels and evidence masks come back as separate tables keyed by `year` and `player_id`.
-docs/design.md (Baseline features) documents the formulas, the compatibility assumptions and the
-strict-as-of mode.
+docs/design.md (Baseline features) documents the formulas, coverage and compatibility modes.
 
 This module imports nothing local beyond `fantasygolf.research_inputs`.
 """
@@ -255,12 +254,13 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
     s = s.assign(supported=supported, dated=dated).drop_duplicates("event_id").set_index("event_id")
     if event_ids is None:
         in_year = s["start_date"].dt.year.eq(season)
-        playoff = s.loc[s["series"].eq(PLAYOFF) & (in_year | ~s["dated"])]
-        boundary = (
-            playoff["start_date"].min()
-            if (playoff["supported"] & playoff["dated"] & playoff["status"].eq("COMPLETED")).all()
-            else pd.NaT
-        )
+        playoff = s.loc[s["series"].eq(PLAYOFF) & (in_year | ~s["dated"] | ~s["supported"])]
+        boundary = playoff["start_date"].min()
+        first = playoff.loc[playoff["start_date"].eq(boundary)]
+        if not (playoff["supported"] & playoff["dated"]).all() or not (
+            first["status"].eq("COMPLETED").fillna(False).all()
+        ):
+            boundary = pd.NaT
         excluded = (
             ~s["pointed"]
             | (s["dated"] & ~in_year)
@@ -290,23 +290,28 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
             reason = "unknown event dates"
         elif pd.isna(e.status) or e.status != "COMPLETED":
             reason = "event unfinished"
-        board_reason, source, reconciled, field_complete = _audit_board(
+        board_reason, source, paid, basis, reconciled, field_complete = _audit_board(
             payouts.get(event), fields.get(event), season, e.purse
         )
         payout_complete = not (reason or board_reason)
         field_complete = payout_complete and field_complete
         eligible = payout_complete and (boundary is None or pd.notna(boundary))
-        if boundary is pd.NaT and payout_complete:
+        if payout_complete and not eligible:
             reason = "unknown playoff boundary"
         rows.append(
             (
                 season,
                 event,
                 e.series,
+                e.start_date,
                 e.end_date,
+                e.source,
                 e.weight,
                 e.purse,
+                e.purse_source,
                 source,
+                paid,
+                basis,
                 reconciled,
                 payout_complete,
                 field_complete,
@@ -320,10 +325,15 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
             "year",
             "event_id",
             "series",
+            "start_date",
             "end_date",
+            "calendar_source",
             "weight",
             "purse",
+            "purse_source",
             "source",
+            "paid_total",
+            "reconciliation_basis",
             "reconciled",
             "payout_complete",
             "field_complete",
@@ -335,20 +345,25 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
 
 def _audit_board(board, field, season, purse):
     if board is None:
-        return "missing payout board", None, False, False
+        return "missing payout board", None, np.nan, None, False, False
     sources = sorted(set(board["source"].dropna().astype(str)))
     source = ", ".join(sources) or None
     money = pd.to_numeric(board["money"], errors="coerce")
+    paid = money.sum(min_count=1)
     purse = pd.to_numeric(purse, errors="coerce")
-    reconciled = bool(
-        np.isfinite(purse) and purse > 0 and RECONCILED[0] <= money.sum() / purse <= RECONCILED[1]
+    has_purse = bool(np.isfinite(purse) and purse > 0)
+    # The loader applies this source only after validating the edition's official paid total.
+    reviewed = source == VERIFIED_SOURCE and board["source"].notna().all()
+    basis = "reviewed total" if reviewed else "purse" if has_purse else None
+    reconciled = reviewed or (
+        has_purse and pd.notna(paid) and RECONCILED[0] <= paid / purse <= RECONCILED[1]
     )
     known = board["player_id"].fillna("").astype(str).str.strip().ne("")
     pos = board["pos"].fillna("").astype(str).str.strip().str.upper()
     if (
         source not in BOARD_SOURCES
         or board["source"].isna().any()
-        or not board["year"].eq(season).all()
+        or not board["year"].eq(season).fillna(False).all()
     ):
         reason = "unsupported or conflicting payout board"
     elif board.duplicated().any() or board.loc[known, "player_id"].duplicated().any():
@@ -359,6 +374,8 @@ def _audit_board(board, field, season, purse):
         reason = "missing or invalid payout"
     elif (money.gt(0) & ~known).any():
         reason = "unresolved paid identity"
+    elif not has_purse:
+        reason = "missing or invalid purse"
     else:
         reason = "" if reconciled else "payout total does not reconcile"
     starters = pos.ne("DNS")
@@ -371,7 +388,7 @@ def _audit_board(board, field, season, purse):
         and set(field[columns].itertuples(index=False, name=None))
         == set(board.loc[starters, columns].itertuples(index=False, name=None))
     )
-    return reason, source, reconciled, complete
+    return reason, source, paid, basis, bool(reconciled), complete
 
 
 def _historical_coverage(bundle: InputBundle, cutoff: pd.Timestamp) -> pd.DataFrame:
