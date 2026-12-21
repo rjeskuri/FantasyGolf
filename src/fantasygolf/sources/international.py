@@ -12,15 +12,18 @@ This module imports no local analytics code beyond the snapshot store.
 import hashlib
 import json
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import pandas as pd
 
-from fantasygolf.sources.snapshots import capture, select_as_of
+from fantasygolf.sources.snapshots import capture, load_records, select_as_of
 
 KEY_PREFIX = "international/"
 PARSER_VERSION = "international-rounds-v1"
 REPORT_NAME = "international_coverage.json"
+USABLE_REPORT_NAME = "international_usable_rounds.json"
 # Every link, whatever its date: the coverage report's view of the evidence, never a decision's.
 ALL_EVIDENCE = "9999-12-31T23:59:59+00:00"
 ROUND_FIELDS = ("player_id", "player_name", "round", "date", "score")
@@ -57,11 +60,12 @@ class CoverageReport:
 
 
 def collect_international(
-    source_manifest: Path, snapshot_root: Path, output_root: Path
+    source_manifest: Path, snapshot_root: Path, output_root: Path, *, decision_at: str | None = None
 ) -> CoverageReport:
     """Capture each acquired public source as an observed snapshot, then write the report.
 
     Rerunning the same manifest captures the same records, so the store gains nothing new.
+    With a cutoff, also write coverage and transfer-ready rows from the archive at that instant.
     """
     manifest_path = Path(source_manifest)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -117,6 +121,28 @@ def collect_international(
     out.mkdir(parents=True, exist_ok=True)
     text = json.dumps(report.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     (out / REPORT_NAME).write_text(text, encoding="utf-8")
+    if decision_at is not None:
+        rounds, coverage = usable_rounds(load_records(snapshot_root), links, decision_at)
+        cutoff_report = {
+            "decision_at": decision_at,
+            "by_circuit": coverage,
+            "min_shared_players": threshold,
+            "weak_overlap": [
+                {"circuit": circuit, "shared_players": counts["shared_players"]}
+                for circuit, counts in coverage.items()
+                if counts["shared_players"] < threshold
+            ],
+            "rounds": json.loads(rounds.to_json(orient="table", index=False)),
+        }
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=out, delete=False) as temp:
+            pending = Path(temp.name)
+            try:
+                json.dump(cutoff_report, temp, indent=2, ensure_ascii=False)
+                temp.write("\n")
+                temp.close()
+                pending.replace(out / USABLE_REPORT_NAME)
+            finally:
+                pending.unlink(missing_ok=True)
     return report
 
 
@@ -129,15 +155,81 @@ def normalize_rounds(
     of one event share an `event_id`, and their rounds merge into one row when both resolve to
     the same canonical player. The result does not depend on input order.
     """
-    linked = _resolve_links(identity_links, decision_at)
     ours = [record for record in records if str(record["key"]).startswith(KEY_PREFIX)]
-    by_hash = {record["hash"]: record for record in ours}
-    selected = select_as_of(ours, decision_at)
-    documents = [
+    documents = _observed_documents(ours, decision_at)
+    rows, _ = _merge_rounds(documents, _resolve_links(identity_links, decision_at))
+    return _round_frame(rows.values())
+
+
+def usable_rounds(
+    records: list[dict], identity_links: list[dict], decision_at: str
+) -> tuple[pd.DataFrame, dict[str, dict[str, int]]]:
+    """Linked, dated transfer observations and coverage by publishing circuit at the cutoff."""
+    ours = [record for record in records if str(record["key"]).startswith(KEY_PREFIX)]
+    linked = _resolve_links(identity_links, decision_at)
+    documents = _observed_documents(ours, decision_at)
+    rows, conflicts = _merge_rounds(documents, linked)
+    publications = documents
+    if len({(r["key"], r["source_url"]) for r in ours}) > len({r["key"] for r in ours}):
+        # Retain each latest publication for diagnostics, even if pages for a single circuit
+        # event disagree and the snapshot selector withholds their results from normalization.
+        publications = _observed_documents(
+            [{**r, "key": json.dumps((r["key"], r["source_url"]))} for r in ours], decision_at
+        )
+        _, conflicts = _merge_rounds(publications, linked)
+
+    coverage = {
+        circuit: dict.fromkeys(
+            (
+                "acquired_rows",
+                "usable_observations",
+                "unknown_dates",
+                "conflicting_results",
+                "unresolved_links",
+                "shared_players",
+            ),
+            0,
+        )
+        for circuit in sorted({d["value"]["circuit"] for d in publications})
+    }
+    for document in publications:
+        circuit = document["value"]["circuit"]
+        counts = coverage[circuit]
+        for entry in document["value"]["rounds"]:
+            counts["acquired_rows"] += 1
+            counts["unknown_dates"] += _blank(entry["date"])
+            counts["unresolved_links"] += (circuit, entry["player_id"]) not in linked
+    for circuits in conflicts.values():
+        for circuit in circuits:
+            coverage[circuit]["conflicting_results"] += 1
+
+    frame = _round_frame([row for key, row in rows.items() if key not in conflicts])
+    cutoff_day = pd.Timestamp(datetime.fromisoformat(decision_at).astimezone(UTC).date())
+    usable = frame.loc[frame["resolved"].eq(True) & frame["round_date"].le(cutoff_day)].copy()
+    publishers = {document["hash"]: document["value"]["circuit"] for document in documents}
+    circuit_counts = usable.groupby("player_id")["circuits"].nunique()
+    shared = {circuit: set() for circuit in coverage}
+    for row in usable.itertuples(index=False):
+        for circuit in {publishers[digest] for digest in row.snapshot_hashes}:
+            coverage[circuit]["usable_observations"] += 1
+            if circuit_counts[row.player_id] > 1:
+                shared[circuit].add(row.player_id)
+    for circuit, players in shared.items():
+        coverage[circuit]["shared_players"] = len(players)
+    return usable.assign(state="observed", cohort=None, course=None), coverage
+
+
+def _observed_documents(records: list[dict], decision_at: str) -> list[dict]:
+    by_hash = {record["hash"]: record for record in records}
+    selected = select_as_of(records, decision_at)
+    return [
         by_hash[digest]
         for digest, state in zip(selected["hash"], selected["state"], strict=True)
         if state == "observed"
     ]
+
+
+def _merge_rounds(documents: list[dict], linked: dict) -> tuple[dict, dict]:
     events = _events([document["value"] for document in documents])
     groups: dict[tuple, list[tuple[dict, dict]]] = {}
     for document in documents:
@@ -151,15 +243,23 @@ def normalize_rounds(
             # Unlinked rounds keep their circuit-local identity: never merged by name.
             who = (player_id,) if player_id else (None, circuit, entry["player_id"])
             groups.setdefault((who, event_id, int(entry["round"])), []).append((document, entry))
-    rows = []
-    for (who, event_id, number), members in groups.items():
+    rows, conflicts = {}, {}
+    for key, members in groups.items():
+        who, event_id, number = key
         row = _row(who[0], event_id, number, members, events)
-        if row is not None:
-            rows.append(row)
-    rows.sort(
-        key=lambda r: (r["event_id"], r["round"], r["player_id"] or "", r["source_player_ids"])
+        if row is None:
+            conflicts[key] = {document["value"]["circuit"] for document, _ in members}
+        else:
+            rows[key] = row
+    return rows, conflicts
+
+
+def _round_frame(rows) -> pd.DataFrame:
+    ordered = sorted(
+        rows,
+        key=lambda r: (r["event_id"], r["round"], r["player_id"] or "", r["source_player_ids"]),
     )
-    frame = pd.DataFrame(rows, columns=COLUMNS)
+    frame = pd.DataFrame(ordered, columns=COLUMNS)
     frame["round_date"] = pd.to_datetime(frame["round_date"])
     return frame
 
