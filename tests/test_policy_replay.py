@@ -91,13 +91,22 @@ import pandas as pd
 import pytest
 
 from fantasygolf.cli import main
+from fantasygolf.policy_replay import RunScenarios
 from fantasygolf.roster import Action, RosterRules, apply_action, start_regular
+from fantasygolf.sources.snapshots import freeze_selection, load_records, select_as_of
 from test_research_cli import (
+    DRAFT_CUTOFF,
+    DRAFT_UTC,
+    EVENT_FORECASTS,
     NAME,
     OK,
     PURSE,
+    SCOPE_2027,
     build_inputs,
+    draft_routes,
+    draft_snapshot,
     pid,
+    predict,
     schedule_entry,
     spec_of,
     write_json,
@@ -561,7 +570,9 @@ def test_public_trade_check_reports_gain_and_legal_state(work, tmp_path, monkeyp
     report = json.loads(next(iter(written.values())))
 
     gain = report["expected_gain"]
-    assert math.isfinite(gain) and gain > 0, "900k of 2026 money in for 300k out"
+    # A season-total forecast scales the $600k prior earnings difference by the scope budget.
+    budget = sum(e["purse"] * e["weight"] for e in SCOPE_2027)
+    assert gain == pytest.approx(600_000 / PURSE[2026] * budget)
     assert math.isfinite(report["gain_sd"]) and report["gain_sd"] > 0, "no uncertainty"
     assert report["gain_lo"] <= report["gain_hi"]
     # The prior swap and the trade spend both regular swaps.
@@ -594,6 +605,15 @@ def test_public_trade_check_reports_gain_and_legal_state(work, tmp_path, monkeyp
     changed = {p: data for p, data in reports(tmp_path).items() if before.get(p) != data}
     assert len(changed) == 1, "the unruled check wrote no report"
     assert json.loads(next(iter(changed.values())))["label"] in ("sensitivity", "points-only")
+
+    # After the first event, the season approximation counts only the remaining weighted purses.
+    late = swap_of(1, pid(1, 3), "2027-03-11", "2027-03-10")
+    manifest = write_trade(work, "late-seasonal.json", trade=late)
+    case = json.loads(manifest.read_text(encoding="utf-8"))
+    checked = run_trade(work, "late-seasonal", case, out, capsys)
+    remaining_budget = sum(e["purse"] * e["weight"] for e in SCOPE_2027[1:])
+    assert checked["expected_gain"] == pytest.approx(600_000 / PURSE[2026] * remaining_budget)
+    assert any("approximat" in limit.lower() for limit in checked["limits"])
 
 
 LABELLED = ("sensitivity", "points-only")
@@ -877,6 +897,7 @@ def test_incomplete_phase_is_absent_from_paired_summary(work, tmp_path, capsys, 
         incomplete = rows[(2026, policy, "playoff")]
         assert pd.isna(incomplete["realized"]), "an incomplete playoff produced an exact total"
         assert pd.isna(incomplete["realized_vs_hold"]), "an incomplete pair produced a gain"
+        assert pd.isna(incomplete["modelled_gain"])
         assert pd.notna(rows[(2026, policy, "regular")]["realized"])
         assert summary.loc[(policy, "regular"), "seasons"] == 2
         playoff = summary.loc[(policy, "playoff")]
@@ -951,3 +972,502 @@ def test_policy_backtest_labels_sensitivity_and_points_only_seasons(work, tmp_pa
     # the dated swap earned.
     for phase in PHASES:
         assert rows[(2025, "hold", phase)]["realized"] == pytest.approx(HOLD[(2025, phase)]), phase
+
+
+def notice(player: str, kind: str, revealed: str, *, effective: str | None = None) -> dict:
+    """A normalized availability observation after joining the snapshot's reveal time."""
+    return {
+        "player_id": player,
+        "kind": kind,
+        "revealed_at": f"{revealed}T12:00:00-05:00",
+        "effective_from": f"{effective or revealed}T12:00:00-05:00",
+    }
+
+
+def add_regular_event(inputs: Path, event: str, day: str, money: dict[str, int]) -> dict:
+    year = int(event[1:5])
+    purse = sum(money.values())
+    path = inputs / "raw" / "analytics-schedules" / f"{year}.json"
+    schedule = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"data": []}
+    iso_day = pd.Timestamp(day)
+    display = f"{iso_day:%b} {iso_day.day} - {iso_day.day + 3}"
+    schedule["data"].append(
+        schedule_entry(event, "Fictional Open", year, display, purse, "500 pts")
+    )
+    write_json(path, schedule)
+    with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            "INSERT INTO pga_archive.tournament_results VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (year, event, NAME[player], str(rank), player, paid, OK)
+                for rank, (player, paid) in enumerate(money.items(), start=1)
+            ],
+        )
+    return {"event_id": event, "start_date": day, "purse": purse, "weight": 1.0}
+
+
+@pytest.fixture
+def dated_policy(work):
+    extra = add_regular_event(
+        work / "inputs", "R2026072", "2026-02-05",
+        {pid(4, 3): 60_000, pid(2, 1): 40_000, pid(4, 1): 30_000,
+         pid(4, 2): 30_000, pid(2, 2): 10_000},
+    )  # fmt: skip
+    case = season_of(2026, actions=[])
+    case["run"]["scope"] = {"events": [SCOPES[2026][0], extra]}
+    return case
+
+
+def run_policy(work, name, case, out, capsys):
+    report = out.parent / name
+    manifest = {"analysis": "policy_replay", "seasons": [case]}
+    code = policy_backtest(work, f"{name}.json", manifest, out, report)
+    assert code == 0, capsys.readouterr().err
+    return season_rows(report)
+
+
+def run_trade(work, name, case, out, capsys):
+    path = work / f"{name}.json"
+    report = out.parent / name
+    write_json(path, case)
+    code = main([
+        "trade-check", "--manifest", str(path), "--output-dir", str(out),
+        "--offline", "--report", str(report),
+    ])  # fmt: skip
+    assert code == 0, capsys.readouterr().err
+    return json.loads((report / "trade_check.json").read_text(encoding="utf-8"))
+
+
+PLAYOFF_OPENER_SWAP = swap_of(9, pid(9, 3), "2026-08-13", "2026-08-12")
+
+
+@pytest.mark.parametrize(
+    ("action", "playoff_gain"),
+    [
+        pytest.param(
+            {**PLAYOFF_OPENER_SWAP, "kind": "wildcard", "slot": 3},
+            3_000_000,
+            id="wildcard",
+        ),
+        pytest.param(PLAYOFF_OPENER_SWAP, 2_400_000, id="same-group-swap"),
+    ],
+)
+def test_predeclared_playoff_action_preserves_regular_points_and_swap(
+    work, tmp_path, capsys, action, playoff_gain
+):
+    add_playoff_payouts(work / "inputs")
+    case = season_of(
+        2026,
+        actions=[dated_swap(2026), action],
+        rules={**TRADE_RULES, "regular_swaps": 1, "playoff_swaps": 1},
+    )
+    rows = run_policy(work, "playoff-opener", case, tmp_path / "out", capsys)
+    assert rows[(2026, "hold", "regular")]["realized"] == HOLD[(2026, "regular")]
+    # The opener weights the entrant's $1.5M at 2. The wildcard replaces a non-earner
+    # in slot 3, and the same-group swap replaces slot 9's $300k earner.
+    assert rows[(2026, "hold", "playoff")]["realized"] == HOLD[(2026, "playoff")] + playoff_gain
+
+
+def test_predeclared_playoff_swap_requires_a_playoff_allowance(work, tmp_path, capsys):
+    add_playoff_payouts(work / "inputs")
+    case = season_of(2026, actions=[PLAYOFF_OPENER_SWAP], rules={**TRADE_RULES, "playoff_swaps": 0})
+    report = tmp_path / "report"
+    code = policy_backtest(
+        work, "no-playoff-swaps.json", {"analysis": "policy_replay", "seasons": [case]},
+        tmp_path / "out", report,
+    )  # fmt: skip
+    assert code == 1, "the playoff swap used an available regular swap"
+    assert "no swap left in the playoff phase" in capsys.readouterr().err
+    assert not (report / "policy_backtest.csv").exists()
+
+
+def test_predeclared_playoff_swap_leaves_regular_trade_available(work, tmp_path, capsys):
+    add_playoff_payouts(work / "inputs")
+    # The noon declaration is already known when checking the last regular swap at 1 p.m.
+    trade = {
+        **swap_of(4, pid(4, 2), "2026-08-12", "2026-08-12"),
+        "decision_at": "2026-08-12T13:00:00-05:00",
+        "effective_at": "2026-08-12T18:00:00-05:00",
+    }
+    case = season_of(
+        2026,
+        actions=[PLAYOFF_OPENER_SWAP],
+        rules={**TRADE_RULES, "regular_swaps": 1, "playoff_swaps": 1},
+        trade=trade,
+    )
+    result = run_trade(work, "last-regular-trade", case, tmp_path / "out", capsys)
+    assert result["remaining"] == {"swap": 0, "wildcard": 0}
+
+
+def test_policy_manifest_uses_dated_absence_and_return(work, dated_policy, tmp_path, capsys):
+    incumbent = pid(2, 1)
+    absent = notice(incumbent, "injury", "2026-01-22")
+    recovered = notice(incumbent, "return", "2026-01-29")
+    late_reveal = notice(incumbent, "injury", "2026-02-06", effective="2026-01-22")
+    late_effect = notice(incumbent, "injury", "2026-01-22", effective="2026-02-06")
+    upcoming_return = {**recovered, "effective_from": "2026-02-06T17:00:00Z"}
+    out = tmp_path / "out"
+    baseline = run_policy(work, "healthy", dated_policy, out, capsys)
+    assert baseline[(2026, "wait", "regular")]["realized"] == 4_808_000
+    # The late event pays $40k to the incumbent and $10k to the only replacement. The early
+    # event is unchanged, so switching at the late event costs exactly $30k in realized points.
+    cases = [
+        ("absence", [absent], -30_000),
+        ("recovered", [recovered, absent], 0),
+        ("not-yet-revealed", [late_reveal], 0),
+        ("not-yet-effective", [late_effect], 0),
+        ("return-not-yet-effective", [absent, upcoming_return], -30_000),
+        ("relapse", [notice(incumbent, "injury", "2026-02-03"), recovered, absent], -30_000),
+    ]
+    differences = {}
+    for name, evidence, _ in cases:
+        rows = run_policy(work, name, {**dated_policy, "availability": evidence}, out, capsys)
+        assert rows[(2026, "hold", "regular")]["realized"] == 4_808_000
+        differences[name] = rows[(2026, "wait", "regular")]["realized_vs_hold"]
+    assert differences == {name: gain for name, _, gain in cases}
+
+
+def test_future_action_and_return_do_not_change_earlier_choice(
+    work, dated_policy, tmp_path, capsys
+):
+    out = tmp_path / "out"
+    first = notice(pid(4, 1), "injury", "2026-01-10")
+    returned = notice(pid(4, 1), "return", "2026-01-22")
+    future = swap_of(4, pid(4, 3), "2026-02-05", "2026-02-04")
+    with_future = {**dated_policy["roster"], "actions": [future]}
+    baseline = {**dated_policy, "availability": [first]}
+    cases = {
+        "baseline": baseline,
+        "later-return": {**baseline, "availability": [first, returned]},
+        "later-swap": {**baseline, "roster": with_future},
+    }
+    trade = swap_of(4, pid(4, 2), "2026-01-15", "2026-01-14")
+    no_notice = {**dated_policy, "trade": trade}
+    check = run_trade(work, "opening-trade", no_notice, out, capsys)
+    later_action = run_trade(
+        work, "opening-trade-future-swap", {**no_notice, "roster": with_future}, out, capsys
+    )
+    assert later_action["remaining"] == check["remaining"] == {"swap": 1, "wildcard": 0}
+    assert later_action["expected_gain"] == check["expected_gain"]
+
+    checked = {
+        name: run_trade(work, f"trade-{name}", {**case, "trade": trade}, out, capsys)
+        for name, case in cases.items()
+    }
+    for name, check in checked.items():
+        assert check["remaining"] == {"swap": 1, "wildcard": 0}, name
+        for field in ("expected_gain", "gain_sd", "gain_lo", "gain_hi"):
+            assert check[field] == checked["baseline"][field], (name, field)
+    assert checked["baseline"]["expected_gain"] > 0
+
+    # The wait swap takes $100k instead of $700k at the first event. At the second event
+    # the two original candidates earn the same. The future recorded swap to the $60k
+    # player affects both policies only there, so it cannot change that first-event difference.
+    for name, case in cases.items():
+        rows = run_policy(work, f"replay-{name}", case, out, capsys)
+        assert rows[(2026, "wait", "regular")]["realized_vs_hold"] == -600_000, name
+        assert rows[(2026, "hold", "regular")]["realized"] == (
+            4_838_000 if name == "later-swap" else 4_808_000
+        ), name
+
+
+PENDING_SWAP = swap_of(2, pid(2, 2), "2026-02-05", "2026-01-10")
+LATER_DECISION_ONLY = {**UNDATED, "decision_at": "2026-02-04T12:00:00-05:00"}
+
+
+@pytest.mark.parametrize(
+    ("recorded", "allowed", "remaining", "label"),
+    [
+        pytest.param(PENDING_SWAP, 1, None, None, id="reserved-last-swap"),
+        pytest.param(PENDING_SWAP, 2, 0, "documented", id="one-unreserved-swap"),
+        pytest.param(LATER_DECISION_ONLY, 1, 0, "sensitivity", id="future-decision-only"),
+    ],
+)
+def test_trade_check_counts_only_declared_swap_commitments(
+    work, dated_policy, tmp_path, capsys, recorded, allowed, remaining, label
+):
+    case = {
+        **dated_policy,
+        "rules": {**TRADE_RULES, "regular_swaps": allowed},
+        "roster": {**dated_policy["roster"], "actions": [recorded]},
+        "trade": swap_of(4, pid(4, 2), "2026-01-21", "2026-01-20"),
+    }
+    path, report = work / "pending-trade.json", tmp_path / "report"
+    write_json(path, case)
+    code = main([
+        "trade-check", "--manifest", str(path), "--output-dir", str(tmp_path / "out"),
+        "--offline", "--report", str(report),
+    ])  # fmt: skip
+    written = report / "trade_check.json"
+    if remaining is None:
+        assert code == 1, "a Jan 10 declaration already reserved the only swap by Jan 20"
+        assert "no swap left" in capsys.readouterr().err
+        assert not written.exists()
+    else:
+        assert code == 0, capsys.readouterr().err
+        checked = json.loads(written.read_text(encoding="utf-8"))
+        assert checked["remaining"] == {"swap": remaining, "wildcard": 0}
+        assert checked["label"] == label
+
+
+@pytest.mark.parametrize(("allowed", "wait_gain"), [(1, 0), (2, -600_000)])
+def test_wait_reserves_pending_swap_but_scores_by_effective_time(
+    work, dated_policy, tmp_path, capsys, allowed, wait_gain
+):
+    case = {
+        **dated_policy,
+        "rules": {**TRADE_RULES, "regular_swaps": allowed},
+        "roster": {**dated_policy["roster"], "actions": [PENDING_SWAP]},
+        "availability": [notice(pid(4, 1), "injury", "2026-01-13")],
+    }
+    rows = run_policy(work, "pending-replay", case, tmp_path / "out", capsys)
+    # Slot 2 keeps the incumbent's $800k at the Jan 15 event. On Feb 5 the incoming
+    # player earns $10k in place of $40k, reducing the $4.808M fixed-entry total by $30k.
+    assert rows[(2026, "hold", "regular")]["realized"] == 4_778_000
+    # Wait can replace the injured slot 4 incumbent only if it has a second swap. This
+    # costs $600k in January and changes nothing in February, when both earn $30k.
+    wait = rows[(2026, "wait", "regular")]
+    assert wait["realized_vs_hold"] == wait_gain
+    assert wait["realized"] == 4_778_000 + wait_gain
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        pytest.param(LATER_DECISION_ONLY, id="decision-only"),
+        pytest.param(
+            {**UNDATED, "effective_at": PENDING_SWAP["effective_at"]}, id="effective-only"
+        ),
+    ],
+)
+@pytest.mark.parametrize("label", ["sensitivity", "points-only"])
+def test_partial_swap_date_preserves_earlier_event_points(
+    work, dated_policy, tmp_path, capsys, recorded, label
+):
+    case = {
+        **dated_policy,
+        "roster": {**dated_policy["roster"], "actions": [recorded]},
+    }
+    if label == "points-only":
+        del case["rules"]
+    rows = run_policy(work, "partial-swap", case, tmp_path / "out", capsys)
+    hold = rows[(2026, "hold", "regular")]
+    assert hold["label"] == label
+    # Only the Feb 5 event uses the new holder. Retroactive dating would also lose $700k
+    # from slot 2 at the Jan 15 event.
+    assert hold["realized"] == 4_778_000
+
+
+@pytest.fixture
+def frozen_events(tmp_path):
+    work = tmp_path / "weekly"
+    inputs = build_inputs(work / "inputs", seasons=(2024, 2025, 2026))
+    # A second historical event gives the event model both starts and non-starts to train on.
+    add_regular_event(
+        inputs, "R2026013", "2026-03-05", {pid(3, 3): 2_000_000, pid(14, 1): 1_000_000}
+    )
+    roster = {str(group): pid(group, 1) for group in range(1, 21)}
+    events = [
+        add_regular_event(inputs, "R2027071", "2027-01-21", {pid(4, 1): 1_000_000}),
+        add_regular_event(inputs, "R2027072", "2027-01-28", {pid(4, 3): 1_000_000}),
+    ]
+    archive = work / "evidence"
+    # The tied group-4 candidates have matching histories. The two like-priced regular events
+    # exclude opposite candidates, so their equal season means occur at different events.
+    for event, excluded in zip(events, (pid(4, 3), pid(4, 1)), strict=True):
+        eid = event["event_id"]
+        draft_snapshot(archive, f"{eid}/purse", event["purse"])
+        routes = draft_routes(excluded)
+        if event == events[1]:
+            # The third group member has points at the early event only. A weighted-purse
+            # split would make him the best late replacement, ahead of the actual choice.
+            routes["exclusions"][0]["players"].append(pid(4, 2).removeprefix("pgatour:"))
+        draft_snapshot(archive, f"{eid}/routes", routes)
+    selection = freeze_selection(archive, DRAFT_UTC, select_as_of(load_records(archive), DRAFT_UTC))
+    run = spec_of(
+        run_id="event-policy", method="weekly-choice-v1", target_season=2027,
+        cutoff=DRAFT_CUTOFF, draft_evidence=selection.relative_to(work).as_posix(),
+        scope={"events": [
+            {k: e[k] for k in ("event_id", "start_date", "weight")} | {"event_class": "regular"}
+            for e in events
+        ]},
+    )  # fmt: skip
+    spec = work / "event-run.json"
+    write_json(spec, run)
+    out = tmp_path / "out"
+    assert predict(spec, out) == 0
+    case = {"run": run, "rules": TRADE_RULES, "roster": {"entry": roster, "actions": []}}
+    means = pd.read_csv(out / run["run_id"] / EVENT_FORECASTS)
+    return work, out, case, means.set_index(["event_id", "player_id"])["expected_points"]
+
+
+def test_trade_check_uses_frozen_event_means(frozen_events, capsys):
+    work, out, case, means = frozen_events
+    early, late = "R2027071", "R2027072"
+    incumbent, candidate = pid(4, 1), pid(4, 3)
+    # The registered artifact is the input contract of the consumers under test.
+    remaining = means.loc[(late, candidate)]
+    assert remaining > 0
+    assert means.loc[(early, incumbent)] == pytest.approx(remaining)
+    assert means.loc[(late, incumbent)] == means.loc[(early, candidate)] == 0.0
+    assert means.loc[(early, pid(4, 2))] > remaining and means.loc[(late, pid(4, 2))] == 0.0
+
+    trade = swap_of(4, candidate, "2027-01-28", "2027-01-27")
+    proposed = {**case, "trade": trade}
+    report = run_trade(work, "one-event-trade", proposed, out, capsys)
+    alternate_entry = {**case["roster"]["entry"], "4": candidate}
+    reverse = {**proposed, "trade": {**trade, "incoming": incumbent},
+               "roster": {**case["roster"], "entry": alternate_entry}}  # fmt: skip
+    reverse_report = run_trade(work, "one-event-reverse", reverse, out, capsys)
+    early_trade = {**trade, "decision_at": at("01-20")}
+    early_report = run_trade(
+        work, "same-trade-earlier", {**case, "trade": early_trade}, out, capsys
+    )
+    # A dated absence makes wait enact the same change at the second event. The two workflows
+    # use the same frozen remaining mean and replay keeps the million already earned at event 1.
+    with_absence = {**case, "availability": [notice(incumbent, "injury", "2027-01-25")]}
+    assert report["expected_gain"] == pytest.approx(remaining)
+    assert reverse_report["expected_gain"] == pytest.approx(-remaining)
+    assert report["gain_sd"] == pytest.approx(reverse_report["gain_sd"])
+    assert report["gain_lo"] == pytest.approx(-reverse_report["gain_hi"])
+    assert report["gain_hi"] == pytest.approx(-reverse_report["gain_lo"])
+    for field in ("expected_gain", "gain_sd", "gain_lo", "gain_hi"):
+        assert early_report[field] == pytest.approx(report[field])
+    rows = run_policy(work, "event-replay", with_absence, out, capsys)
+    wait = rows[(2027, "wait", "regular")]
+    assert wait["realized"] == 2_000_000
+    assert wait["realized_vs_hold"] == 1_000_000
+    assert wait["modelled_gain"] == pytest.approx(report["expected_gain"])
+
+
+def test_unforecast_player_has_no_exact_trade_gain(work, tmp_path, capsys):
+    out = tmp_path / "out"
+    unknown, known = pid(3, 2), pid(3, 3)
+    proposed = swap_of(3, unknown, "2027-03-11", "2027-03-10")
+    manifest = write_trade(work, "unknown.json", trade=proposed, actions=[])
+    case = json.loads(manifest.read_text(encoding="utf-8"))
+    # The January 1 preseason cohort excludes the form-only player. The other candidates
+    # earned $50k (incumbent) and $400k (other alternative) in 2026.
+    case["run"]["cutoff"] = "2027-01-01"
+    remaining_share = sum(e["purse"] * e["weight"] for e in SCOPE_2027[1:]) / PURSE[2026]
+    absent = notice(known, "injury", "2027-03-01")
+    returned = notice(known, "return", "2027-03-09")
+    for label, extra, known_gain in (
+        ("healthy", {}, 350_000 * remaining_share),
+        ("absent", {"availability": [absent]}, -50_000 * remaining_share),
+        ("returned", {"availability": [returned, absent]}, 350_000 * remaining_share),
+    ):
+        report = run_trade(work, label, {**case, **extra}, out, capsys)
+        assert report["expected_gain"] is None
+        assert report["gain_sd"] is None
+        assert report["expected_gain_by_phase"].get("regular") is None
+        assert any(unknown in limit for limit in report["limits"])
+        options = {row["incoming"]: row["expected_gain"] for row in report["alternatives"]}
+        assert options.get(unknown) is None
+        assert options[known] == pytest.approx(known_gain)
+
+
+def test_trade_gap_is_limited_to_remaining_events(frozen_events, capsys):
+    work, out, case, _ = frozen_events
+    run = case["run"]
+    # No major purse or prior matching edition exists in this frozen selection. Before it the
+    # proposed swap is unsupported. Once it has started the later priced event still has a mean.
+    gap = {"event_id": "R2027014", "start_date": "2027-01-25", "weight": 1, "event_class": "major"}
+    case = {**case, "run": {**run, "run_id": "event-gap", "scope": {
+        "events": [*run["scope"]["events"], gap],
+    }}}  # fmt: skip
+    incumbent, incoming = case["roster"]["entry"]["4"], pid(4, 3)
+    before = swap_of(4, incoming, "2027-01-25", "2027-01-24")
+    after = swap_of(4, incoming, "2027-01-28", "2027-01-27")
+    unsupported = run_trade(work, "gap-ahead", {**case, "trade": before}, out, capsys)
+    assert unsupported["expected_gain"] is None
+    alternatives = {row["incoming"]: row["expected_gain"] for row in unsupported["alternatives"]}
+    assert alternatives[incoming] is None
+
+    # The added event competes for starts. The first trade check registers the new forecast.
+    forecast = pd.read_csv(out / case["run"]["run_id"] / EVENT_FORECASTS)
+    late_means = forecast.loc[forecast["event_id"].eq("R2027072")].set_index("player_id")[
+        "expected_points"
+    ]
+    expected = late_means.loc[incoming] - late_means.loc[incumbent]
+    assert expected > 0
+
+    supported = run_trade(work, "gap-past", {**case, "trade": after}, out, capsys)
+    gain = supported["expected_gain"]
+    assert isinstance(gain, (int, float)) and gain > 0
+    assert gain == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("priced", [False, True], ids=["unpriced", "priced-control"])
+def test_season_allocation_reports_unpriced_event_as_unavailable(frozen_events, capsys, priced):
+    work, out, case, _ = frozen_events
+    run = case["run"]
+    # The frozen selection has no purse or historical major fallback for this event.
+    gap = {"event_id": "R2027014", "start_date": "2027-01-25", "weight": 1, "event_class": "major"}
+    event = run["scope"]["events"][1] if priced else gap
+    case = {**case, "run": {
+        **run, "run_id": "season-gap", "method": "earnings-lag1", "scope": {"events": [event]},
+    }}  # fmt: skip
+    incoming = pid(1, 3)  # $900k last year, versus $300k for the incumbent.
+    trade = swap_of(1, incoming, event["start_date"], "2027-01-24")
+    checked = run_trade(work, "season-forecast", {**case, "trade": trade}, out, capsys)
+    gain = checked["expected_gain"]
+    alternatives = {row["incoming"]: row["expected_gain"] for row in checked["alternatives"]}
+    if priced:
+        assert gain is not None and math.isfinite(gain) and gain > 0
+        assert alternatives[incoming] == pytest.approx(gain)
+    else:
+        assert gain is None
+        assert checked["gain_sd"] is None
+        assert checked["expected_gain_by_phase"]["regular"] is None
+        assert alternatives[incoming] is None
+        assert any(gap["event_id"] in limit for limit in checked["limits"])
+
+
+def test_run_scenarios_recovery_preserves_seeded_event_draws():
+    events = calendar(("E1", "regular", at("02-04")), ("E2", "regular", at("03-04")))
+    means = pd.DataFrame(
+        [("E1", "g03p1", 30), ("E2", "g03p1", 20), ("E2", "g03p2", 10)],
+        columns=["event_id", "player_id", "points"],
+    )
+    provider = RunScenarios(events, means, draws=12)
+    absent = injury("g03p1", at("02-20"))
+    recovered = [(at("02-28"), "return", None, "g03p1", math.nan)]
+
+    def draw(evidence, when, seed=SEED):
+        frame = provider.forecast(evidence, decision_at=when, seed=seed)
+        return frame.set_index(["event_id", "player_id", "draw_id"])["points"].sort_index()
+
+    before = draw(observed(), at("02-04")).loc["E2"]
+    during = draw(observed(absent), at("03-04")).loc["E2"]
+    after = draw(observed(recovered, absent), at("03-04")).loc["E2"]
+    assert before.loc["g03p1"].mean() == pytest.approx(20)
+    assert during.loc["g03p1"].eq(0).all()
+    pd.testing.assert_series_equal(before.loc["g03p2"], during.loc["g03p2"])
+    pd.testing.assert_series_equal(before, after)
+    assert not before.equals(draw(observed(), at("03-04"), seed=SEED + 1).loc["E2"])
+
+
+def test_harmonized_and_unruled_policy_runs_remain_distinct(work, tmp_path, capsys):
+    add_playoff_payouts(work / "inputs")
+    out, report = tmp_path / "out", tmp_path / "labelled"
+    hypothetical = season_of(2026, actions=[], rules={**TRADE_RULES, "basis": "harmonized"})
+    historical = season_of(2025, actions=[dated_swap(2025)])
+    unruled = {k: v for k, v in hypothetical.items() if k != "rules"}
+    rows = run_policy(work, "without-rules", unruled, out, capsys)
+    for (_, _, phase), row in rows.items():
+        assert row["label"] == "points-only"
+        assert row["realized"] == ENTRY_ONLY_2026[phase]
+        assert row["realized_vs_hold"] == row["modelled_gain"] == 0
+
+    manifest = {"analysis": "policy_replay", "seasons": [hypothetical, historical]}
+    code = policy_backtest(work, "harmonized.json", manifest, out, report)
+    assert code == 0, capsys.readouterr().err
+    rows = season_rows(report)
+    for (season, _, _), row in rows.items():
+        assert row["label"] == {2025: "documented", 2026: "sensitivity"}[season]
+    assumed = rows[(2026, "immediate", "regular")]
+    assert assumed["modelled_gain"] > 0
+    assert assumed["realized_vs_hold"] != 0
+    summary = pd.read_csv(report / "policy_backtest_summary.csv")
+    assert summary["seasons"].max() == 1, "documented history and sensitivity were pooled"
