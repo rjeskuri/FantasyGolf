@@ -1343,6 +1343,8 @@ def test_verified_backfill_accepts_zero_paid_winner(tmp_path):
 
 
 def test_backfill_precedence_and_failed_archive_guard(tmp_path):
+    from fantasygolf.baseline_features import event_coverage
+
     root = build_root(tmp_path / "data")
     reviewed_id, sound_id = "R2016030", "R2015010"
     competing_review = [(LIOR, "Lior Okonkwo", "1", 7_000_000), (BRYN, "Bryn Castellan", "CUT", 0)]
@@ -1413,6 +1415,19 @@ def test_backfill_precedence_and_failed_archive_guard(tmp_path):
     assert_backfill_disposition(
         bundle, FAILED_BACKFILL, "rejected", r"status|unverified|not verified"
     )
+
+    flags = ["payout_complete", "field_complete", "eligible"]
+    reviewed = event_coverage(bundle, season=2016, event_ids=[reviewed_id]).set_index("event_id")
+    assert reviewed.loc[reviewed_id, flags].tolist() == [True, True, True]
+    assert reviewed.at[reviewed_id, "reason"] == ""
+
+    report = event_coverage(bundle, season=2015, event_ids=[sound_id]).set_index("event_id")
+    conflict = report.loc[sound_id]
+    # Both boards match the purse, but they disagree about individual payments.
+    assert conflict["source"] == "archive"
+    assert conflict["paid_total"] == conflict["purse"] == 6_000_000
+    assert conflict[flags].tolist() == [False, False, False]
+    assert "conflict" in conflict["reason"].lower()
 
 
 @pytest.mark.parametrize(
