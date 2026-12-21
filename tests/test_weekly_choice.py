@@ -99,6 +99,20 @@ from fantasygolf.weekly_choice import (
     predict_choices,
     sample_fields,
 )
+from test_research_cli import (
+    DRAFT_CLASS_MEAN,
+    DRAFT_EXCLUDED,
+    DRAFT_MATCHING,
+    DRAFT_PUBLISHED,
+    DRAFT_UNKNOWN,
+    EVENT_FORECASTS,
+    NAME,
+    RUN_ID,
+    WEEKLY_CHOICES,
+    build_draft_run,
+    pid,
+    predict,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "weekly_choice" / "history.csv"
 FIT_BEFORE = "2025-01-06"  # a Monday: the week starting on it is already after the cutoff
@@ -245,6 +259,45 @@ def test_documented_exclusion_differs_from_unknown_access():
         assert prob(probs, "h03", "MAS") > 0.0, label
     other_event = evidence(*UNKNOWN_ACCESS["excluded at another event"])
     assert prob(predict_choices(fitted(), cands, other_event), "n01", "OPP") == 0.0
+
+
+def test_registered_participation_preserves_weekly_probability_mass(tmp_path):
+    spec = build_draft_run(tmp_path / "draft")
+    out = tmp_path / "out"
+    assert predict(spec, out) == 0, "the weekly-choice method must be available to registered runs"
+
+    run_dir = out / RUN_ID
+    probs = pd.read_csv(run_dir / WEEKLY_CHOICES)
+    simultaneous, following = "2027-01-18", "2027-01-25"  # Monday of each event week
+    cands = candidates(
+        NAME,
+        {
+            simultaneous: [(DRAFT_PUBLISHED, "regular"), (DRAFT_MATCHING, "regular")],
+            following: [(DRAFT_CLASS_MEAN, "regular")],
+        },
+    )
+    assert_vectors(probs, cands)
+    assert prob(probs, DRAFT_EXCLUDED, DRAFT_PUBLISHED) == 0
+    assert prob(probs, DRAFT_EXCLUDED, DRAFT_MATCHING) > 0
+    assert 0 < no_start(probs, DRAFT_EXCLUDED, simultaneous) < 1
+    assert prob(probs, DRAFT_EXCLUDED, DRAFT_CLASS_MEAN) == 0
+    assert no_start(probs, DRAFT_EXCLUDED, following) == 1
+    assert prob(probs, DRAFT_UNKNOWN, DRAFT_PUBLISHED) > 0
+    assert prob(probs, DRAFT_UNKNOWN, DRAFT_MATCHING) > 0
+    assert 0 < no_start(probs, DRAFT_UNKNOWN, simultaneous) < 1
+
+    # Both players have unknown access in the following week. The first started every fixture
+    # event, whereas the second started only the 2026 Synthetic Open.
+    assert prob(probs, pid(3, 3), DRAFT_CLASS_MEAN) > prob(probs, pid(1, 2), DRAFT_CLASS_MEAN)
+
+    events = pd.read_csv(run_dir / EVENT_FORECASTS).set_index(["player_id", "event_id"])
+    starts = probs.loc[probs["event_id"].ne(NO_START)].set_index(["player_id", "event_id"])
+    pd.testing.assert_series_equal(
+        events["p_start"].sort_index(),
+        starts["probability"].sort_index(),
+        check_names=False,
+        check_exact=False,
+    )
 
 
 W1, W2, W3, W4 = "2025-03-03", "2025-03-10", "2025-03-17", "2025-03-24"

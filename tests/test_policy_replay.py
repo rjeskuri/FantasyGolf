@@ -92,7 +92,16 @@ import pytest
 
 from fantasygolf.cli import main
 from fantasygolf.roster import Action, RosterRules, apply_action, start_regular
-from test_research_cli import NAME, OK, PURSE, build_inputs, pid, spec_of
+from test_research_cli import (
+    NAME,
+    OK,
+    PURSE,
+    build_inputs,
+    pid,
+    schedule_entry,
+    spec_of,
+    write_json,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS = {g: tuple(f"g{g:02d}p{k}" for k in range(1, 5)) for g in range(1, 21)}
@@ -705,6 +714,10 @@ def add_playoff_payouts(inputs: Path) -> None:
                     for i, (p, m) in enumerate(ranked, start=1)
                 ],
             )
+            path = inputs / "raw" / "analytics-schedules" / f"{season}.json"
+            schedule = json.loads(path.read_text(encoding="utf-8"))
+            schedule["data"][1]["purse"] = f"${sum(money.values()):,}"
+            write_json(path, schedule)
     finally:
         con.close()
 
@@ -818,6 +831,90 @@ def test_policy_backtest_reports_paired_phases_and_season_variation(work, tmp_pa
         assert code != 0, f"{case}: a backtest without seasons ran"
         assert error.strip() and "Traceback" not in error, case
         assert not (where / "policy_backtest.csv").exists(), f"{case}: a report was written"
+
+
+@pytest.mark.parametrize("gap", ["no-board", "one-of-two-boards", "null-money"])
+def test_incomplete_phase_is_absent_from_paired_summary(work, tmp_path, capsys, gap):
+    inputs = work / "inputs"
+    add_playoff_payouts(inputs)
+    current = season_of(2026, actions=[dated_swap(2026)])
+    missing_event = "R2026027"
+    if gap == "one-of-two-boards":
+        missing_event = "R2026028"
+        path = inputs / "raw" / "analytics-schedules" / "2026.json"
+        schedule = json.loads(path.read_text(encoding="utf-8"))
+        schedule["data"].append(
+            schedule_entry(
+                missing_event, "Synthetic Final", 2026, "Aug 20 - 23", 800_000, "2000 pts"
+            )
+        )
+        write_json(path, schedule)
+        event = {"event_id": missing_event, "start_date": "2026-08-20", "purse": 800_000,
+                 "weight": 2.0}  # fmt: skip
+        current["run"]["scope"] = {"events": [*SCOPES[2026], event]}
+    elif gap == "no-board":
+        with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+            con.execute(
+                "DELETE FROM pga_archive.tournament_results WHERE event_id = ?", [missing_event]
+            )
+    else:
+        with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+            con.execute(
+                "UPDATE pga_archive.tournament_results SET money_usd = NULL "
+                "WHERE event_id = ? AND player_id = ?",
+                [missing_event, pid(9, 3)],
+            )
+    seasons = [current, season_of(2025, actions=[dated_swap(2025)])]
+    manifest = {"analysis": "policy_replay", "seasons": seasons}
+    out, report = tmp_path / "out", tmp_path / "report"
+
+    code = policy_backtest(work, "partial.json", manifest, out, report)
+    assert code == 0, capsys.readouterr().err
+    rows = season_rows(report)
+    assert set(rows) == every((2025, 2026))
+    summary = pd.read_csv(report / "policy_backtest_summary.csv").set_index(["policy", "phase"])
+    for policy in POLICIES:
+        incomplete = rows[(2026, policy, "playoff")]
+        assert pd.isna(incomplete["realized"]), "an incomplete playoff produced an exact total"
+        assert pd.isna(incomplete["realized_vs_hold"]), "an incomplete pair produced a gain"
+        assert pd.notna(rows[(2026, policy, "regular")]["realized"])
+        assert summary.loc[(policy, "regular"), "seasons"] == 2
+        playoff = summary.loc[(policy, "playoff")]
+        assert playoff["seasons"] == 1
+        assert playoff["mean_vs_hold"] == pytest.approx(
+            rows[(2025, policy, "playoff")]["realized_vs_hold"]
+        )
+        assert pd.isna(playoff["sd_vs_hold"])
+    assert rows[(2026, "hold", "regular")]["realized"] == pytest.approx(4_038_000.0)
+    assert rows[(2025, "hold", "playoff")]["realized"] == pytest.approx(2_800_000.0)
+    limits = pd.read_csv(report / "policy_backtest_limits.csv")
+    reasons = limits.loc[limits["season"].eq(2026), "limit"]
+    reason = "payout" if gap == "null-money" else "missing"
+    assert reasons[reasons.str.contains(missing_event)].str.contains(reason, case=False).any()
+
+
+def test_policy_backtest_scores_documented_non_earners_as_zero(work, tmp_path, capsys):
+    inputs = work / "inputs"
+    add_playoff_payouts(inputs)
+    with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+        # A $25k paid cut and a documented DNS both earn no league points. Fund the official
+        # missed-cut payment from an unrostered player so the board still matches the purse.
+        con.executemany(
+            'UPDATE pga_archive.tournament_results SET "Position" = ?, money_usd = ? '
+            "WHERE event_id = 'R2026001' AND player_id = ?",
+            [("MISSED CUT", 25_000, pid(8, 1)), ("DNS", 0, pid(18, 1)), ("14", 175_000, pid(1, 2))],
+        )
+    season = season_of(2026, actions=[dated_swap(2026)])
+    manifest = {"analysis": "policy_replay", "seasons": [season]}
+    out, report = tmp_path / "out", tmp_path / "report"
+
+    code = policy_backtest(work, "non-earners.json", manifest, out, report)
+    assert code == 0, capsys.readouterr().err
+    rows = season_rows(report)
+    hold = rows[(2026, "hold", "regular")]
+    assert hold["realized"] == pytest.approx(4_038_000.0)
+    assert hold["realized_vs_hold"] == 0.0
+    assert rows[(2026, "hold", "playoff")]["realized"] == pytest.approx(5_800_000.0)
 
 
 # Hold's points with the bare entry (no prior swap), every policy's in a points-only season:
