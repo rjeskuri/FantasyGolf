@@ -102,6 +102,7 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
         "(injury, withdrawal or return), revealed_at and effective_from with UTC offsets. "
         "An applicable return ends the absence. Independent draws use registered event forecasts "
         "or a season-allocation approximation. Forecast gaps leave affected gains blank. "
+        "Phases with incomplete payouts are unscored. "
         "Harmonized rules produce sensitivity rows; missing rules give points-only rows. "
         "See Policy replay in docs/design.md."
     )

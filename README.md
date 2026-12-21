@@ -198,12 +198,12 @@ and write nothing. A `backtest` manifest
 is ignored, replays `hold`, `immediate` and `wait` against the season's audited payouts and
 writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
 modelled gain, label) and `policy_backtest_summary.csv` (mean and sd by policy, phase and label).
-Recorded actions apply once decided and effective, using their phase's allowances. Incomplete
-phases leave realized totals and paired gains blank and
-contribute no seasons to the summary. The limits report names the events with gaps.
+Recorded actions apply at the later of their decision and effective times, using that phase's
+allowances. Incomplete phases leave realized totals and paired gains blank and contribute no
+seasons to the summary. The limits report names the events with gaps.
 
 Availability is optional. A revealed and effective `injury` or `withdrawal` can trigger a
-`wait` swap. A later applicable `return` restores forecast availability at that decision.
+`wait` swap. A later applicable `return` restores the original forecast where one exists.
 Scenarios use independent draws around registered event forecasts or a labelled season-allocation
 approximation. A changed holding with missing forecast coverage leaves its gain unavailable.
 Trade checks cover the regular roster. For a hypothetical entry, supply `rules.basis` as

@@ -15,14 +15,13 @@ import json
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from fantasygolf import research
-from fantasygolf.baseline_features import HISTORICAL_SERIES, PLAYOFF
+from fantasygolf.baseline_features import HISTORICAL_SERIES, PLAYOFF, _decision_cutoff
 from fantasygolf.research_inputs import InputBundle
 from fantasygolf.roster import (
     Action,
@@ -55,9 +54,7 @@ CLOCK = "T00:00:00-05:00"  # a scope event starts at midnight of its start date,
 REVEALED = pd.Timedelta(days=4)  # a scope event's results are revealed 4 days after its start
 TRADE_CHECK = "trade_check.json"
 BACKTEST = ["season", "policy", "phase", "realized", "realized_vs_hold", "modelled_gain", "label"]
-NO_INJURIES = (
-    "wait: without dated availability evidence, wait makes no policy swaps"
-)
+NO_INJURIES = "wait: without dated availability evidence, wait makes no policy swaps"
 
 
 @dataclass(frozen=True)
@@ -71,6 +68,7 @@ class PolicyResult:
     modelled: pd.DataFrame = field(repr=False)
     label: str
     event_draws: pd.DataFrame | None = field(default=None, repr=False)
+    sparse: bool = True  # Omitted rows mean zero for direct providers that use sparse draws.
 
 
 @dataclass(frozen=True, eq=False)
@@ -79,11 +77,12 @@ class RunScenarios:
     `starts_at`; `means`: `event_id`, `player_id`, `points` (expected, NaN if unavailable).
     Draw d is the mean x a gamma(SHAPE) multiplier, rescaled so each mean over the draws is
     exactly the forecast, drawn from `seed` in one order over the whole calendar. Revealed
-    results do not update the scenarios. A player with an active absence draws 0."""
+    results do not update the scenarios. An active absence zeros available draws."""
 
     events: pd.DataFrame
     means: pd.DataFrame
     draws: int = DRAWS
+    _cached_draws: tuple[int, pd.DataFrame] | None = field(default=None, init=False, repr=False)
 
     def forecast(self, revealed: pd.DataFrame, *, decision_at: str, seed: int) -> pd.DataFrame:
         instant = pd.Timestamp(decision_at)
@@ -92,21 +91,17 @@ class RunScenarios:
         base = self._draws(seed)
         frame = base.loc[base["event_id"].isin(future)].reset_index(drop=True)
         if absent := _absent(revealed, instant):
-            zero = pd.MultiIndex.from_product(
-                [range(self.draws), future, sorted(absent)], names=DRAW[:3]
-            )
-            frame = frame.set_index(DRAW[:3])
-            frame = frame.reindex(frame.index.union(zero, sort=False))
-            frame.loc[zero, "points"] = 0.0
-            frame = frame.reset_index()
+            frame.loc[frame["player_id"].isin(absent) & frame["points"].notna(), "points"] = 0.0
         return frame
 
-    @lru_cache(maxsize=1)
     def _draws(self, seed: int) -> pd.DataFrame:
+        cached = self._cached_draws
+        if cached is not None and cached[0] == seed:
+            return cached[1]
         n = len(self.means)
         u = np.random.default_rng(seed).gamma(SHAPE, 1 / SHAPE, size=(self.draws, n))
         u /= u.mean(axis=0)
-        return pd.DataFrame(
+        draws = pd.DataFrame(
             {
                 "draw_id": np.repeat(np.arange(self.draws), n),
                 "event_id": np.tile(self.means["event_id"].to_numpy(), self.draws),
@@ -114,16 +109,22 @@ class RunScenarios:
                 "points": (u * self.means["points"].to_numpy(dtype=float)).reshape(-1),
             }
         )
+        object.__setattr__(self, "_cached_draws", (seed, draws))
+        return draws
 
 
 def _absent(observations: pd.DataFrame, instant: pd.Timestamp) -> set[str]:
     notices = observations.loc[observations["kind"].isin(AVAILABILITY)]
     revealed = pd.to_datetime(notices["revealed_at"], utc=True, format="ISO8601")
-    effective = pd.to_datetime(notices.get("effective_from", notices["revealed_at"]),
-                               utc=True, format="ISO8601").fillna(revealed)
+    effective = pd.to_datetime(
+        notices.get("effective_from", notices["revealed_at"]), utc=True, format="ISO8601"
+    ).fillna(revealed)
     known = notices.assign(revealed=revealed, effective=effective)
-    latest = (known.loc[revealed.le(instant) & effective.le(instant)]
-              .sort_values(["effective", "revealed"]).drop_duplicates("player_id", keep="last"))
+    latest = (
+        known.loc[revealed.le(instant) & effective.le(instant)]
+        .sort_values(["effective", "revealed"])
+        .drop_duplicates("player_id", keep="last")
+    )
     return set(latest.loc[latest["kind"].ne("return"), "player_id"])
 
 
@@ -219,6 +220,7 @@ def _replay(
         modelled=_modelled(holders, event_draws, sparse=sparse),
         label=POINTS_ONLY if rules is None else DOCUMENTED,
         event_draws=event_draws,
+        sparse=sparse,
     )
 
 
@@ -246,6 +248,7 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
             f"the trade's decision_at {decided} is after the run's last scope event ({last}): "
             "no remaining scope events"
         )
+    _check_forecast_cutoff(case.record, decided)
     state = case.state
     for action, known_at, _ in case.regular_actions:
         if pd.Timestamp(action.effective_at) <= pd.Timestamp(decided):
@@ -322,6 +325,7 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
     rows, labels, limits = [], {}, []
     for entry in data["seasons"]:
         case = _prepare(entry, path.parent, Path(output_dir))
+        _check_forecast_cutoff(case.record, case.first)
         season = case.record["season"]
         if season in labels:
             raise ValueError(f"season {season} is listed twice")
@@ -369,7 +373,9 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
         }
         realized = {p: _realized(r.state) for p, r in replayed.items()}
         for policy in POLICIES:
-            gain = _modelled(holdings[policy], replayed["hold"].event_draws, against=holdings["hold"])
+            gain = _modelled(
+                holdings[policy], replayed["hold"].event_draws, against=holdings["hold"]
+            )
             for phase in (p for p in PHASES if p in set(event_phases)):
                 if phase in incomplete:
                     rows.append((season, policy, phase, np.nan, np.nan, np.nan, case.label))
@@ -422,7 +428,7 @@ class _Case:
 
 
 def _prepare(entry, base: Path, output_dir: Path) -> _Case:
-    """Read the run and the entry, keeping recorded actions pending until their decision times."""
+    """Read the run and entry, keeping actions pending until decided and effective."""
     if not isinstance(entry, dict) or not {"run", "roster"} <= set(entry) <= set(MANIFEST_KEYS):
         raise ValueError(f"a trade-check manifest has run, roster and optionally {MANIFEST_KEYS}")
     roster = entry["roster"]
@@ -456,8 +462,9 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
         f"draws: {DRAWS} scenarios centred on run {record['run_id']}'s {record['method']} "
         f"forecasts (cutoff {record['cutoff']}), independent per player and event (gamma shape "
         f"{SHAPE}); availability can zero or restore means, and results do not refit them",
-        "forecast basis: registered event expectations" if weekly else
-        "forecast basis: season-allocation approximation by purse x weight",
+        "forecast basis: registered event expectations"
+        if weekly
+        else "forecast basis: season-allocation approximation by purse x weight",
         f"calendar: the run's {len(events)} scope events, {first[:10]} to "
         f"{events['starts_at'].iloc[-1][:10]}; the trade is checked from the regular roster",
     ]
@@ -539,8 +546,12 @@ def _availability(raw) -> pd.DataFrame:
         raise ValueError("availability must be a list of dated notices")
     rows = []
     for notice in raw:
-        if (not isinstance(notice, dict) or set(notice) != set(columns)
-                or notice["kind"] not in AVAILABILITY or not isinstance(notice["player_id"], str)):
+        if (
+            not isinstance(notice, dict)
+            or set(notice) != set(columns)
+            or notice["kind"] not in AVAILABILITY
+            or not isinstance(notice["player_id"], str)
+        ):
             raise ValueError(f"availability notices need {columns} and a kind in {AVAILABILITY}")
         for key in ("revealed_at", "effective_from"):
             _instant(notice[key], key)
@@ -577,16 +588,9 @@ def _action(raw, first: str) -> tuple[Action, str, bool]:
     if not isinstance(raw, dict) or "kind" not in raw or set(raw) - set(ACTION_KEYS):
         raise ValueError(f"an action holds {ACTION_KEYS}, got {raw!r}")
     undated = raw.get("effective_at") is None or raw.get("decision_at") is None
-    for key in () if undated else ("effective_at", "decision_at"):
-        try:
-            offset = datetime.fromisoformat(raw[key]).tzinfo
-        except (TypeError, ValueError):
-            offset = None
-        if offset is None:
-            raise ValueError(
-                f"{key} of the {raw['kind']} of slot {raw.get('slot')} must be an ISO 8601 "
-                f"timestamp with a UTC offset, got {raw[key]!r}"
-            )
+    for key in ("effective_at", "decision_at"):
+        if raw.get(key) is not None:
+            _instant(raw[key], f"{key} of the {raw['kind']} of slot {raw.get('slot')}")
     action = Action(
         kind=raw["kind"],
         effective_at=first if undated else raw["effective_at"],
@@ -601,6 +605,14 @@ def _late(action: Action, playoff_start: str | None) -> bool:
     if playoff_start is None:
         return False
     return datetime.fromisoformat(action.effective_at) >= datetime.fromisoformat(playoff_start)
+
+
+def _check_forecast_cutoff(record: dict, decision_at: str) -> None:
+    cutoff = _decision_cutoff(record["cutoff"], record["spec"].get("target_season"))
+    if cutoff.tzinfo is None:
+        cutoff = pd.Timestamp(cutoff.date().isoformat() + CLOCK)
+    if cutoff > pd.Timestamp(decision_at):
+        raise ValueError(f"run {record['run_id']} cutoff {record['cutoff']} is after {decision_at}")
 
 
 def _assumed(action: Action, first: str) -> str:
