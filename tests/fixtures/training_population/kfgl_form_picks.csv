@@ -1,0 +1,8 @@
+year,group,method,season_model_selected_before_draft,pick
+2020,1,shared_core,True,Amos Alder
+2020,1,shared_pathways,False,Amos Alder
+2020,1,interactions,False,Amos Alder
+2020,1,separate,False,Amos Alder
+2020,1,lag1_share_bps,False,Bert Birch
+2020,1,rolling_share_bps,False,Bert Birch
+2020,1,event_base,False,Amos Alder
