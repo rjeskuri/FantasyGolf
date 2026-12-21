@@ -484,6 +484,34 @@ snapshots included. docs/design.md describes the view built from it.
 The live backfill against a real manifest is a manual run by the owner, like the live scrape;
 tests run only on the recordings in `tests/fixtures/cohorts/` and `tests/fixtures/pgatour/`.
 
+### Local recorded acquisition
+
+1. Normalize the full published roster to `entries` and reconcile distinct player IDs to the
+   published field count, including entrants with no score or link. For example, the 2024 NCAA
+   championship stroke-play roster and the PGA TOUR University 2024 class ranking define
+   separate cohorts. Scope each to its own publication.
+2. Normalize listed scores to `rounds` using evidenced round dates. For schedule-verified Korn
+   Ferry `pgatour_past_results` recordings, use the edition's closing date as `known_on` when
+   only edition dates are available. Use public sporting evidence for `identity` and date each
+   link when it was established. Keep recordings, manifests and generated files in local,
+   ignored paths.
+3. Set `recorded_file` on every supported source to a JSON payload path relative to the
+   manifest. Keep the original source `url` or PGA TOUR tournament parameters for provenance.
+   With every supported source recorded, collection reads only those files and needs no key.
+
+```python
+from pathlib import Path
+from fantasygolf.sources.cohorts import collect_cohorts
+
+root = Path("data/raw/cohort-backfill")
+report = collect_cohorts(root / "manifest.json", root / "snapshots", root / "view")
+```
+
+Recordings imported today use today's retrieval time by default. An earlier source date is a
+separate claim. Historical publication requires independent verification in the snapshot store.
+Check `view/coverage.json` for roster counts, unavailable or unsupported sources, and linkage
+and round gains. A recorded file that cannot be read or decoded is marked `unavailable`.
+
 ### Manifest
 
 ```json
@@ -491,7 +519,7 @@ tests run only on the recordings in `tests/fixtures/cohorts/` and `tests/fixture
  "extreme_rookies": ["pgatour:90002"],
  "sources": [
    {"id": "college-class-2024", "kind": "entries", "cohort": "college-2024",
-    "circuit": "college", "url": "https://..."},
+    "circuit": "college", "url": "https://...", "recorded_file": "roster.json"},
    {"id": "college-regional-2024", "kind": "rounds", "circuit": "college", "url": "https://..."},
    {"id": "identity-links", "kind": "identity", "url": "https://..."},
    {"id": "pga-earnings-2026", "kind": "earnings", "url": "https://..."},
@@ -511,8 +539,11 @@ tests run only on the recordings in `tests/fixtures/cohorts/` and `tests/fixture
 - A `kind` with no adapter (anything but `entries`, `rounds`, `identity`, `earnings` and
   `pgatour_past_results`, e.g. a college results site) needs only an `id`: it is never fetched
   and is reported `unsupported`, so the gap stays visible.
+- An `entries` source may declare `expected_players`, the positive integer count independently
+  reported for that published list. Coverage shows the expected and observed distinct counts
+  alongside `roster_complete`. Lists without a reconciled count have unverified completeness.
 
-With no `client`, `pgatour_past_results` sources need `PGATOUR_API_KEY` (a `RuntimeError` before
+With no `client`, live `pgatour_past_results` sources need `PGATOUR_API_KEY` (a `RuntimeError` before
 anything is fetched otherwise); a manifest without them never reads it, and the key is sent only
 to this API, never to the other sources.
 
@@ -531,8 +562,8 @@ link status). Before anything is stored, a payload is cut down to the fields abo
 the player `name` too goes: rows carry IDs); anything else it carries (team, club, birth date,
 email, phone, hometown; for past results money, points, country, par-relative scores, seasons,
 winners and `teams`) is dropped. A team event (`players` empty, `teams` listed) is acquired with
-no individual rounds. A score is a whole number from 45 to 110, a numeric string included;
-anything else (null, `"WD"`, `"-"`, 0) is missing, never zero.
+no individual rounds. A score is stored as a whole number from 45 to 110, including when the
+source supplies a numeric string. All other score tokens are stored as null.
 
 ### Dispositions
 
@@ -542,7 +573,7 @@ snapshot this run stored), `evidence_hash` (the snapshot the view reads) and `re
 | disposition | when | snapshot stored |
 |---|---|---|
 | `acquired` | the fetch returns a payload that parses for its kind | the minimized response, state `observed`; `value` `{"disposition", "raw_sha256"}` |
-| `unavailable` | the fetch fails (`FetchError`: 404, a 5xx after retries, a transport error, GraphQL `errors`); `status` is its HTTP status, null without a response | no body, state `unavailable`, the status in `value` |
+| `unavailable` | a recording cannot be read or decoded, or the fetch fails (`FetchError`: 404, a 5xx after retries, a transport error, GraphQL `errors`) | no body or remote error text, state `unavailable`, HTTP status in `value` when available |
 | `malformed` | the fetch returns a payload that does not parse for its kind | no body (`response` null), state `unavailable`; `value` holds `raw_sha256` and the parse error |
 | `unsupported` | the kind has no adapter | none: never fetched; `status` and `hash` null |
 
