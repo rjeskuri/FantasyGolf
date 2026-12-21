@@ -62,6 +62,7 @@ from __future__ import annotations  # noqa: I001
 import json
 import shutil
 from collections.abc import Iterable
+from io import StringIO
 from pathlib import Path
 
 import pandas as pd
@@ -93,6 +94,7 @@ SPRING = "https://jgto.example.test/results/2024/spring-open"
 GULF_PAID = "https://premium-stats.example.test/feeds/2024/gulf-masters"
 ACQUIRED = {DESERT, DPWT_HIGHVELD, SUN_HIGHVELD, STRAITS, CORAL, LAKES}
 HIGHVELD = frozenset({DPWT_HIGHVELD, SUN_HIGHVELD})
+HIGHVELD_MIRROR = "https://mirror.example.test/dpwt/2024/highveld-open"
 
 STRAITS_ID = "asia-2024-straits-open"
 SPRING_ID = "jgto-2024-spring-open"
@@ -669,3 +671,150 @@ def test_later_links_and_conflicting_scores_cannot_inflate_gains(tmp_path, field
     assert contested not in _round_keys(later)
     assert later_counts["DPWT"]["conflicting_results"] == 1
     assert later_counts["DPWT"]["unresolved_links"] == 0
+
+
+def _collect_cutoff_report(tmp_path, manifest=MANIFEST):
+    out = tmp_path / "out"
+    report = collect_international(manifest, tmp_path / "snapshots", out, decision_at=DECISION)
+    cutoff = json.loads((out / "international_usable_rounds.json").read_text(encoding="utf-8"))
+    rounds = pd.read_json(StringIO(json.dumps(cutoff["rounds"])), orient="table")
+    return report, cutoff["by_circuit"], rounds
+
+
+def test_exported_co_sanctioned_rounds_fit_with_pga_reference(tmp_path):
+    _, _, exported = _collect_cutoff_report(tmp_path)
+    highveld = exported.loc[exported["source_urls"].map(lambda urls: bool(HIGHVELD & set(urls)))]
+    reference = pd.DataFrame(
+        [
+            {
+                "player_id": OKAFOR,
+                "circuit": "PGAT",
+                "event_id": "PGAT:reference",
+                "round": 1,
+                "round_date": "2024-02-01",
+                "score": 65,
+                "resolved": True,
+                "state": "observed",
+            }
+        ]
+    )
+    fit_day = DECISION[:10]
+
+    audit = audit_added_inputs(reference, highveld, fit_before=fit_day).players
+    audit = audit.set_index("player_id")
+    assert audit["gained_observed"].to_dict() == {FENNIMORE: 4, OKAFOR: 4, WENDT: 2}
+
+    model = fit_transfer(pd.concat([reference, highveld], ignore_index=True), fit_before=fit_day)
+    assert set(model.circuits.index) == {"PGAT", "DPWT+SUN"}
+    assert model.circuits["shared_players"].to_dict() == {"PGAT": 1, "DPWT+SUN": 1}
+    assert model.circuits.loc["DPWT+SUN", "overlap_status"] == "weak"
+    assert model.circuits.loc["DPWT+SUN", "offset"] > model.circuits.loc["PGAT", "offset"]
+    unadjusted = (65 + 68 + 68 + 71 + 70) / 5
+    assert audit.loc[OKAFOR, "added_score"] != pytest.approx(unadjusted)
+
+
+def _highveld_mirror_manifest(tmp_path, *, conflicting):
+    copy = tmp_path / "international"
+    shutil.copytree(FIXTURES, copy)
+    manifest = copy / "manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    primary = next(source for source in data["sources"] if source["url"] == DPWT_HIGHVELD)
+    sun = next(source for source in data["sources"] if source["url"] == SUN_HIGHVELD)
+    mirror = {**primary, "id": "highveld-mirror", "url": HIGHVELD_MIRROR, "file": "mirror.json"}
+    board = json.loads((copy / primary["file"]).read_text(encoding="utf-8"))
+    data["sources"] = [primary, mirror]
+    if conflicting:
+        contested = next(
+            r for r in board["rounds"] if r["player"]["id"] == "dp-1001" and r["round"] == 1
+        )
+        contested["score"] = 73
+        # Only DPWT declares the partnership. SUN cannot publish the disputed round on its own.
+        response = copy / sun["file"]
+        sun_board = json.loads(response.read_text(encoding="utf-8"))
+        sun_board["event"]["co_sanctioned_with"] = []
+        response.write_text(json.dumps(sun_board), encoding="utf-8")
+        data["sources"].append(sun)
+    (copy / mirror["file"]).write_text(json.dumps(board), encoding="utf-8")
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    return manifest
+
+
+def test_agreeing_same_circuit_mirrors_keep_both_provenances(tmp_path):
+    manifest = _highveld_mirror_manifest(tmp_path, conflicting=False)
+    report, coverage, usable = _collect_cutoff_report(tmp_path, manifest)
+
+    urls = {DPWT_HIGHVELD, HIGHVELD_MIRROR}
+    hashes = {source["url"]: source["snapshot_hash"] for source in report.acquired_sources}
+    assert hashes.keys() == urls
+    assert len(set(hashes.values())) == 2
+    assert coverage["DPWT"]["acquired_rows"] == 20
+    assert coverage["DPWT"]["usable_observations"] == 10
+    assert coverage["DPWT"]["conflicting_results"] == 0
+    observed = rows(usable)
+    assert sorted((r["player_id"], *obs(r)[1:]) for r in observed) == sorted(HIGHVELD_ROUNDS)
+    for row in observed:
+        assert (members(row["source_urls"]), members(row["snapshot_hashes"])) == (
+            urls,
+            set(hashes.values()),
+        )
+
+
+def test_same_circuit_mirror_conflict_blocks_co_sanctioned_round(tmp_path):
+    manifest = _highveld_mirror_manifest(tmp_path, conflicting=True)
+    _, coverage, usable = _collect_cutoff_report(tmp_path, manifest)
+
+    assert coverage["DPWT"]["acquired_rows"] == 20
+    assert coverage["SUN"]["acquired_rows"] == 10
+    assert coverage["DPWT"]["conflicting_results"] == coverage["SUN"]["conflicting_results"] == 1
+    assert coverage["SUN"]["usable_observations"] == 9
+    assert sorted((r["player_id"], *obs(r)[1:]) for r in rows(usable)) == sorted(
+        set(HIGHVELD_ROUNDS) - {(FENNIMORE, 1, "2024-03-07", 72)}
+    )
+    audit = audit_added_inputs(usable.iloc[:0], usable, fit_before=DECISION[:10])
+    assert audit.players.set_index("player_id")["gained_observed"].to_dict() == {
+        FENNIMORE: 3,
+        OKAFOR: 4,
+        WENDT: 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        pytest.param("date", "2024-03", id="partial-date"),
+        pytest.param("date", "2024-02-30", id="impossible-date"),
+        pytest.param("score", 0, id="zero-score"),
+        pytest.param("score", 70.5, id="fractional-score"),
+        pytest.param("score", "WD", id="withdrawal"),
+        pytest.param("round", 0, id="zero-round"),
+        pytest.param("round", 1.5, id="fractional-round"),
+    ],
+)
+def test_malformed_evidence_is_acquired_but_excluded(tmp_path, field, invalid):
+    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    spring = next(source for source in data["sources"] if source["id"] == SPRING_ID)
+    spring["file"] = "spring_open_acquired.json"
+    data.update(sources=[spring], identity_links="spring_open_links.json")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    shutil.copyfile(FIXTURES / data["identity_links"], tmp_path / data["identity_links"])
+    board = json.loads((FIXTURES / spring["file"]).read_text(encoding="utf-8"))
+    bad, control = board["rounds"][0], board["rounds"][3]
+    bad[field] = invalid
+    board["rounds"] = [bad, control]
+    (tmp_path / spring["file"]).write_text(json.dumps(board), encoding="utf-8")
+
+    report, coverage, usable = _collect_cutoff_report(tmp_path, manifest)
+
+    spring_counts = coverage["JGTO"]
+    assert spring_counts["acquired_rows"] == 2
+    assert spring_counts["usable_observations"] == 1
+    assert [(r["player_id"], obs(r)) for r in rows(usable)] == [
+        ("pga:53001", (frozenset({SPRING}), 2, "2024-03-30", 69))
+    ]
+    assert spring_counts["unresolved_links"] == 0
+    field_reported = any(
+        entry["source"] == SPRING_ID and entry["field"] == field and entry["disposition"].strip()
+        for entry in entries(report.incomplete_records)
+    )
+    assert field_reported or (field == "date" and spring_counts["unknown_dates"] == 1)
