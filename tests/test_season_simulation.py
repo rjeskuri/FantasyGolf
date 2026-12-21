@@ -89,6 +89,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from fantasygolf import pl_forecast, research
 from fantasygolf.event_scoring import EventRules
 from fantasygolf.round_skill import SkillFit, draw_skill_paths
 from fantasygolf.season_simulation import (
@@ -775,3 +776,115 @@ def test_inputs_are_explicit_and_actual_fields_are_labelled():
     double = pd.concat([fields, pd.DataFrame([start(0, W1, "nc2", "n1")])], ignore_index=True)
     with pytest.raises(ValueError):
         simulate_season(double, paths, [*specs, twin], seed=3)
+
+
+@pytest.mark.parametrize("model", ["season", "pl"])
+def test_shared_event_draw_schema_and_registration(model, tmp_path):
+    events = [
+        (W1, spec("season_cut", "cut", date=D1, cut={"after_round": 2, "top": 3})),
+        (W2, spec("season_opposite", "wd", date=D2, withdrawal_rate=1.0)),
+        (W3, spec("season_match_play", "mp", date=D3)),
+    ]
+    skills = {"a": 75, "b": 71, "c": 68, "d": 73, "e": 68}
+    fields = pd.DataFrame(
+        [
+            start(d, week, event.event_id, p)
+            for d in (2, 0)
+            for week, event in events
+            for p in skills
+        ]
+    )
+    seed = 37
+    if model == "season":
+        paths = pd.DataFrame(
+            [
+                path(d, p, event.date, skill)
+                for d in (2, 0)
+                for _, event in events
+                for p, skill in skills.items()
+            ]
+        )
+        mode = "actual_field"
+        draws = simulate_season(fields, paths, [e for _, e in events], seed=seed, mode=mode)
+    else:
+        strengths = pd.DataFrame({"player_id": list(skills), "strength": [1.0] * len(skills)})
+        setups = {
+            e.event_id: pl_forecast.EventSetup(
+                rules=e.rules,
+                paid_schedule=e.paid_schedule,
+                cut=3 if e.event_id == "cut" else None,
+                p_withdraw=e.withdrawal_rate,
+                mechanism_version=f"{e.event_id}-mechanisms-v1",
+            )
+            for _, e in events
+        }
+        mode = "preseason"
+        draws = pl_forecast.simulate_pl(fields, strengths, setups, seed=seed)
+
+    # The documented PL projection can be selected from either model, with room for extras.
+    columns = [
+        *KEY, "week", "status", "order", "position", "official_usd", "eligible_usd", "points",
+        "available", "reason", "rule_version", "mechanism_version", "ordering_version",
+    ]  # fmt: skip
+    missing = set(columns) - set(draws.results.columns)
+    assert not missing, f"missing result columns: {sorted(missing)}"
+    results = draws.results[columns]
+    pd.testing.assert_frame_equal(results[[*KEY, "week"]], fields[[*KEY, "week"]])
+    assert results["rule_version"].eq(VERSION).all()
+
+    played = results[results["event_id"] == "cut"]
+    for _, rows in played.sort_values("order").groupby("draw_id"):
+        assert rows["order"].tolist() == [1, 2, 3, 4, 5]
+        assert rows["status"].tolist() == ["finished"] * 3 + ["cut"] * 2
+        places = rows["position"].tolist()
+        assert places[:3] == ([1, 1, 3] if model == "season" else [1, 2, 3])
+        assert pd.isna(places[3:]).all()
+    withdrawn = results[results["event_id"] == "wd"]
+    assert withdrawn["status"].eq("withdrawn").all()
+    assert withdrawn[["order", "position"]].isna().all().all()
+
+    for column in ("mechanism_version", "ordering_version"):
+        values = played[column]
+        assert values.map(lambda value: isinstance(value, str) and bool(value.strip())).all()
+    if model == "season":
+        assert played["ordering_version"].ne(pl_forecast.ORDERING_VERSION).all()
+        assert results.loc[results["event_id"] == "mp", "order"].isna().all()
+    else:
+        assert results["ordering_version"].eq(pl_forecast.ORDERING_VERSION).all()
+        assert results["mechanism_version"].tolist() == [
+            f"{event_id}-mechanisms-v1" for event_id in fields["event_id"]
+        ]
+
+    missing = [name for name in ("coverage", "mode", "seed") if not hasattr(draws, name)]
+    assert not missing, f"missing draw metadata: {missing}"
+    assert (draws.seed, draws.mode) == (seed, mode)
+    coverage = draws.coverage.set_index("event_id")
+    assert coverage["disposition"].to_dict() == {
+        "cut": "simulated",
+        "wd": "simulated",
+        "mp": "unsupported_format",
+    }
+    assert coverage.index.is_unique
+    assert coverage["format"].to_dict() == {
+        "cut": "individual",
+        "wd": "individual",
+        "mp": "match_play",
+    }
+    assert "match_play" in coverage.loc["mp", "reason"]
+
+    directory = research.register_draws(draws, tmp_path, model)
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    draw_key = ["seed", *KEY]
+    assert (manifest["seed"], manifest["mode"], manifest["key"]) == (seed, mode, draw_key)
+    saved = pd.read_csv(directory / "draws.csv")
+    expected = by_key(results).assign(seed=seed)
+    pd.testing.assert_frame_equal(saved[draw_key], expected[draw_key])
+    assert set(columns) <= set(saved.columns)
+    np.testing.assert_allclose(saved["order"], expected["order"])
+    saved_coverage = pd.read_csv(directory / "coverage.csv").set_index("event_id")
+    assert saved_coverage["disposition"].to_dict() == coverage["disposition"].to_dict()
+
+
+def test_research_lists_both_event_draw_simulators():
+    assert pl_forecast.simulate_pl in research.SIMULATORS.values()
+    assert simulate_season in research.SIMULATORS.values()
