@@ -1038,6 +1038,67 @@ def run_trade(work, name, case, out, capsys):
     return json.loads((report / "trade_check.json").read_text(encoding="utf-8"))
 
 
+PLAYOFF_OPENER_SWAP = swap_of(9, pid(9, 3), "2026-08-13", "2026-08-12")
+
+
+@pytest.mark.parametrize(
+    ("action", "playoff_gain"),
+    [
+        pytest.param(
+            {**PLAYOFF_OPENER_SWAP, "kind": "wildcard", "slot": 3},
+            3_000_000,
+            id="wildcard",
+        ),
+        pytest.param(PLAYOFF_OPENER_SWAP, 2_400_000, id="same-group-swap"),
+    ],
+)
+def test_predeclared_playoff_action_preserves_regular_points_and_swap(
+    work, tmp_path, capsys, action, playoff_gain
+):
+    add_playoff_payouts(work / "inputs")
+    case = season_of(
+        2026,
+        actions=[dated_swap(2026), action],
+        rules={**TRADE_RULES, "regular_swaps": 1, "playoff_swaps": 1},
+    )
+    rows = run_policy(work, "playoff-opener", case, tmp_path / "out", capsys)
+    assert rows[(2026, "hold", "regular")]["realized"] == HOLD[(2026, "regular")]
+    # The opener weights the entrant's $1.5M at 2. The wildcard replaces a non-earner
+    # in slot 3, and the same-group swap replaces slot 9's $300k earner.
+    assert rows[(2026, "hold", "playoff")]["realized"] == HOLD[(2026, "playoff")] + playoff_gain
+
+
+def test_predeclared_playoff_swap_requires_a_playoff_allowance(work, tmp_path, capsys):
+    add_playoff_payouts(work / "inputs")
+    case = season_of(2026, actions=[PLAYOFF_OPENER_SWAP], rules={**TRADE_RULES, "playoff_swaps": 0})
+    report = tmp_path / "report"
+    code = policy_backtest(
+        work, "no-playoff-swaps.json", {"analysis": "policy_replay", "seasons": [case]},
+        tmp_path / "out", report,
+    )  # fmt: skip
+    assert code == 1, "the playoff swap used an available regular swap"
+    assert "no swap left in the playoff phase" in capsys.readouterr().err
+    assert not (report / "policy_backtest.csv").exists()
+
+
+def test_predeclared_playoff_swap_leaves_regular_trade_available(work, tmp_path, capsys):
+    add_playoff_payouts(work / "inputs")
+    # The noon declaration is already known when checking the last regular swap at 1 p.m.
+    trade = {
+        **swap_of(4, pid(4, 2), "2026-08-12", "2026-08-12"),
+        "decision_at": "2026-08-12T13:00:00-05:00",
+        "effective_at": "2026-08-12T18:00:00-05:00",
+    }
+    case = season_of(
+        2026,
+        actions=[PLAYOFF_OPENER_SWAP],
+        rules={**TRADE_RULES, "regular_swaps": 1, "playoff_swaps": 1},
+        trade=trade,
+    )
+    result = run_trade(work, "last-regular-trade", case, tmp_path / "out", capsys)
+    assert result["remaining"] == {"swap": 0, "wildcard": 0}
+
+
 def test_policy_manifest_uses_dated_absence_and_return(work, dated_policy, tmp_path, capsys):
     incumbent = pid(2, 1)
     absent = notice(incumbent, "injury", "2026-01-22")
