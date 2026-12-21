@@ -32,9 +32,10 @@ The contract these tests pin (docs/design.md documents it). Every frame is a pan
 
 `EventDraws.results`: one row per `fields` row: `draw_id`, `event_id`, `player_id`, `status`
 (`finished` | `cut` | `withdrawn`), `order`, `position` (finished players' finishing position),
-`official_usd`, `eligible_usd`, `points` (summed over the kernel's rows for the player),
+`official_usd` (purse and missed-cut money), `bonus_usd` (bonus payments), `eligible_usd` and
+`points` (summed over the kernel's rows for the player),
 `available`, `reason`, `rule_version` (the kernel's), `mechanism_version` and
-`ordering_version`. A withdrawn entrant earns 0 official dollars and 0 points. An event whose
+`ordering_version`. A withdrawn entrant earns 0 dollars and 0 points. An event whose
 format the kernel does not support keeps a row per entrant with `available` False, NaN money and
 points and the kernel's own `reason`, never a fabricated result and never a dropped row.
 
@@ -65,6 +66,19 @@ PLAYERS = DATA["players"]
 SCHEDULE = pd.DataFrame(DATA["schedule"])
 MECHANISMS = "pl-mechanisms-test-1"
 KEY = ["draw_id", "event_id", "player_id"]
+
+
+@pytest.fixture
+def bonus_schedule() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            ("position", 1, None, 1000, "synthetic first-place purse"),
+            ("missed_cut", None, None, 5, "synthetic missed-cut payment"),
+            ("bonus", None, "d", 20, "synthetic bonus payment 1"),
+            ("bonus", None, "d", 30, "synthetic bonus payment 2"),
+        ],
+        columns=["kind", "position", "player_id", "amount_usd", "evidence"],
+    )
 
 
 def _rules(event_class="regular", fmt="individual") -> EventRules:
@@ -183,7 +197,29 @@ def test_uniform_field_is_symmetric_and_top_k_coherent():
     assert np.allclose(out["points"], out["official_usd"] * WEIGHTS["regular"])
 
 
-def test_cut_withdrawal_and_ties_use_shared_settlement():
+def test_pl_separates_official_payouts_from_bonuses(bonus_schedule):
+    out = _results(
+        simulate_pl(
+            _actual_field(["b", "d"], 1),
+            _strengths({"b": 1.0, "d": 1000.0}),
+            {"E1": _setup(cut=1, schedule=bonus_schedule, event_class="signature")},
+            seed=11,
+        )
+    ).set_index("player_id")
+
+    assert out.loc["d", "status"] == "finished"
+    assert out.loc["d", "position"] == 1
+    assert out.loc["d", "official_usd"] == 1000
+    assert out.loc["d", "bonus_usd"] == 50
+    assert out.loc["d", "eligible_usd"] == 1000
+    assert out.loc["d", "points"] == 1000 * WEIGHTS["signature"]
+
+    assert out.loc["b", "status"] == "cut"
+    assert out.loc["b", "official_usd"] == 5
+    assert out.loc["b", "bonus_usd"] == 0
+
+
+def test_cut_withdrawal_and_ties_use_shared_settlement(bonus_schedule):
     draws = 200
     s = {"a": 5.0, "b": 4.0, "c": 3.0, "d": 2.0, "e": 1.0}
     weight = WEIGHTS["signature"]
@@ -219,11 +255,13 @@ def test_cut_withdrawal_and_ties_use_shared_settlement():
         assert np.allclose(out["points"], 20.0 * weight)
 
     # everyone withdraws: rows kept, no order, no money
-    out = run(cut=3, p_withdraw=1.0)
+    out = run(cut=3, p_withdraw=1.0, schedule=bonus_schedule)
     assert len(out) == 5 * draws
     assert set(out["status"]) == {"withdrawn"}
     assert out["order"].isna().all()
     assert (out["official_usd"] == 0).all() and (out["points"] == 0).all()
+    assert "bonus_usd" in out
+    assert out["bonus_usd"].eq(0).all()
 
     # all three mechanisms at once: each draw settles exactly as the shared kernel settles it
     out = run(cut=3, p_withdraw=0.2, p_tie=0.3)
@@ -332,6 +370,8 @@ def test_unsupported_format_is_reported_like_the_shared_kernel():
         assert not unsupported["available"].any()
         assert unsupported["official_usd"].isna().all() and unsupported["points"].isna().all()
         assert set(unsupported["reason"]) == {reason}
+        assert "bonus_usd" in unsupported
+        assert unsupported["bonus_usd"].isna().all()
         supported = out[out["event_id"] == "E1"]
         assert supported["available"].all()
         assert supported["official_usd"].notna().all()
