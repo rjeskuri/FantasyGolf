@@ -935,7 +935,7 @@ what was observed apart from what the incumbent imputed. The module imports noth
 | `weight`, `purse`, `purse_source` | League weight, available purse used for the budget and its source (`reviewed edition` or `schedule`). |
 | `source`, `paid_total` | Payout board source or conflicting source names, and the sum of available numeric money before league adjustments. A partial sum can appear for an incomplete board. |
 | `reconciliation_basis`, `reconciled` | The basis (`purse`, `reviewed total`, `backfill audit` or `verified total`) and whether the money total clears that check. |
-| `payout_complete` | Supported, dated, completed edition with a positive purse, a supported reconciled board, valid money, unique payouts and every positive payment resolved to a player. |
+| `payout_complete` | Supported, dated, completed edition with a positive purse, a supported reconciled board, no unresolved payout conflict, valid money, unique payouts and every positive payment resolved to a player. |
 | `field_complete` | Complete payout evidence and a matching `fields` roster with every starter resolved. `DNS` rows are excluded. An unresolved zero-dollar starter can leave the payout complete. |
 | `eligible` | Complete payout evidence and an established playoff boundary for the default scope. An explicit scope needs no playoff boundary. |
 | `reason` | First calendar, payout, boundary or entrant gap. Empty when all checks pass. |
@@ -947,6 +947,12 @@ when available and the advertised purse otherwise. A retained archive with an
 `archive_payout_verification` record carries the independent cent check. Strict coverage accepts
 these audits and still requires a positive purse and valid, unique payouts with every positive
 payment resolved. The historical 2026 exemption applies only to the frozen calculation.
+
+A `payout_backfill` coverage row with status `conflict` for `raw/payout-backfill/<event_id>.json`
+records an unresolved disagreement with the retained archive. Strict coverage marks the payout
+and field incomplete and the edition ineligible, even if both totals equal the purse. The report
+keeps the retained source, paid sum and reconciliation result. A `superseded` or `rejected`
+alternative alone leaves the retained board subject to the usual completeness checks.
 
 ### Annual labels and `complete-coverage` features
 

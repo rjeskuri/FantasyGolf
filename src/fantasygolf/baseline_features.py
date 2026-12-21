@@ -311,6 +311,12 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
         for table in (bundle.labels["payouts"], bundle.labels["fields"])
     )
     verified_archive_editions = bundle.verified_archive_editions
+    coverage = bundle.coverage
+    backfill_conflicts = set(
+        coverage.loc[
+            coverage["kind"].eq("payout_backfill") & coverage["status"].eq("conflict"), "source"
+        ]
+    )
     rows = []
     for e in s.itertuples():
         event = e.Index
@@ -332,6 +338,8 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
             e.purse,
             event in verified_archive_editions,
         )
+        if f"raw/payout-backfill/{event}.json" in backfill_conflicts:
+            board_reason = "verified backfill conflicts with retained payout board"
         payout_complete = not (reason or board_reason)
         field_complete = payout_complete and field_complete
         eligible = payout_complete and (boundary is None or pd.notna(boundary))
