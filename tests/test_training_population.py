@@ -337,6 +337,132 @@ def test_earlier_seasons_supply_lags_without_future_outcomes(tmp_path):
     assert at(after.features, 2020, LATER)["known_graduate"] == 1
 
 
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "raw/developmental/schedule-2019.json",
+        "raw/analytics-schedules/2013.json",
+        "manual/tour_graduates.csv",
+    ],
+    ids=["developmental-calendar", "historical-pga-calendar", "graduate-list"],
+)
+def test_archived_profile_rejects_omitted_historical_source(tmp_path, missing):
+    root = archived_inputs(tmp_path / "data")
+    sources = root / SOURCES
+    declaration = json.loads(sources.read_text(encoding="utf-8"))
+    if missing == "manual/tour_graduates.csv":
+        write_csv(
+            root / missing,
+            ["season", "known_on", "player_id", "name", "class_rank", "url"],
+            [(2020, "2019-11-03T12:00:00Z", LATER, NAMES[LATER], 4, f"{URL}/graduates/2020")],
+        )
+        declaration["required"].append(missing)
+        # The standalone list has no companion board to establish expected coverage.
+        declaration["expected_sources"] = [missing]
+        write_json(sources, declaration)
+
+    spec = run_spec(root, "earnings-lag1", run_id="complete")
+    assert missing in research_run(tmp_path, spec)["source_hashes"]
+    # The calendars still have corresponding feeder finals or archived PGA payouts.
+    (root / missing).unlink()
+    declaration["required"].remove(missing)
+    write_json(sources, declaration)
+
+    with pytest.raises(ValueError):
+        research_run(tmp_path, {**spec, "run_id": "missing"})
+    assert not (tmp_path / "runs" / "missing" / "manifest.json").exists()
+
+
+def test_archived_profile_accepts_unobserved_early_skill_and_payout_years(tmp_path):
+    root = archived_inputs(tmp_path / "data")
+    with duckdb.connect(str(root / DB)) as con:
+        con.execute("DELETE FROM season_stats WHERE season_label < 2013")
+        con.execute("DELETE FROM pga_archive.tournament_results WHERE season < 2012")
+    unobserved = "raw/analytics-schedules/2011.json"
+    (root / unobserved).unlink()
+    declaration = json.loads((root / SOURCES).read_text(encoding="utf-8"))
+    declaration["required"].remove(unobserved)
+    write_json(root / SOURCES, declaration)
+
+    _, features = panel(root)
+    opening = at(features.features, 2014, ALDER)
+    assert opening["ranked_seasons"] == 1  # only the 2013 skill season
+    assert opening[["lag1_share_bps", "lag2_share_bps"]].tolist() == [5000, 5000]
+    assert pd.isna(opening["rolling_share_bps"])
+    assert not bool(at(features.evidence, 2014, ALDER)["rolling_share_bps"])
+
+
+@pytest.mark.parametrize("late_conflict", [False, True], ids=["new-name", "namesake"])
+def test_late_feeder_name_cannot_relink_an_earlier_raw_college_class(tmp_path, late_conflict):
+    root = archived_inputs(tmp_path / "data", pathway=True)
+    raw_classes = "manual/college_classes.csv"
+    directory_name = "Frederick Frost"
+    with duckdb.connect(str(root / DB)) as con:
+        con.execute(
+            "UPDATE players SET full_name = ? WHERE player_id = ?", [directory_name, FEEDER]
+        )
+    form = {n: [NAMES[player] for player in players] for n, players in GROUPS.items()}
+    form[1].append(directory_name)
+    write_workbook(root / FORM, form)
+    class_name = NAMES[FEEDER] if late_conflict else "Fred Frost"
+    write_csv(
+        root / raw_classes,
+        COLLEGE_HEADER[:-1],
+        [
+            (2018, "2018-12-10T12:00:00Z", 6, class_name, f"{URL}/college/2018"),
+            (2018, "2018-12-10T12:00:00Z", 17, NAMES[FILLERS[-1]], f"{URL}/college/2018"),
+        ],
+    )
+    (root / COLLEGE).unlink()
+    declaration = json.loads((root / SOURCES).read_text(encoding="utf-8"))
+    declaration["required"].remove(COLLEGE)
+    declaration["required"].append(raw_classes)
+    write_json(root / SOURCES, declaration)
+
+    _, before = panel(root)
+    assert at(before.features, 2019, FILLERS[-1])["college_strength"] == pytest.approx(9 / 25)
+    if late_conflict:
+        # The December 2018 feeder board is the only timely source of this name.
+        assert at(before.features, 2019, FEEDER)["college_strength"] == pytest.approx(0.8)
+    else:
+        assert pd.isna(at(before.features, 2019, FEEDER)["college_strength"])
+    spec = run_spec(root, "incumbent-v1", run_id="before", season_estimator="shared_pathways")
+    first = research_run(tmp_path, spec)
+    forecasts = pd.read_csv(tmp_path / "runs" / "before" / "forecasts.csv").set_index("player_id")
+    assert pd.notna(forecasts.at[FEEDER, "expected_points"])
+
+    # A name on the December 20, 2019 capture either introduces the alias or adds a namesake.
+    late_board = root / "raw/developmental/R2019802.json"
+    capture = json.loads(late_board.read_text(encoding="utf-8"))
+    late_player = FILLERS[0] if late_conflict else FEEDER
+    for row in capture["data"]["players"]:
+        if row["id"] == late_player.split(":")[1]:
+            row["name"] = class_name
+    write_json(late_board, capture)
+
+    _, after = panel(root)
+    replay = research_run(tmp_path, {**spec, "run_id": "after"})
+    pd.testing.assert_frame_equal(after.features, before.features)
+    pd.testing.assert_frame_equal(after.evidence, before.evidence)
+    assert replay["outputs"]["forecasts.csv"] == first["outputs"]["forecasts.csv"]
+
+
+def test_january_qschool_capture_is_unavailable_at_december_cutoff(tmp_path):
+    root = archived_inputs(tmp_path / "data")
+    _, december = panel(root, LATE)
+    assert at(december.features, TARGET, FEEDER)["q_card"] == 1
+
+    final = root / "raw/developmental/R2019802.json"
+    capture = json.loads(final.read_text(encoding="utf-8"))
+    capture["downloaded"] = "2020-01-02T12:00:00Z"
+    write_json(final, capture)
+
+    _, january = panel(root, LATE)
+    golfer = at(january.features, TARGET, FEEDER)
+    assert golfer["kft_starts"] == 1
+    assert golfer[["pga_qschool", "q_card", "q_finish"]].isna().all()
+
+
 def test_registration_and_missing_source_do_not_mix_populations(tmp_path):
     root = archived_inputs(tmp_path / "data")
     required = json.loads((root / SOURCES).read_text(encoding="utf-8"))["required"]
@@ -428,6 +554,31 @@ def test_registration_and_missing_source_do_not_mix_populations(tmp_path):
     assert revised["comparison_key"] != archive["comparison_key"]
     for file in ("forecasts.csv", "picks.csv"):
         assert revised["outputs"][file] == archive["outputs"][file]
+
+
+def test_registered_archived_incumbent_keeps_automatic_selection_for_replay(tmp_path):
+    root = archived_inputs(tmp_path / "data")
+    spec = run_spec(root, "incumbent-v1", input_root=str(root))
+    path, registry = tmp_path / "run.json", tmp_path / "runs"
+    write_json(path, spec)
+    directory = research.register_run(spec, registry)
+    assert json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["outputs"] == {}
+
+    completed = research.run(path, registry, offline=True)
+    # The symmetric reference fixture ties the season fits, selecting shared_core.
+    assert completed.get("selected_estimator") == "shared_core"
+    assert completed["outputs"].keys() == {"forecasts.csv", "picks.csv"}
+    assert json.loads((directory / "manifest.json").read_text(encoding="utf-8")) == completed
+    assert research.run(path, registry, offline=True) == completed
+
+    ledger = tmp_path / "ledger"
+    summary = research.reproduce(path, registry, REFERENCE, ledger, offline=True)
+    assert summary["discrepancies"] == 0
+    rows = pd.read_csv(ledger / "ledger.csv")
+    selection = rows.loc[rows["kind"].eq("selection")]
+    assert selection[["reference", "reproduced", "status"]].values.tolist() == [
+        ["shared_core", "shared_core", "match"],
+    ]
 
 
 def test_matched_archived_forecast_and_pick_controls(tmp_path):
