@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,13 +67,57 @@ def load_records(root: Path) -> list[dict]:
         return []
     records = []
     for path in sorted(base.glob("*/*.json")):
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        stored = {name: payload[name] for name in RECORD_FIELDS}
-        digest = _sha256(stored)
-        if digest != path.stem:
-            raise ValueError(f"{path}: content hash {digest} does not match its name")
-        records.append({**payload, "hash": digest})
+        records.append(_read_record(path))
     return records
+
+
+def _read_record(path: Path) -> dict:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    digest = _sha256({name: payload[name] for name in RECORD_FIELDS})
+    if digest != path.stem or any(
+        payload.get(f"{key}_sha256") != _sha256(payload[key]) for key in ("request", "response")
+    ):
+        raise ValueError(f"{path}: snapshot content hash mismatch")
+    return {**payload, "hash": digest}
+
+
+def read_selection(path: Path, decision_at: str) -> tuple[bytes, list[dict], dict]:
+    """Verify the frozen rows against their referenced records and return usable observations."""
+    raw = path.read_bytes()
+    cutoff = _instant(decision_at, "decision_at")
+    try:
+        manifest = json.loads(raw)
+        if _instant(manifest["decision_at"], "decision_at") != cutoff:
+            raise ValueError("draft evidence decision_at differs from the run cutoff")
+        rows, seen, observed = manifest["selected"], set(), {}
+        if not isinstance(rows, list):
+            raise ValueError("draft evidence selected must be a list")
+        for row in rows:
+            key, digest = row["key"], row["hash"]
+            if not isinstance(key, str) or not key or key in seen or set(row) != set(COLUMNS):
+                raise ValueError("draft evidence has an invalid or repeated selection key")
+            seen.add(key)
+            if digest is None:
+                if row["state"] not in ("unobserved", "unresolved") or any(
+                    row[name] is not None for name in ("value", "availability")
+                ):
+                    raise ValueError(f"{key}: invalid selection row without a reference")
+                continue
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"{key}: invalid snapshot hash")
+            record = _read_record(_record_path(path.parent.parent, digest))
+            selected = select_as_of([record], decision_at).iloc[0].to_dict()
+            if _canonical(selected) != _canonical(row):
+                raise ValueError(f"{key}: selection row differs from its eligible snapshot")
+            start, end = (record[name] for name in ("effective_from", "effective_to"))
+            effective = (not start or _instant(start, "effective_from") <= cutoff) and (
+                not end or cutoff < _instant(end, "effective_to")
+            )
+            if row["state"] == "observed" and effective:
+                observed[key] = row["value"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"{path}: malformed draft evidence") from exc
+    return raw, rows, observed
 
 
 def select_as_of(records: list[dict], decision_at: str) -> pd.DataFrame:
