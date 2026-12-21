@@ -450,6 +450,52 @@ def test_explicit_decision_is_frozen_and_timezone_aware(work, tmp_path, known_on
     assert not (out / "naive").exists()
 
 
+def test_explicit_decision_rejects_offset_free_departure_evidence(work, tmp_path):
+    player = pid(1, 1)
+    write_csv(
+        work / "inputs" / "manual" / "tour_departures.csv",
+        ["player_id", "full_name", "known_on", "effective_on", "event", "evidence", "url"],
+        [(player, NAME[player], "2027-01-17T11:30:00", "2026-12-31", "deceased", "Notice", URL)],
+    )
+    spec = write_spec(work, cutoff=DRAFT_CUTOFF, target_season=2027)
+    out = tmp_path / "out"
+
+    assert predict(spec, out) != 0
+    assert not tree(out)
+
+
+def test_explicit_earnings_forecast_without_season_stats(work, tmp_path):
+    with duckdb.connect(str(work / "inputs" / "fantasygolf.duckdb")) as con:
+        con.execute("DROP TABLE season_stats")
+    spec = write_spec(work, cutoff=DRAFT_CUTOFF, target_season=2027)
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0
+
+    assert manifest_of(out)["season"] == 2027
+    points = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")["expected_points"]
+    for player in (pid(1, 1), pid(1, 3)):
+        expected = MONEY[2026][player] * BUDGET_2027 / PURSE[2026]
+        assert points[player] == pytest.approx(expected)
+
+
+def test_missing_payouts_preserve_a_forecast_cohort_gap(work, tmp_path):
+    with duckdb.connect(str(work / "inputs" / "fantasygolf.duckdb")) as con:
+        con.execute("DELETE FROM pga_archive.tournament_results")
+    # A legacy January 1 run forecasts 2027, but adds form-only candidates to the 2028 cohort.
+    spec = write_spec(work, cutoff="2027-01-01")
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0
+
+    assert manifest_of(out)["season"] == 2027
+    forecasts = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")
+    assert forecasts.loc[pid(1, 1), "expected_points"] == 0  # Skill keeps him in the cohort.
+    gap = forecasts.loc[pid(12, 1)]  # Form only, with no skill season.
+    assert pd.isna(gap["expected_points"])
+    assert isinstance(gap["reason"], str) and gap["reason"].strip()
+
+
 def test_target_season_labels_cannot_change_draft_forecasts(tmp_path):
     # 2024 gives the 2025 fold training rows. The known graduates supply its feeder cohort.
     graduates = [(2024, "2023-12-01", pid(1, 1)), (2025, "2024-12-01", pid(3, 3))]
