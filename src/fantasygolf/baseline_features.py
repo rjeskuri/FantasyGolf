@@ -164,6 +164,7 @@ class FeatureBundle:
     evidence: pd.DataFrame
     mode: str = INCUMBENT
     decision_at: pd.Timestamp | None = None  # explicit target only
+    target_season: int | None = None
 
 
 def build_features(
@@ -199,6 +200,7 @@ def build_features(
         evidence=evidence,
         mode=mode,
         decision_at=cutoff if target_season is not None else None,
+        target_season=target_season,
     )
 
 
