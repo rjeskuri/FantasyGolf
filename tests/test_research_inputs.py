@@ -81,6 +81,7 @@ import os
 import subprocess
 import sys
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -973,6 +974,92 @@ def test_missing_sources_and_ambiguous_ids_are_not_zero(tmp_path):
     fields = label(bundle, "fields")
     assert {r["event_id"] for r in fields} == {"R2015010", "R2016030", "R2026010"}
     assert not any(missing(r["player_id"]) for r in fields)
+
+
+@pytest.mark.parametrize("input_path", ["normalized", "fixture"])
+def test_conflicting_additional_event_blocks_annual_label(tmp_path, input_path):
+    from fantasygolf.baseline_features import build_features, event_coverage
+
+    root = build_root(tmp_path / "data")
+    opening, disputed, exhibition = "R2027010", "R2027002", "R2027003"
+    with duckdb.connect(str(root / "fantasygolf.duckdb")) as con:
+        con.execute(
+            "INSERT INTO pga_archive.tournament_results "
+            '(season, event_id, "Player", "Position", player_id, money_usd, check_status) '
+            "VALUES (2027, ?, 'Bryn Castellan', '1', ?, 1000, ?)",
+            [opening, BRYN, OK],
+        )
+
+    open_entry = schedule_entry(opening, "Synthetic Open", 2027, "Jan 14 - 17", "$1,000")
+    playoff = schedule_entry("R2027027", "Synthetic Playoff", 2027, "Aug 12 - 15", "$5,000")
+    ordinary = schedule_entry(disputed, "Synthetic Classic", 2027, "Feb 4 - 7", "$1,000")
+    unpointed = schedule_entry(exhibition, "Synthetic Exhibition", 2027, "Mar 4 - 7", "$1,000")
+    ordinary["standings"] = unpointed["standings"] = None
+    url = f"{URL}/schedule/2027"
+    write_json(
+        root / "raw/analytics-schedules/2027.json",
+        envelope(url, [open_entry, ordinary, unpointed, playoff]),
+    )
+
+    def annual_label(data):
+        result = build_features(data, decision_at="2027-12-01", mode="complete-coverage")
+        return result.labels.set_index(["year", "player_id"]).loc[(2027, BRYN)]
+
+    control = load_inputs(root)
+    assert set(event_coverage(control, season=2027)["event_id"]) == {opening}
+    label_before = annual_label(control)
+    assert (label_before["points"], label_before["share_bps"]) == (1000, 10000)
+
+    additional_name = "Synthetic Classic (Additional Event)"
+    exhibition_name = "Synthetic Charity Exhibition"
+    public = "raw/pgatour-public/2027/schedule.json"
+    if input_path == "normalized":
+        write_json(
+            root / public,
+            envelope(
+                url,
+                [dict(ordinary, name=additional_name), dict(unpointed, name=exhibition_name)],
+            ),
+        )
+        data = load_inputs(root)
+    else:
+        schedules = control.features["schedules"]
+        names = {disputed: additional_name, exhibition: exhibition_name}
+        second = schedules.loc[schedules["event_id"].isin(names)].assign(
+            name=lambda rows: rows["event_id"].map(names), source=public
+        )
+        data = replace(
+            control,
+            features={
+                **control.features,
+                "schedules": pd.concat([schedules, second], ignore_index=True),
+            },
+        )
+
+    report = event_coverage(data, season=2027).set_index("event_id")
+    assert report.index.is_unique
+    outcome = annual_label(data)
+    assert (set(report.index), pd.isna(outcome["points"]), pd.isna(outcome["share_bps"])) == (
+        {opening, disputed},
+        True,
+        True,
+    ), f"2027 points={outcome['points']}, share_bps={outcome['share_bps']}"
+    assert report.at[opening, "eligible"]
+    assert not report.at[disputed, "eligible"]
+    assert report.at[disputed, "reason"]
+
+    # A reconciled board cannot settle whether the disputed edition belongs in the scope.
+    boards = {
+        key: pd.concat(
+            [table, table.loc[table["event_id"].eq(opening)].assign(event_id=disputed)],
+            ignore_index=True,
+        )
+        for key, table in data.labels.items()
+    }
+    report_with_board = event_coverage(replace(data, labels=boards), season=2027).set_index(
+        "event_id"
+    )
+    assert not report_with_board.at[disputed, "eligible"]
 
 
 def test_bundle_tables_hold_the_synthetic_sources(tmp_path):
