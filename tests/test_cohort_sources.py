@@ -1562,3 +1562,169 @@ def test_distinct_recorded_events_share_a_published_url(tmp_path):
         },
         [("syn-final", 68), ("syn-qualifier", 71)],
     )
+
+
+def test_legacy_manifest_replay_survives_later_event_from_same_url(tmp_path):
+    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
+
+    published_url = f"{SITE}/college-results/two-events"
+    roster = synthetic_roster("syn-college", SYN_PGAT)
+    original_event = synthetic_event(
+        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2024-05-20", 71), url=published_url
+    )
+    original_manifest = tmp_path / "original-manifest.json"
+    original_manifest.write_text(
+        json.dumps({"as_of": "2025-06-30", "sources": [roster[0], original_event[0]]}),
+        encoding="utf-8",
+    )
+    snapshots = tmp_path / "snapshots"
+    for source, payload in (roster, original_event):
+        url = source["url"]
+        capture(
+            snapshots,
+            {
+                "key": f"cohorts/{source['kind']}/{url}",
+                "source_url": url,
+                "request": {"method": "GET", "url": url},
+                "response": payload,
+                "value": {"disposition": "acquired", "raw_sha256": served_sha256(payload)},
+                "state": "observed",
+                "published_at": None,
+                "publication_verified": False,
+                "retrieved_at": T1,
+                "effective_from": None,
+                "effective_to": None,
+                "parser_version": "cohorts/2",
+            },
+        )
+
+    def replay():
+        return transfer_view(
+            [],
+            [],
+            decision_at=T1,
+            records=load_records(snapshots),
+            source_manifest=original_manifest,
+        )
+
+    before = replay()
+    fields = ["cohort", "source_player_id", "player_id", "event_id", "round", "score"]
+    assert list(before[fields].itertuples(index=False, name=None)) == [
+        ("syn-college", SYN_PGAT, SYN_PGAT, "syn-qualifier", 1, 71)
+    ]
+
+    later_event = synthetic_event(
+        "syn-final-file", "syn-final", SYN_PGAT, (1, "2024-05-22", 68), url=published_url
+    )
+    collect_recordings(tmp_path, roster, later_event, retrieved_at=T2)
+    assert replay_transfer(tmp_path / "out", snapshots, T2)["event_id"].tolist() == ["syn-final"]
+
+    assert_frame_equal(replay(), before)
+
+
+def test_alias_conflict_and_correction_update_member_coverage_and_gains(tmp_path):
+    invitational_alias = "college:syn-invitational-entrant"
+    link_source, link_payload = SYN_LINK
+    (college_link,) = link_payload["links"]
+    links = (
+        link_source,
+        {"links": [college_link, {**college_link, "source_player_id": invitational_alias}]},
+    )
+    college = synthetic_roster("syn-college", SYN_NCAA)
+    invitational = synthetic_roster("syn-invitational", invitational_alias)
+    regional = synthetic_event(
+        "syn-college-results",
+        "syn-regional",
+        SYN_NCAA,
+        (1, "2024-05-20", 71),
+        url=f"{SITE}/college-results",
+    )
+    fields = (
+        "members_with_rounds",
+        "observed_rounds",
+        "missing_rounds",
+        "conflicting_rounds",
+        "new_rounds",
+    )
+    coverage = {}
+    # The second collection reads the conflicting outputs when it computes gains.
+    for phase, score, retrieved_at in (("conflicting", 73, T1), ("corrected", 71, T2)):
+        invitational_results = synthetic_event(
+            "syn-invitational-results",
+            "syn-regional",
+            invitational_alias,
+            (1, "2024-05-20", score),
+            url=f"{SITE}/invitational-results",
+        )
+        report = collect_recordings(
+            tmp_path,
+            college,
+            invitational,
+            links,
+            regional,
+            invitational_results,
+            retrieved_at=retrieved_at,
+        )
+        for member in load_rows(tmp_path / "out" / "members.json"):
+            cohort = member["cohort"]
+            coverage[phase, cohort] = {
+                "member_rounds": (member["observed_rounds"], member["missing_rounds"]),
+                **{field: report.cohorts[cohort][field] for field in fields},
+            }
+
+    conflicting = {
+        "member_rounds": (0, 1),
+        "members_with_rounds": 0,
+        "observed_rounds": 0,
+        "missing_rounds": 1,
+        "conflicting_rounds": 1,
+        "new_rounds": 0,
+    }
+    corrected = {
+        "member_rounds": (1, 0),
+        "members_with_rounds": 1,
+        "observed_rounds": 1,
+        "missing_rounds": 0,
+        "conflicting_rounds": 0,
+        "new_rounds": 1,
+    }
+    assert coverage == {
+        ("conflicting", "syn-college"): conflicting,
+        ("conflicting", "syn-invitational"): conflicting,
+        ("corrected", "syn-college"): corrected,
+        ("corrected", "syn-invitational"): corrected,
+    }
+
+
+def test_cohort_replay_ignores_unrelated_unavailable_snapshot(tmp_path):
+    collect_recordings(
+        tmp_path,
+        synthetic_roster("syn-college", SYN_PGAT),
+        synthetic_event(
+            "syn-official", "syn-regional", SYN_PGAT, (1, "2024-05-20", 71), url=f"{SITE}/official"
+        ),
+    )
+    out, snapshots = tmp_path / "out", tmp_path / "snapshots"
+    before = replay_transfer(out, snapshots)
+    assert before["score"].tolist() == [71]
+
+    url = f"{SITE}/availability"
+    capture(
+        snapshots,
+        {
+            "key": f"availability/{SYN_PGAT}",
+            "source_url": url,
+            "request": {"method": "GET", "url": url},
+            "response": {"status": 404, "body": None},
+            "value": None,
+            "state": "unavailable",
+            "published_at": None,
+            "publication_verified": False,
+            "retrieved_at": T1,
+            "effective_from": None,
+            "effective_to": None,
+            "parser_version": "access/2",
+        },
+    )
+
+    assert_frame_equal(replay_transfer(out, snapshots), before)
