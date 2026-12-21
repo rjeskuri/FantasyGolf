@@ -9,7 +9,7 @@ models with the `career_analysis` selection), `event-base-v1` (the reference
 (Baseline models) documents the models, the fit cutoffs and the input and output contracts.
 
 `weekly-choice-v1` shares the event model's conditional payout and uses weekly start choices.
-`pooled-share-v1` loads its seasonal challenger implementation on demand.
+The pooled, boosted and blended seasonal challengers load their implementation on demand.
 """
 
 from __future__ import annotations
@@ -44,10 +44,13 @@ INCUMBENT = "incumbent-v1"
 EVENT_BASE = "event-base-v1"
 CAPPED = "opportunity-capped-v1"
 POOLED = "pooled-share-v1"
+BOOSTED = "boosted-share-v1"
+BLEND = "blend-share-v1"
+SHARE_METHODS = (POOLED, BOOSTED, BLEND)
 WEEKLY = "weekly-choice-v1"
 EARNINGS = {"earnings-lag1": "lag1_share_bps", "earnings-rolling": "rolling_share_bps"}
-METHODS = (INCUMBENT, EVENT_BASE, *EARNINGS, CAPPED, POOLED, WEEKLY)
-SEASONAL = (INCUMBENT, *EARNINGS, POOLED)
+METHODS = (INCUMBENT, EVENT_BASE, *EARNINGS, CAPPED, *SHARE_METHODS, WEEKLY)
+SEASONAL = (INCUMBENT, *EARNINGS, *SHARE_METHODS)
 
 # incumbent-v1, frozen from the reference `pathways.compare` and `career_analysis.run`.
 SUBMODELS = ("shared_core", "shared_pathways", "interactions", "separate")
@@ -99,7 +102,7 @@ class ForecastBundle:
     `points_if_started`, `expected_points`, `reason`). `unavailable` maps `<table>.<column>` for
     every value column the method never fills, and `draws`, to why; a row's `reason` explains its
     other missing values. `selected` is incumbent-v1's season model, None for other methods.
-    `diagnostics` carries the pooled fit's evidence, and `weekly_choices` carries the weekly
+    `diagnostics` carries the share fits' evidence, and `weekly_choices` carries the weekly
     model's player-week probabilities when available."""
 
     method: str
@@ -139,7 +142,7 @@ def forecast(
 ) -> ForecastBundle:
     """Forecast the first season starting on or after `fit_before` (an ISO date) with `method`,
     fitted only on earlier seasons. `features` is `build_features(inputs, ...)`'s bundle; `seed`
-    is accepted for the common interface. `access` holds any frozen player/event statuses.
+    seeds the boosted fit. `access` holds any frozen player/event statuses.
     `season_estimator` can fix the archived incumbent's fit for reproduction."""
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}, got {method!r}")
@@ -149,7 +152,7 @@ def forecast(
     season = cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
     data = features.features.merge(features.labels[[*KEY, "share_bps"]], on=KEY, validate="1:1")
     data = data.loc[data["year"].le(season)].reset_index(drop=True)
-    if archived and method != POOLED:
+    if archived and method not in SHARE_METHODS:
         # The archive's estimators filled structural feature gaps, keeping label gaps masked.
         columns = _columns("interactions")
         data[columns] = data[columns].fillna(0)
@@ -183,20 +186,18 @@ def forecast(
             players.loc[known & players["player_id"].map(share).isna(), "reason"] = (
                 "insufficient complete seasons to fit the season model"
             )
-        elif method == POOLED:
-            from fantasygolf.pooled_share import fit_shares
-
-            share, diagnostics = fit_shares(
-                data, features, inputs, season, cutoff, scope.candidates
+            players["expected_points"] = players["player_id"].map(share) * budget / 1e4
+        elif method in SHARE_METHODS:
+            points, diagnostics = _share_points(
+                data, features, inputs, season, cutoff, players, budget, method=method, seed=seed
             )
-            gap = known & players["player_id"].map(share).isna()
-            players.loc[gap, "reason"] = diagnostics["unavailable"] or "no preseason evidence"
+            players["expected_points"] = points
         else:
             column = EARNINGS[method]
             share = current[column].mask(current["last_status"].eq("deceased"), 0.0)
             gap = players["player_id"].map(share).isna() & known
             players.loc[gap, "reason"] = f"no {column}"
-        players["expected_points"] = players["player_id"].map(share) * budget / 1e4
+            players["expected_points"] = players["player_id"].map(share) * budget / 1e4
         players["expected_starts"] = np.nan
         events[EVENT_VALUES] = np.nan
         unavailable = dict.fromkeys(
@@ -256,7 +257,7 @@ def forecast(
         "no benchmark draws joint outcomes: its event probabilities are marginal, "
         "and the capped benchmark only caps them per week"
     )
-    if method == POOLED:
+    if method in SHARE_METHODS:
         unavailable["draws"] = f"{method} forecasts only season expectations"
     return ForecastBundle(
         method=method,
@@ -268,6 +269,40 @@ def forecast(
         diagnostics=diagnostics,
         weekly_choices=choices,
     )
+
+
+def _share_points(data, features, inputs, season, cutoff, players, budget, *, method, seed):
+    from fantasygolf.pooled_share import fit_shares
+
+    components = (POOLED, BOOSTED) if method == BLEND else (method,)
+    shares, diagnostics = fit_shares(
+        data,
+        features,
+        inputs,
+        season,
+        cutoff,
+        players["player_id"],
+        components=components,
+        seed=seed,
+    )
+    fits = diagnostics.pop("components")
+    priced = pd.DataFrame(
+        {name: players["player_id"].map(share) * budget / 1e4 for name, share in shares.items()}
+    )
+    if method != BLEND:
+        gap = players["reason"].eq("") & players["player_id"].map(shares[method]).isna()
+        players.loc[gap, "reason"] = fits[method]["unavailable"] or "no preseason evidence"
+        return priced[method], {**diagnostics, **fits[method]}
+
+    priced = priced.where(np.isfinite(priced))
+    known = players["reason"].eq("")
+    for name in components:
+        gap = known & priced[name].isna()
+        reason = fits[name]["unavailable"] or "no supported preseason expectation"
+        players.loc[gap, "reason"] += f"{name} has {reason}. "
+    players["reason"] = players["reason"].str.rstrip()
+    diagnostics.update(components=fits, weights=dict.fromkeys(components, 0.5))
+    return priced.mean(axis=1, skipna=False), diagnostics
 
 
 # --- incumbent-v1 -------------------------------------------------------------------------------

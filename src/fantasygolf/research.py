@@ -49,6 +49,11 @@ PICKS = "picks.csv"
 DRAWS = "draws.csv"
 COVERAGE = "coverage.csv"
 POOLED_EVIDENCE = "pooled-evidence.json"
+SHARE_EVIDENCE = {
+    baseline_models.POOLED: POOLED_EVIDENCE,
+    baseline_models.BOOSTED: "boosted-evidence.json",
+    baseline_models.BLEND: "blend-evidence.json",
+}
 EVENT_FORECASTS = "event_forecasts.csv"
 WEEKLY_CHOICES = "weekly_choices.csv"
 DRAW_KEY = ("seed", *KEY)  # what picks and policies join draws on
@@ -70,14 +75,14 @@ PACKAGES = ("duckdb", "numpy", "pandas", "scikit-learn", "scipy")
 IDENTITY = ("inputs", "model", "rules")  # with the spec; `code` and `environment` are provenance
 MODEL_MODULES = (baseline_features, baseline_models)
 # Reviewed source revisions that preserve the pinned main's portable behavior.
-MAIN_BASELINE_MODELS = "cd7dd07727dbbacb23b5a47b2e8f2fbcfb5b188ee9c14f9db29b457498e47826"
+MAIN_BASELINE_MODELS = "a35c15541ffb4b2e595760adc7a5a36310662aecd9b3cbe67854c44879cf780b"
 PRE_WEEKLY_BASELINE_MODELS = "3937680cb0a91201eb10ade8baa0fc2e29c6cbdcd38a784b76b4d6842edb6e48"
-MAIN_DRAFT_RESEARCH = "1df32061ec259d1808a5734cf20a427c673812a36da6eced7ed8cb8ef60a83ac"
-REVIEWED_DRAFT_RESEARCH = "9d1024d70fc031c5ee2f320bb46ae6b089cb01443c37595a37641b5dd020e7a3"
+MAIN_DRAFT_RESEARCH = "80c88f129532c50a22203a9637596c338b52ed66a32e9bcd21c6d3dbe77fd558"
+REVIEWED_DRAFT_RESEARCH = "7d56f6f2ea8e346f304fce3fbd250aacbc1912dcb51e1dd28b97fb3dcc5a134b"
 PORTABLE_MODEL_SOURCES = {
     "0b1029bfec0dba45fa9a0d6f6c6ec669097d456e2e9faf0764ca56c69daad349":
         "41e474bb57151fe6ea93d53e712b11ead5b75de4419dff47a3a3d9c86c4c93ce",
-    "ffe13d6c59da2a270620deb8e917c03ef101816417981c5f61955e2cc9f1ab8c": MAIN_BASELINE_MODELS,
+    "e94b1df7c318efdaeeb598c5cabeb6447dbb7aad8e57d0da6297cca12f70f83e": MAIN_BASELINE_MODELS,
 }  # fmt: skip
 # The frozen reports `reproduce` compares with, and the reference method each ported method
 # reproduces; incumbent-v1 reproduces the season model the reference selected before the draft.
@@ -245,7 +250,6 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
     outcomes_by_season = {}
     audits = []
     cohorts = []
-    scored_pooled = False
     for spec in _specs(path):
         run_manifest, record, bundle = _run(spec, path.parent, Path(output_dir))
         season, evidence = record["season"], record["evidence"]
@@ -297,15 +301,15 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         ours = pd.read_csv(
             Path(output_dir) / record["run_id"] / FORECASTS, dtype={"player_id": str}
         )
-        if POOLED_EVIDENCE in run_manifest["outputs"]:
-            scored_pooled = True
-            evidence_file = Path(output_dir) / record["run_id"] / POOLED_EVIDENCE
+        diagnostics = SHARE_EVIDENCE.get(record["method"])
+        if diagnostics is not None and diagnostics in run_manifest["outputs"]:
+            evidence_file = Path(output_dir) / record["run_id"] / diagnostics
             membership = json.loads(evidence_file.read_text(encoding="utf-8"))["evaluation_cohorts"]
             labels = {key: record[key] for key in LABELS}
             cohorts.extend(
                 dict(cohort=cohort, player_id=player, season=season, **labels)
                 for cohort, players in membership.items()
-                for player in players
+                for player in players or [None]
             )
         forecasts.append(
             ours[["player_id", "expected_points"]].assign(
@@ -335,7 +339,7 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         protocol=PROTOCOL,
         cohorts=(
             pd.DataFrame(cohorts, columns=[*LABELS, "season", "player_id", "cohort"])
-            if scored_pooled
+            if cohorts
             else None
         ),
     )
@@ -499,7 +503,7 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE):
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
     modules = MODEL_MODULES
-    if spec["method"] == baseline_models.POOLED:
+    if spec["method"] in baseline_models.SHARE_METHODS:
         from fantasygolf import circuit_transfer, pooled_share, round_skill
 
         modules += (pooled_share, round_skill, circuit_transfer)
@@ -563,6 +567,7 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE):
     form = bundle.groups.dropna(subset=["player_id"])
     comparison = {
         "season": season,
+        "cutoff": spec["cutoff"],
         "events": sorted(scope["events"], key=lambda event: event["event_id"]),
         "groups": sorted(
             {(int(g), p) for g, p in zip(form["group"], form["player_id"], strict=True)}
@@ -570,10 +575,8 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE):
         "scoring": SCORING,
         "availability": AVAILABILITY,
     }
-    if target_season is not None:
-        comparison["cutoff"] = spec["cutoff"]
     if archived:
-        comparison.update(profile, cutoff=spec["cutoff"])
+        comparison.update(profile)
     if evidence is not None:
         comparison["access"] = access_rows.to_dict("records")
         comparison["dispositions"] = scope["dispositions"]
@@ -840,7 +843,7 @@ def _outputs(record: dict, bundle: InputBundle, access_rows) -> dict[str, bytes]
     players = result.players[["player_id", "expected_points", "expected_starts", "reason"]]
     files = {FORECASTS: _csv(players), PICKS: _csv(_picks(groups, players))}
     if result.diagnostics is not None:
-        files[POOLED_EVIDENCE] = _json(result.diagnostics).encode("utf-8")
+        files[SHARE_EVIDENCE[record["method"]]] = _json(result.diagnostics).encode("utf-8")
     if record["method"] not in baseline_models.SEASONAL:
         files[EVENT_FORECASTS] = _csv(result.events)
     if result.weekly_choices is not None:
