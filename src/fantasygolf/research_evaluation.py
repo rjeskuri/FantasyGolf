@@ -41,11 +41,19 @@ class EvaluationReport:
 
 
 def evaluate(
-    forecasts: pd.DataFrame, outcomes: pd.DataFrame, groups: pd.DataFrame, *, protocol: dict
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    groups: pd.DataFrame,
+    *,
+    protocol: dict,
+    paired: bool = False,
+    players: set[str] | None = None,
 ) -> EvaluationReport:
     """Score `forecasts` against `outcomes` and their picks among `groups` under `protocol`.
     ValueError on an unknown tie rule, kind or probability, a forecast targeting another tie
-    rule, or methods of one timing, evidence and season under different comparison keys."""
+    rule, or methods of one timing, evidence and season under different comparison keys.
+    For a registered fold, `paired` matches event targets across supporting methods.
+    `players` restricts its probability rows after matching and labeling them."""
     rule = protocol.get("top_k_ties")
     if rule not in TIES:
         raise ValueError(f"protocol top_k_ties must be one of {TIES}, got {rule!r}")
@@ -70,7 +78,9 @@ def evaluate(
     seasons = seasons[[*METHOD, "season", "player_id", "expected_points", "points_lo", "points_hi"]]
     seasons = seasons.merge(realized.rename(columns={"points": "realized"}), how="left")
     seasons = seasons.astype({"realized": float}).fillna({"realized": 0.0})
-    probabilities = _probabilities(f.loc[f["event_id"].notna()], outcomes, rule)
+    probabilities = _probabilities(f.loc[f["event_id"].notna()], outcomes, rule, paired=paired)
+    if players is not None:
+        probabilities = probabilities.loc[probabilities["player_id"].isin(players)]
     common_set, decisions = _decisions(seasons, groups)
     included = common_set.loc[common_set["included"], [*LABELS, "season", "player_id"]]
     paired = seasons.merge(included.drop_duplicates())  # payout errors on the common set only
@@ -87,7 +97,7 @@ def evaluate(
     )
 
 
-def _probabilities(events: pd.DataFrame, outcomes: pd.DataFrame, rule: str) -> pd.DataFrame:
+def _probabilities(events, outcomes, rule, *, paired=False) -> pd.DataFrame:
     """Every supported probability of an event with outcomes, with its realized label."""
     events = events[[*METHOD, "season", "event_id", "player_id", *TARGETS]]
     uniform = events["kind"].eq("uniform_rank")
@@ -112,6 +122,13 @@ def _probabilities(events: pd.DataFrame, outcomes: pd.DataFrame, rule: str) -> p
     frames = []
     for t in TARGETS:
         given = rows[t].notna()  # a missing value is unsupported, never a zero
+        if paired:
+            if not events[t].dropna().astype(float).between(0, 1).all():
+                raise ValueError("probabilities must lie in [0, 1]")
+            n = events.loc[events[t].notna(), "method"].nunique()
+            hit = rows.loc[given]
+            counts = hit.groupby([*LABELS, "season", "event_id", "player_id"])["method"]
+            given = counts.transform("nunique").eq(n).reindex(rows.index, fill_value=False)
         forecast, label = rows.loc[given, t].astype(float), labels[t][given].astype(float)
         frames.append(rows.loc[given, head].assign(target=t, forecast=forecast, label=label))
     probabilities = pd.concat(frames, ignore_index=True)

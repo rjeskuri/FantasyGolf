@@ -101,7 +101,7 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
     _configure_run(
         parser,
         "a run spec, a JSON list of them, or an analysis manifest (fixed_team_replay, "
-        "policy_replay; above)",
+        "policy_replay, model_comparison; docs/design.md)",
     )
     parser.add_argument(
         "--reference",
@@ -125,7 +125,7 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
 
 
 def _backtest(args: argparse.Namespace) -> int:
-    from fantasygolf import league_replay, policy_replay, research
+    from fantasygolf import league_replay, model_comparison, policy_replay, research
 
     paths = Paths.from_env()
     ledger = args.ledger or paths.reports / "reproduction"
@@ -135,6 +135,15 @@ def _backtest(args: argparse.Namespace) -> int:
         if analysis is not None:
             if args.reference is not None:
                 raise ValueError(f"--reference checks run specs, not the {analysis!r} analysis")
+            if analysis == model_comparison.ANALYSIS:
+                if not args.offline:
+                    raise ValueError("registered model comparison requires --offline")
+                report = args.report or paths.reports / "model-comparison"
+                if report.resolve().is_relative_to(args.output_dir.resolve()):
+                    raise ValueError("the report directory must be separate from the run registry")
+                model_comparison.compare_registered_runs(args.manifest, output_root=report)
+                print(f"compared registered models; report in {report}")
+                return 0
             replay = (
                 policy_replay.backtest_policies
                 if analysis == policy_replay.ANALYSIS

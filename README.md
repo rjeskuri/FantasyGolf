@@ -59,6 +59,11 @@ or `"real"` when the input root's `manual/entry_form.xlsx` is that season's actu
 
 ### Backtest
 
+`backtest --offline` also accepts a version 1 `model_comparison` manifest to score existing
+hashed forecasts against a separate outcome CSV. Use `--report` for a directory outside the
+registry. The report records the frozen trial in `trial.json` and the reserved-evidence decision
+in `adoption.json`. See the synthetic manifest and evidence rules in [Model comparison](docs/design.md#registered-model-comparison).
+
 `backtest` takes a list of specs, runs each one (registering or replaying it) and scores every
 run whose season has payouts in its input root, on that season's scope events:
 

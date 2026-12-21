@@ -1379,6 +1379,45 @@ to `--report` (default `reports/backtest`). The protocol is `inclusive_position`
 - Seasons and events without outcome rows are skipped rather than scored as zeros, and a
   candidate without an outcome row in a scored season realized 0.
 
+## Registered model comparison
+
+This synthetic manifest names fictional registrations. Paths resolve relative to the manifest.
+
+```json
+{
+  "analysis": "model_comparison", "version": 1, "trial_id": "fictional-trial",
+  "protocol": {"top_k_ties": "inclusive_position"}, "variants": ["baseline", "challenger"],
+  "cohorts": {"extreme_rookie": "rookies.csv"}, "outcomes": "outcomes.csv",
+  "inspected_seasons": [2030],
+  "comparison_sets": [{
+    "id": "fictional-fold", "season": 2031, "timing": "preseason", "evidence": "real",
+    "population": "archived", "validation": "reserved", "groups": "groups.csv",
+    "runs": {"baseline": "registry/fold-base", "challenger": "registry/fold-challenger"}
+  }],
+  "adoption": {"incumbent": "baseline", "challenger": "challenger", "timing": "preseason",
+    "evidence": "real", "population": "archived", "min_reserved_seasons": 1, "min_points_gain": 10}
+}
+```
+
+Run `fantasygolf backtest --manifest demo/comparison.json --output-dir demo/registry --report demo/report --offline`.
+Each registration supplies `manifest.json` and hashed outputs, including `forecasts.csv` for
+season forecasts and optional `event_forecasts.csv` for event forecasts. Use null for an
+unavailable run. Groups contain `group,player_id`. Cohorts contain `season,player_id`, with
+`all` implicit. Outcomes use the evaluation columns above plus ISO `outcome_date`.
+
+Dated outcomes mark completed events. Event targets match event/player keys across methods
+that forecast that target. Season points use the supplied KFGL-weighted event points and wait
+for every scoped event. Picks within each cohort use the common legal candidates in each
+group. `event_coverage.csv` lists pending events, and `common_set.csv` explains unavailable
+candidates. Season summaries and paired standard errors use complete group totals, one block
+per season. Timing, form evidence, population and validation define separate strata.
+
+Run once with a header-only ledger for reserved seasons. `trial.json` pins the definition and
+registered inputs. Later dated outcomes can be appended without fitting. The registration
+documents what the local ledger contained and relies on the declared inspection history.
+`adoption.json` records the criteria, complete paired inspected and reserved seasons, reserved
+points gain and eligibility. The incumbent remains the production default pending a decision.
+
 ## League intake (`fantasygolf.league_intake`)
 
 The league's own records (entry forms, roster states, dated swaps, playoff rosters, rules, prize
