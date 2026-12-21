@@ -96,11 +96,13 @@ from functools import cache
 from pathlib import Path
 
 import httpx
+from pandas.testing import assert_frame_equal
 
+from fantasygolf.circuit_transfer import fit_transfer
 from fantasygolf.fetch import PoliteClient, RawCache
 from fantasygolf.sources.cohorts import CoverageReport, collect_cohorts
 from fantasygolf.sources.pgatour.endpoints import ENDPOINTS, GRAPHQL_URL
-from fantasygolf.sources.snapshots import load_records
+from fantasygolf.sources.snapshots import capture, load_records
 
 FIXTURES = Path(__file__).parent / "fixtures" / "cohorts"
 MANIFEST = FIXTURES / "manifest.json"
@@ -111,6 +113,7 @@ REGIONAL = f"{SITE}/college/results/cr-2024"
 FINAL = f"{SITE}/college/results/cr-2024-b"
 FEEDER_ENTRIES = f"{SITE}/feeder/entries/2025"
 FEEDER_OPEN = f"{SITE}/feeder/results/fd-2025-a"
+IDENTITY = f"{SITE}/identity/links"
 EARNINGS = f"{SITE}/pga/earnings/2026"
 T1 = "2026-12-01T10:00:00+00:00"
 T2 = "2026-12-02T10:00:00+00:00"
@@ -620,6 +623,248 @@ def player_identifiers() -> set[str]:
     return found
 
 
+def transfer_rows(run: Run, decision_at: str = T1):
+    # Import at the point of use so the existing acquisition cases still run before #80.
+    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
+
+    return transfer_view(
+        load_rows(run.out / "members.json"),
+        load_rows(run.out / "rounds.json"),
+        decision_at=decision_at,
+        records=load_records(run.snapshots),
+    )
+
+
+def test_complete_cohort_exports_transfer_ready_rounds(tmp_path):
+    sources = json.loads(MANIFEST.read_text(encoding="utf-8"))["sources"]
+    supplement = f"{SITE}/amateur/entries/2024-supplement"
+    sources += [
+        {
+            "id": "amateur-supplement",
+            "kind": "entries",
+            "cohort": "amateur-2024",
+            "circuit": "amateur",
+            "url": supplement,
+        },
+        {"id": "unsupported-college-results", "kind": "golfstat_results", "url": UNSUPPORTED_URL},
+    ]
+    run = collect(
+        tmp_path,
+        sources=sources,
+        server=Recorded(
+            {IDENTITY: (200, body("bodies/transfer_identity_2025.json")), supplement: (404, {})}
+        ),
+    )
+
+    assert member_view(run.out) == {
+        **BASE_MEMBERS,
+        ("feeder-2025", "kft:3001"): ("linked", "pgatour:90001"),
+        ("feeder-2025", "kft:3002"): ("ambiguous", None),
+    }
+    coverage = json.loads((run.out / "coverage.json").read_text(encoding="utf-8"))
+    assert {
+        cohort: row["entry_sources_without_evidence"] for cohort, row in coverage["cohorts"].items()
+    } == {"college-2024": [], "amateur-2024": ["amateur-supplement"], "feeder-2025": []}
+    sources_by_id = {source["id"]: source for source in coverage["sources"]}
+    unsupported = sources_by_id["unsupported-college-results"]
+    assert unsupported["disposition"] == "unsupported"
+    assert unsupported["status"] is None and unsupported["hash"] is None
+    assert UNSUPPORTED_URL not in run.server.requested
+
+    rows = transfer_rows(run)
+    feeder = rows.loc[rows["resolved"] & rows["circuit"].eq("feeder")].sort_values("round")
+    assert list(feeder["round"]) == [1, 2, 3, 4]
+    assert list(feeder["score"]) == [68, 67, 70, 69]
+    dates = ["2025-06-27", "2025-06-28", "2025-06-29", "2025-06-30"]
+    assert list(feeder["round_date"].astype(str)) == dates
+    assert set(feeder["player_id"]) == {"pgatour:90001"}
+    assert set(feeder["cohort"]) == {"feeder-2025"}
+    assert set(feeder["event_id"]) == {"fd-2025-a"}
+    assert set(feeder["course"]) == {"Mesa Verde CC"}
+    assert set(feeder["state"]) == {"observed"}
+    feeder_evidence = {
+        sources_by_id[source]["evidence_hash"]
+        for source in ("feeder-entries-2025", "identity-links", "feeder-open-2025")
+    }
+    assert all(feeder_evidence <= set(hashes) for hashes in feeder["snapshot_hashes"])
+    model = fit_transfer(rows, fit_before="2025-07-01")
+    assert model.circuits["shared_players"].to_dict() == {"amateur": 0, "college": 1, "feeder": 1}
+
+
+def test_cohort_membership_survives_removed_future_earnings(tmp_path):
+    baseline = collect(tmp_path / "baseline")
+    assert dispositions(baseline.report)["pga-earnings-2026"] == "acquired"
+    sources = json.loads(MANIFEST.read_text(encoding="utf-8"))["sources"]
+    non_earner = ("college-2024", "ncaa:1002")  # 90002, explicitly zero on the money list
+    unmatched = ("college-2024", "ncaa:1005")  # roster only: no round, link or money-list row
+    without = collect(
+        tmp_path / "no-earnings", sources=[s for s in sources if s["id"] != "pga-earnings-2026"]
+    )
+    assert "pga-earnings-2026" not in dispositions(without.report)
+    restated = {
+        "season": 2026,
+        "players": [
+            {"pgatour_id": "pgatour:90002", "earnings": 2300000},
+            {"pgatour_id": "pgatour:90999", "earnings": 400000},
+        ],
+    }
+    changed = collect(tmp_path / "restated-earnings", server=Recorded({EARNINGS: (200, restated)}))
+    assert dispositions(changed.report)["pga-earnings-2026"] == "acquired"
+    for run in (baseline, without, changed):
+        members = member_view(run.out)
+        assert members == BASE_MEMBERS
+        assert members[non_earner] == ("linked", "pgatour:90002")
+        assert members[unmatched] == ("unlinked", None)
+        assert run.report.cohorts["college-2024"]["members"] == 5
+    for run in (without, changed):
+        # The full views include dates, link states, scores and recorded round provenance.
+        for name in ("members.json", "rounds.json"):
+            assert load_rows(run.out / name) == load_rows(baseline.out / name)
+        assert run.report.cohorts == baseline.report.cohorts
+    expected = transfer_rows(baseline)
+    for run in (without, changed):
+        assert_frame_equal(transfer_rows(run), expected)
+
+
+def test_historical_cohort_view_requires_available_evidence(tmp_path):
+    urls = {CLASS, REGIONAL, FEEDER_ENTRIES, FEEDER_OPEN, IDENTITY}
+    sources = [
+        source
+        for source in json.loads(MANIFEST.read_text(encoding="utf-8"))["sources"]
+        if source["url"] in urls
+    ]
+    links = (200, body("bodies/transfer_identity_2025.json"))
+    # Every listed date is in 2025 or earlier. Vary which evidence was still missing at T2.
+    for late_url, early_circuits, fitted_circuits in (
+        (CLASS, {"feeder"}, {"feeder"}),
+        (IDENTITY, {"college", "feeder"}, set()),
+        (FEEDER_OPEN, {"college"}, {"college"}),
+    ):
+        root = tmp_path / late_url.split("/")[-1]
+        collect(root, sources=sources, server=Recorded({IDENTITY: links, late_url: (404, {})}))
+        run = collect(root, sources=sources, server=Recorded({IDENTITY: links}), retrieved_at=T3)
+
+        early = transfer_rows(run, T2)
+        assert set(early["circuit"]) == early_circuits, late_url
+        if late_url == IDENTITY:
+            assert early["player_id"].isna().all()
+            assert not early["resolved"].any()
+        early_fit = fit_transfer(early, fit_before="2026-12-02")
+        assert set(early_fit.circuits.index) == fitted_circuits, late_url
+        assert early_fit.circuits["shared_players"].sum() == 0, late_url
+
+        # The same stored evidence supports the later decision precisely at retrieval.
+        # Express that instant with a different offset to exercise timestamp comparison.
+        later = transfer_rows(run, "2026-12-03T19:00:00+09:00")
+        assert set(later["circuit"]) == {"college", "feeder"}, late_url
+        later_fit = fit_transfer(later, fit_before="2026-12-03")
+        assert later_fit.circuits["shared_players"].to_dict() == {"college": 1, "feeder": 1}
+
+        if late_url == FEEDER_OPEN:
+            # A source's claim of early publication is insufficient until independently verified.
+            acquired = next(
+                r
+                for r in load_records(run.snapshots)
+                if r["source_url"] == FEEDER_OPEN and r["state"] == "observed"
+            )
+            archive = {
+                key: value
+                for key, value in acquired.items()
+                if key not in {"hash", "request_sha256", "response_sha256"}
+            }
+            archive["published_at"] = T1
+            capture(run.snapshots, archive)
+            assert set(transfer_rows(run, T2)["circuit"]) == {"college"}
+            verified = capture(run.snapshots, {**archive, "publication_verified": True})
+            rebuilt = transfer_rows(run, T2)
+            feeder = rebuilt.loc[rebuilt["circuit"].eq("feeder")]
+            assert len(feeder) == 6
+            assert all(verified in hashes for hashes in feeder["snapshot_hashes"])
+            rebuilt_fit = fit_transfer(rebuilt, fit_before="2026-12-02")
+            assert rebuilt_fit.circuits["shared_players"].to_dict() == {"college": 1, "feeder": 1}
+
+    # Capturing an outcome or link early does not make its future date eligible.
+    captured = collect(
+        tmp_path / "dated-facts",
+        sources=sources,
+        server=Recorded({IDENTITY: links}),
+        retrieved_at="2025-06-29T18:00:00+00:00",
+    )
+    for cutoff, linked, feeder_rounds in (
+        ("2025-06-29T23:59:59+00:00", False, {1, 2, 3}),
+        ("2025-06-30T23:59:59+00:00", True, {1, 2, 3, 4}),
+    ):
+        rows = transfer_rows(captured, cutoff)
+        assert ("pgatour:90002" in set(rows["player_id"].dropna())) == linked
+        assert set(rows.loc[rows["event_id"].eq("fd-2025-a"), "round"]) == feeder_rounds
+
+
+def test_unavailable_rounds_and_ambiguous_links_stay_out_of_fit(tmp_path):
+    roster = recorded_body(FEEDER_ENTRIES)
+    roster["players"].append({"id": "pgatour:90100", "name": "Jules Rennick"})
+    results = recorded_body(FEEDER_OPEN)
+    results["event"].pop("course")
+    results["players"][0]["rounds"][3]["score"] = "WD"
+    results["players"].append(
+        {"id": "pgatour:90100", "rounds": [{"round": 1, "date": "2025-06-27", "score": 73}]}
+    )
+    links = body("bodies/transfer_identity_2025.json")
+    responses = {FEEDER_ENTRIES: (200, roster), FEEDER_OPEN: (200, results), IDENTITY: (200, links)}
+    first = collect(tmp_path, server=Recorded(responses))
+
+    members = member_view(first.out)
+    assert members[("college-2024", "ncaa:1003")] == ("ambiguous", None)  # candidate only
+    assert members[("feeder-2025", "kft:3002")] == ("ambiguous", None)  # conflicting confirmations
+    assert members[("feeder-2025", "pgatour:90100")] == ("linked", "pgatour:90100")  # source ID
+    assert cohort_rounds(first.report, "feeder-2025") == (3, 3, 6, 1)
+
+    # One member gains a confirmation while another loses one. The gain is one even though
+    # the total number linked in this cohort has not changed.
+    revised = {
+        "links": [link for link in links["links"] if link["source_player_id"] != "ncaa:1002"]
+    }
+    revised["links"].append(
+        {
+            "source_player_id": "ncaa:1003",
+            "pgatour_id": "pgatour:90001",
+            "status": "confirmed",
+            "known_on": "2025-06-01",
+        }
+    )
+    followup = {**responses, IDENTITY: (200, revised)}
+    second = collect(tmp_path, retrieved_at=T2, server=Recorded(followup))
+    coverage = json.loads((second.out / "coverage.json").read_text(encoding="utf-8"))["cohorts"]
+    assert coverage["college-2024"]["linked"] == first.report.cohorts["college-2024"]["linked"] == 2
+    assert {cohort: row.get("new_links") for cohort, row in coverage.items()} == {
+        "amateur-2024": 0,
+        "college-2024": 1,
+        "feeder-2025": 0,
+    }
+    repeated = collect(tmp_path, retrieved_at=T3, server=Recorded(followup))
+    assert repeated.report.cohorts["college-2024"]["new_links"] == 0
+
+    # The first decision is reproducible after the confirmations change.
+    rows = transfer_rows(repeated, T1)
+    unresolved_scores = rows.loc[~rows["resolved"] & rows["state"].eq("observed")]
+    assert unresolved_scores["player_id"].isna().all()
+    assert set(zip(unresolved_scores["event_id"], unresolved_scores["score"], strict=True)) == {
+        ("cr-2024", 69),
+        ("cr-2024", 72),
+        ("cr-2024", 73),
+        ("am-2024", 79),
+        ("fd-2025-a", 74),
+        ("fd-2025-a", 75),
+    }
+    missing = rows.loc[rows["state"].eq("unavailable")]
+    assert len(missing) == 5 and missing["score"].isna().all()
+    direct = rows.loc[rows["player_id"].eq("pgatour:90100")]
+    assert len(direct) == 1 and direct["resolved"].all() and direct["course"].isna().all()
+    model = fit_transfer(rows, fit_before="2025-07-01")
+    expected_fit = fit_transfer(rows.loc[rows["score"].notna()], fit_before="2025-07-01")
+    assert model.circuits["shared_players"].to_dict() == {"amateur": 0, "college": 1, "feeder": 1}
+    assert_frame_equal(model.circuits, expected_fit.circuits)
+
+
 def test_cohort_is_selected_before_future_earnings(tmp_path):
     baseline = collect(tmp_path / "baseline")
 
@@ -903,6 +1148,30 @@ def test_outputs_carry_only_minimal_identity_fields(tmp_path):
     record = {r["hash"]: r for r in load_records(again.snapshots)}[hashes["college-class-2024"]]
     assert record["response"] is None
     assert record["value"]["raw_sha256"] == served_sha256(exposed)
+
+    # A remote error can echo private text, and a listed non-score can carry a scorer's note.
+    # Neither text is needed to retain the corresponding unavailable source or round.
+    echoed = "contact avery.quill@example.test (born 2005-02-11)"
+    note = "WD; scorer's internal note: Cedar Falls Synthetic"
+    results = recorded_body(REGIONAL)
+    results["players"][0]["rounds"][0]["score"] = note
+    third = collect(
+        base,
+        retrieved_at=T3,
+        server=Recorded(
+            {CLASS: (200, {"errors": [{"message": echoed}]}), REGIONAL: (200, results)}
+        ),
+    )
+    assert dispositions(third.report)["college-class-2024"] == "unavailable"
+    assert member_view(third.out) == BASE_MEMBERS
+    assert cohort_rounds(third.report, "college-2024") == (5, 3, 7, 4)
+    files = output_files(third.out) | output_files(third.snapshots)
+    assert leaks(files) == {}
+    assert all(
+        echoed.encode() not in value and note.encode() not in value for value in files.values()
+    )
+    transfer = transfer_rows(third, T3).to_json()
+    assert leaks({"transfer view": transfer.encode()}) == {}
 
 
 def test_default_client_keeps_no_full_bodies(tmp_path, monkeypatch):
