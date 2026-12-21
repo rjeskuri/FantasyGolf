@@ -18,6 +18,8 @@ import numpy as np
 import pandas as pd
 
 from fantasygolf.research_inputs import (
+    BACKFILL_SOURCE,
+    RECONCILED,
     UNPOINTED,
     InputBundle,
     _additional_event_exemption,
@@ -38,10 +40,9 @@ DESIGNATED_2023 = {"003", "007", "009", "012", "016", "023", "034", "470", "480"
 HISTORICAL_SERIES = {"R2021535": "026", "R2021536": "014", "R2021534": "522"}
 PLAYOFF = "027"  # the season's first event of this series ends its counted events
 MAJOR_WEIGHT, SIGNATURE_WEIGHT = 0.75, 0.6
-RECONCILED = (0.97, 1.03)  # paid total over purse
 UNAUDITED_SEASON = 2026  # the reference counted this season's boards without the purse check
 VERIFIED_SOURCE = "reviewed board"  # reconciled to the cent against its edition on loading
-BOARD_SOURCES = {"archive", "results", VERIFIED_SOURCE}
+BOARD_SOURCES = {"archive", "results", VERIFIED_SOURCE, BACKFILL_SOURCE}
 CANCELED = {"CANCELED", "CANCELLED"}
 MISSED_CUT = {"CUT", "MC", "MISSED CUT"}
 
@@ -162,27 +163,56 @@ class FeatureBundle:
     labels: pd.DataFrame
     evidence: pd.DataFrame
     mode: str = INCUMBENT
+    decision_at: pd.Timestamp | None = None  # explicit target only
 
 
 def build_features(
-    bundle: InputBundle, *, decision_at: str, mode: str = INCUMBENT
+    bundle: InputBundle,
+    *,
+    decision_at: str,
+    mode: str = INCUMBENT,
+    target_season: int | None = None,
 ) -> FeatureBundle:
-    """The preseason rows of every season up to the first one after `decision_at` (an ISO date),
-    each built from what was known by min(1 January of its season, `decision_at`)."""
+    """Preseason rows through `target_season`, or the year after a legacy ISO decision date.
+
+    With an explicit target, its dated evidence is read through the offset-aware `decision_at`.
+    Earlier folds retain their January 1 limit. Annual features read only earlier seasons.
+    """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    decided = pd.Timestamp(date.fromisoformat(decision_at))
-    inputs = _Inputs.from_bundle(bundle, mode, decided)
-    last = decided.year + 1
+    cutoff = _decision_cutoff(decision_at, target_season)
+    inputs = _Inputs.from_bundle(bundle, mode, cutoff)
+    decided = cutoff.tz_localize(None)
+    last = decided.year + 1 if target_season is None else target_season
     first = last if inputs.first is None else min(inputs.first, last)
-    frames = [_season(inputs, year, decided) for year in range(first, last + 1)]
+    frames = [
+        _season(inputs, year, decided, decision=year == last, explicit=year == target_season)
+        for year in range(first, last + 1)
+    ]
     base = pd.concat([f for f in frames if len(f)] or frames[-1:], ignore_index=True)
     observed = _design(base, impute=False)
     features = _design(base, impute=True) if mode == INCUMBENT else observed
     evidence = pd.concat([base[KEY], observed[FEATURES].notna()], axis=1)
     return FeatureBundle(
-        features=features, labels=base[[*KEY, *LABELS]], evidence=evidence, mode=mode
+        features=features,
+        labels=base[[*KEY, *LABELS]],
+        evidence=evidence,
+        mode=mode,
+        decision_at=cutoff if target_season is not None else None,
     )
+
+
+def _decision_cutoff(text: str, target_season: int | None) -> pd.Timestamp:
+    if not isinstance(text, str):
+        raise ValueError("cutoff must be an ISO date or timestamp")
+    if target_season is None:
+        return pd.Timestamp(date.fromisoformat(text))
+    if type(target_season) is not int or not 1 <= target_season <= 9999:
+        raise ValueError("target_season must be an integer calendar year")
+    cutoff = pd.to_datetime(text, format="ISO8601")
+    if cutoff.tzinfo is None:
+        raise ValueError("cutoff with target_season must be an ISO timestamp with a UTC offset")
+    return cutoff
 
 
 def _event_rules(schedules: pd.DataFrame) -> pd.DataFrame:
@@ -204,7 +234,11 @@ def _event_rules(schedules: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFrame:
+def _counted_events(
+    schedules: pd.DataFrame,
+    payouts: pd.DataFrame,
+    verified_archive_editions: frozenset[str] = frozenset(),
+) -> pd.DataFrame:
     """The events incumbent-v1 counts, with `year`, `event_id`, `series`, `weight` and
     `weighted_purse`: completed, before the season's first playoff event, and reconciled."""
     s = _event_rules(schedules)
@@ -217,7 +251,9 @@ def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFr
         unpaid=payouts["money"].isna(),
         duplicate=payouts["player_id"].notna()
         & payouts.duplicated(["event_id", "player_id"], keep=False),
-        verified=payouts["source"].eq(VERIFIED_SOURCE),
+        verified=payouts["source"].isin([VERIFIED_SOURCE, BACKFILL_SOURCE])
+        | (payouts["source"].eq("archive") & payouts["event_id"].isin(verified_archive_editions)),
+        backfill=payouts["source"].eq(BACKFILL_SOURCE),
     )
     audit = paid.groupby("event_id").agg(
         paid=("money", "sum"),
@@ -225,11 +261,12 @@ def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFr
         unpaid=("unpaid", "sum"),
         duplicate=("duplicate", "sum"),
         verified=("verified", "all"),
+        backfill=("backfill", "any"),
     )
     s = s.join(audit, on="event_id")
     reconciled = (
         s["verified"].eq(True)
-        | s["year"].eq(UNAUDITED_SEASON)
+        | (s["year"].eq(UNAUDITED_SEASON) & s["backfill"].eq(False))
         | (s["paid"] / s["purse"]).between(*RECONCILED)
     )
     clean = s[["unmapped", "unpaid", "duplicate"]].eq(0).all(axis=1)
@@ -273,6 +310,7 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
         dict(tuple(table.loc[table["event_id"].isin(s.index)].groupby("event_id")))
         for table in (bundle.labels["payouts"], bundle.labels["fields"])
     )
+    verified_archive_editions = bundle.verified_archive_editions
     rows = []
     for e in s.itertuples():
         event = e.Index
@@ -288,7 +326,11 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
         elif pd.isna(e.status) or e.status != "COMPLETED":
             reason = "event unfinished"
         board_reason, source, paid, basis, reconciled, field_complete = _audit_board(
-            payouts.get(event), fields.get(event), season, e.purse
+            payouts.get(event),
+            fields.get(event),
+            season,
+            e.purse,
+            event in verified_archive_editions,
         )
         payout_complete = not (reason or board_reason)
         field_complete = payout_complete and field_complete
@@ -340,7 +382,7 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
     )
 
 
-def _audit_board(board, field, season, purse):
+def _audit_board(board, field, season, purse, verified_archive):
     if board is None:
         return "missing payout board", None, np.nan, None, False, False
     sources = sorted(set(board["source"].dropna().astype(str)))
@@ -349,10 +391,15 @@ def _audit_board(board, field, season, purse):
     paid = money.sum(min_count=1)
     purse = pd.to_numeric(purse, errors="coerce")
     has_purse = bool(np.isfinite(purse) and purse > 0)
-    # The loader applies this source only after validating the edition's official paid total.
-    reviewed = source == VERIFIED_SOURCE and board["source"].notna().all()
-    basis = "reviewed total" if reviewed else "purse" if has_purse else None
-    reconciled = reviewed or (
+    basis = "purse" if has_purse else None
+    if board["source"].notna().all():
+        if source == VERIFIED_SOURCE:
+            basis = "reviewed total"
+        elif source == BACKFILL_SOURCE:
+            basis = "backfill audit"
+        elif source == "archive" and verified_archive:
+            basis = "verified total"
+    reconciled = basis in {"reviewed total", "backfill audit", "verified total"} or (
         has_purse and pd.notna(paid) and RECONCILED[0] <= paid / purse <= RECONCILED[1]
     )
     known = board["player_id"].fillna("").astype(str).str.strip().ne("")
@@ -390,10 +437,9 @@ def _audit_board(board, field, season, purse):
 
 def _historical_coverage(bundle: InputBundle, cutoff: pd.Timestamp) -> pd.DataFrame:
     years = set(bundle.features["schedules"]["year"].dropna()) | {cutoff.year}
-    coverage = pd.concat(
-        [event_coverage(bundle, season=int(y)) for y in sorted(years) if y <= cutoff.year],
-        ignore_index=True,
-    )
+    reports = [event_coverage(bundle, season=int(y)) for y in sorted(years) if y <= cutoff.year]
+    nonempty = [report for report in reports if not report.empty]
+    coverage = pd.concat(nonempty or reports[:1], ignore_index=True)
     return coverage.assign(eligible=coverage["eligible"] & coverage["end_date"].le(cutoff))
 
 
@@ -414,11 +460,15 @@ def _annual_outcomes(payouts: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
         unweighted_money=("kfgl", "sum"),
     )
     budget = totals["year"].map(events.groupby("year")["weighted_purse"].sum())
-    return totals.assign(
+    annual = totals.assign(
         exposure=totals["started_purse"] / budget,
         share_bps=1e4 * totals["points"] / budget,
         conditional_bps=1e4 * totals["points"] / totals["started_purse"],
     )
+    # Empty sources can aggregate to object columns. Their lags still need numeric NaNs.
+    if annual.empty:
+        annual = annual.astype({name: float for name in annual.columns if name not in KEY})
+    return annual
 
 
 @dataclass(frozen=True)
@@ -437,12 +487,24 @@ class _Inputs:
 
     @classmethod
     def from_bundle(cls, bundle: InputBundle, mode: str, cutoff: pd.Timestamp) -> _Inputs:
+        zone = cutoff.tzinfo or "UTC"
+
         def known(table: pd.DataFrame) -> pd.DataFrame:
             return table.loc[table["player_id"].notna()]
 
+        def dated(table: str, *columns: str) -> pd.DataFrame:
+            def local(value):
+                stamp = pd.Timestamp(value)
+                if stamp.tzinfo is not None:
+                    return stamp.tz_convert(zone).tz_localize(None)
+                return stamp
+
+            rows = known(bundle.features[table])
+            return rows.assign(**{col: pd.to_datetime(rows[col].map(local)) for col in columns})
+
         features, payouts = bundle.features, bundle.labels["payouts"]
         if mode == COMPLETE:
-            coverage = _historical_coverage(bundle, cutoff)
+            coverage = _historical_coverage(bundle, cutoff.tz_localize(None))
             events = coverage.loc[coverage["eligible"]]
             events = events.assign(weighted_purse=events["purse"] * events["weight"])
             years = coverage.groupby("year")[["eligible", "field_complete"]].all()
@@ -453,12 +515,16 @@ class _Inputs:
                 pos=payouts["pos"].str.strip().str.upper(),
             )
         else:
-            events = _counted_events(features["schedules"], payouts)
+            events = _counted_events(
+                features["schedules"], payouts, bundle.verified_archive_editions
+            )
             covered = fields_covered = frozenset(events["year"])
         skill = known(features["skill"]).astype({"year": int})
+        if skill.empty:
+            skill = skill.astype(dict.fromkeys([*COMPONENTS, "rounds"], float))
         players = known(features["players"]).drop_duplicates("player_id")
-        graduates = known(features["graduates"])
-        results = known(features["developmental"])
+        graduates = dated("graduates", "known_on")
+        results = dated("developmental", "known_on")
         # A scored finisher without a numeric place (a missed cut) is at the bottom.
         percentile = 1 - (results["finish"] - 1) / (results["field"] - 1)
         seasons = (features["schedules"]["year"], payouts["year"], skill["year"])
@@ -470,7 +536,7 @@ class _Inputs:
             complete=mode == COMPLETE,
             skill=skill,
             births=pd.to_datetime(players.set_index("player_id")["birth_date"]),
-            status=known(features["status"]),
+            status=dated("status", "known_on", "effective_on"),
             graduates=graduates,
             developmental=results.assign(
                 percentile=percentile.where(results["finish"].notna(), 0.0)
@@ -480,12 +546,14 @@ class _Inputs:
         )
 
 
-def _season(inputs: _Inputs, year: int, decided: pd.Timestamp) -> pd.DataFrame:
+def _season(
+    inputs: _Inputs, year: int, decided: pd.Timestamp, *, decision: bool, explicit: bool
+) -> pd.DataFrame:
     """Season `year`'s cohort with its unfilled features (lags of a season with counted events
     hold documented zeros), the third lag's share and the season's labels."""
     start = pd.Timestamp(year, 1, 1)
-    known_by = min(start, decided)
-    decision = year == decided.year + 1
+    known_by = decided if explicit else min(start, decided)
+    effective_by = decided if explicit else start
     annual, skill = inputs.annual, inputs.skill
     past = annual.loc[annual["year"].between(year - 3, year - 1)]
     sg = skill.loc[skill["year"].between(year - 3, year - 1)]
@@ -531,7 +599,7 @@ def _season(inputs: _Inputs, year: int, decided: pd.Timestamp) -> pd.DataFrame:
     d["age_missing"] = d["age"].isna().astype(int)
     status = inputs.status
     dated = (
-        status.loc[status["known_on"].le(known_by) & status["effective_on"].le(start)]
+        status.loc[status["known_on"].le(known_by) & status["effective_on"].le(effective_by)]
         .sort_values(["effective_on", "known_on"], kind="stable")
         .drop_duplicates("player_id", keep="last")
         .set_index("player_id")
@@ -576,7 +644,7 @@ def _feeder(results: pd.DataFrame, year: int, known_by: pd.Timestamp) -> pd.Data
     f["kft_top10"] = f["kft_top10s"] / (f["kft_starts"] + 3)
     f["kft_finish"] = by["percentile"].mean()
     two_back = history["known_on"].between(
-        pd.Timestamp(year - 2, 1, 1), pd.Timestamp(year - 2, 12, 31)
+        pd.Timestamp(year - 2, 1, 1), pd.Timestamp(year - 1, 1, 1), inclusive="left"
     )
     older = history.loc[history["route"].eq("kft") & two_back].groupby("player_id")
     previous = older["relative_strokes"].sum() / (older["rounds"].sum() + 20)

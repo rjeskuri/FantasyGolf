@@ -78,9 +78,11 @@ import csv
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
+from collections import Counter
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -296,6 +298,16 @@ DEVELOPMENTAL = {
     "H2025002": ("Synthetic Coast Open", "Mar 13 - 16", "2025-03-16", 7101),
 }
 
+# A failed archive audit and an audited archive with a paid namesake still unresolved.
+FAILED_BACKFILL = "R2016020"
+AMBIGUOUS_BACKFILL = "R2025020"
+BACKFILL_EDITIONS = "manual/payout_backfill_editions.csv"
+FAILED_ROWS = [
+    (LIOR, "Lior Okonkwo", "1", 3_950_000.11),
+    (BRYN, "Bryn Castellan", "2", 2_950_000.12),
+    (OLAFUR, "Olafur Brekke", "CUT", 0),
+]
+
 
 # ---------------------------------------------------------------- builders
 
@@ -457,6 +469,14 @@ def board(event_id: str, first_id: int) -> dict:
     return {"id": event_id, "players": players, "checked_leaderboard": True}
 
 
+def write_overrides(root: Path, rows) -> None:
+    write_csv(
+        root / "manual" / "identity_overrides.csv",
+        ["name", "player_id", "effective_from", "effective_to", "evidence_url"],
+        [(*row, f"{URL}/players/{numeric_id(row[1])}") for row in rows],
+    )
+
+
 def build_root(root: Path, *, omit=(), drop=(), empty=()) -> Path:
     """The complete synthetic input root, less the files in `omit` and the tables in `drop`."""
     root.mkdir(parents=True)
@@ -496,11 +516,7 @@ def build_root(root: Path, *, omit=(), drop=(), empty=()) -> Path:
         ["year", "event_id", "event_name", "player_id", "name", "pos", "money", "source_url"],
         [(*row[:6], f"{row[6]:.2f}", f"{URL}/R2016030") for row in BOARD],
     )
-    write_csv(
-        manual / "identity_overrides.csv",
-        ["name", "player_id", "effective_from", "effective_to", "evidence_url"],
-        [(*row, f"{URL}/players/{numeric_id(row[1])}") for row in OVERRIDES],
-    )
+    write_overrides(root, OVERRIDES)
     write_workbook(manual / "entry_form.xlsx")
     for rel, entries in SCHEDULES.items():
         data = [schedule_entry(*entry) for entry in entries]
@@ -523,6 +539,87 @@ def build_root(root: Path, *, omit=(), drop=(), empty=()) -> Path:
     for rel in omit:
         (root / rel).unlink()
     return root
+
+
+def backfill_rows(rows):
+    return [dict(zip(("player_id", "name", "pos", "money"), row, strict=True)) for row in rows]
+
+
+def write_backfill(root, event_id, rows, *, starters, display):
+    rel = f"raw/payout-backfill/{event_id}.json"
+    write_json(
+        root / rel,
+        envelope(
+            f"{URL}/past-results/{event_id}",
+            {"id": event_id, "version": 2, "status": "verified", "rows": backfill_rows(rows)},
+        ),
+    )
+    write_json(
+        root / f"raw/entry-archive/{event_id}.json",
+        envelope(
+            f"{URL}/field/{event_id}",
+            {
+                "id": event_id,
+                "last_updated": 1793000000,
+                "listed": [*starters, numeric_id(KAI_OLD)],
+                "alternates": [numeric_id(JON_OLD)],
+                "started": starters,
+            },
+        ),
+    )
+    write_json(
+        root / f"raw/payout-investigation/{event_id}.json",
+        envelope(
+            f"{URL}/leaderboard/{event_id}",
+            {
+                "tournament": {
+                    "seasonYear": event_id[1:5],
+                    "displayDate": display,
+                    "formatType": "STROKE_PLAY",
+                    "tournamentStatus": "COMPLETED",
+                    "roundStatus": "OFFICIAL",
+                },
+                "leaderboard": {
+                    "tournamentId": event_id,
+                    "formatType": "STROKE_PLAY",
+                    "tournamentStatus": "COMPLETED",
+                },
+            },
+        ),
+    )
+    return rel
+
+
+def write_failed_backfill(root):
+    return write_backfill(
+        root,
+        FAILED_BACKFILL,
+        FAILED_ROWS,
+        starters=["90023", "90021", "90022"],
+        display="Apr 14 - 17",
+    )
+
+
+def write_paid_total(root, event_id, *, start, end, total, winner):
+    # An independent edition record, separate from both the advertised purse and the repair.
+    write_csv(
+        root / BACKFILL_EDITIONS,
+        "event_id,year,start_date,end_date,official_total,winner_ids,source_url,retrieved_at".split(
+            ","
+        ),
+        [
+            (
+                event_id,
+                event_id[1:5],
+                start,
+                end,
+                total,
+                winner,
+                f"{URL}/edition-audit/{event_id}",
+                "2026-11-15T18:00:00+00:00",
+            )
+        ],
+    )
 
 
 def write_workbook(
@@ -1157,6 +1254,298 @@ def test_labels_hold_audited_payouts_apart_from_features(tmp_path):
     }
 
 
+def assert_payout_board(bundle, event_id, expected, *, source):
+    payouts = [r for r in label(bundle, "payouts") if r["event_id"] == event_id]
+    assert Counter((r["player_id"], r["name"], r["pos"], r["money"]) for r in payouts) == Counter(
+        expected
+    ), event_id
+    assert {r["source"] for r in payouts} == {source}
+    assert {int(r["year"]) for r in payouts} == {int(event_id[1:5])}
+    fields = [r for r in label(bundle, "fields") if r["event_id"] == event_id]
+    assert Counter((r["player_id"], r["pos"]) for r in fields) == Counter(
+        (pid, pos) for pid, _, pos, _ in expected
+    ), event_id
+
+
+def assert_backfill_disposition(bundle, event_id, status, reason):
+    rel = f"raw/payout-backfill/{event_id}.json"
+    rows = covered(bundle, "payout_backfill", rel)
+    assert len(rows) == 1
+    assert rows[0]["status"] == status, rows[0]
+    detail = rows[0]["detail"]
+    assert isinstance(detail, str) and re.search(reason, detail, re.I), detail
+    return detail
+
+
+@pytest.mark.parametrize("event_id", [FAILED_BACKFILL, AMBIGUOUS_BACKFILL])
+def test_verified_backfill_repairs_failed_and_ambiguous_editions(tmp_path, event_id):
+    root = build_root(tmp_path / "data")
+    if event_id == FAILED_BACKFILL:
+        expected, basis = FAILED_ROWS, r"documented|cent"
+        write_failed_backfill(root)
+        write_paid_total(
+            root,
+            event_id,
+            start="2016-04-14",
+            end="2016-04-17",
+            total="6900000.23",
+            winner=LIOR,
+        )
+    else:
+        basis = r"purse"
+        expected = [
+            (BRYN, "Bryn Castellan", "1", 4_000_000.19),
+            (KAI_NEW, "Kai Moreno", "T2", 1_675_000.03),
+            (JON_NEW, "Jon Avery", "T2", 1_675_000.02),
+        ]
+        write_backfill(
+            root, event_id, expected, starters=["90021", "90012", "90002"], display="Apr 10 - 13"
+        )
+
+    bundle = load_inputs(root)
+
+    assert_payout_board(bundle, event_id, expected, source="verified backfill")
+    detail = assert_backfill_disposition(bundle, event_id, "accepted", basis)
+    assert f"{URL}/past-results/{event_id}" in detail
+    assert DOWNLOADED in detail
+
+
+def test_verified_backfill_accepts_zero_paid_winner(tmp_path):
+    root = build_root(tmp_path / "data")
+    event_id = "R2026010"
+    rows = [
+        (JON_NEW, "Jon Avery", "1", 0),
+        (BRYN, "Bryn Castellan", "2", 6_000_000.14),
+        (KAI_NEW, "Kai Moreno", "3", 2_480_000.25),
+        (OLAFUR, "Olafur Brekke", "W/D", 0),
+    ]
+    write_backfill(
+        root,
+        event_id,
+        rows,
+        starters=["90002", "90021", "90012", "90022"],
+        display="Mar 5 - 8",
+    )
+    # The paid total exceeds 103% of the advertised $8m purse.
+    write_paid_total(
+        root,
+        event_id,
+        start="2026-03-05",
+        end="2026-03-08",
+        total="8480000.39",
+        winner=JON_NEW,
+    )
+
+    bundle = load_inputs(root)
+
+    assert_payout_board(bundle, event_id, rows, source="verified backfill")
+    assert_backfill_disposition(bundle, event_id, "accepted", r"documented|cent")
+
+
+def test_backfill_precedence_and_failed_archive_guard(tmp_path):
+    root = build_root(tmp_path / "data")
+    reviewed_id, sound_id = "R2016030", "R2015010"
+    competing_review = [(LIOR, "Lior Okonkwo", "1", 7_000_000), (BRYN, "Bryn Castellan", "CUT", 0)]
+    write_backfill(
+        root,
+        reviewed_id,
+        competing_review,
+        starters=["90023", "90021"],
+        display="May 5 - 8",
+    )
+    write_csv(
+        root / "manual/historical_field_corrections.csv",
+        "event_id,archive_name,archive_finish,player_id,tour_name,finish,source".split(","),
+        [(sound_id, "Jon Avery", "T2", JON_OLD, "Jon Avery", "2", f"{URL}/{sound_id}")],
+    )
+    sound_rows = [
+        (BRYN, "Bryn Castellan", "1", 3_600_000),
+        (JON_OLD, "Jon Avery", "2", 2_400_000),
+        (LIOR, "Lior Okonkwo", "CUT", 0),
+    ]
+    write_backfill(
+        root,
+        sound_id,
+        [
+            (BRYN, "Bryn Castellan", "1", 3_900_000),
+            (JON_OLD, "Jon Avery", "2", 2_100_000),
+            sound_rows[2],
+        ],
+        starters=["90021", "90001", "90023"],
+        display="Mar 5 - 8",
+    )
+    write_paid_total(
+        root,
+        sound_id,
+        start="2015-03-05",
+        end="2015-03-08",
+        total="6000000.00",
+        winner=BRYN,
+    )
+    invalid = write_failed_backfill(root)
+    repair = json.loads((root / invalid).read_bytes())
+    repair["data"]["status"] = "unverified"
+    write_json(root / invalid, repair)
+    with duckdb.connect(str(root / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            'UPDATE pga_archive.tournament_results SET money_usd = ?, "Money" = ? '
+            'WHERE event_id = ? AND "Player" = ?',
+            [(money, f"${money:,.2f}", sound_id, name) for _, name, _, money in sound_rows],
+        )
+        con.execute(
+            "INSERT INTO events (event_id, source_event_id, season_label) VALUES (?, ?, 2016)",
+            [f"pgatour:{FAILED_BACKFILL}", FAILED_BACKFILL],
+        )
+        con.executemany(
+            "INSERT INTO results (event_id, player_id, position_text, earnings_official) "
+            "VALUES (?, ?, ?, ?)",
+            [(f"pgatour:{FAILED_BACKFILL}", pid, pos, money) for pid, _, pos, money in FAILED_ROWS],
+        )
+
+    bundle = load_inputs(root)
+
+    assert_payout_board(bundle, reviewed_id, [r[3:] for r in BOARD], source="reviewed board")
+    assert_payout_board(bundle, sound_id, sound_rows, source="archive")
+    for name in ("payouts", "fields"):
+        assert FAILED_BACKFILL not in {r["event_id"] for r in label(bundle, name)}
+    assert_backfill_disposition(bundle, reviewed_id, "superseded", r"reviewed")
+    assert_backfill_disposition(bundle, sound_id, "conflict", r"archive|contradic|conflict")
+    assert_backfill_disposition(
+        bundle, FAILED_BACKFILL, "rejected", r"status|unverified|not verified"
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "changes", "reason"),
+    [
+        ("payout", {"version": 1}, r"version"),
+        ("payout", {"status": "unverified"}, r"status|unverified|not verified"),
+        ("payout", {"id": "R2016029"}, r"\bid\b|edition"),
+        ("field", {"id": "R2016029"}, r"\bid\b|edition"),
+        ("investigation", {"seasonYear": "2015"}, r"season|year"),
+        ("investigation", {"formatType": "TEAM"}, r"team|format"),
+        ("schedule", {"status": "UPCOMING"}, r"status|complet"),
+        ("schedule", {"displayDate": "Apr 15 - 17"}, r"date|start|end"),
+        ("schedule", {"displayDate": "Apr 14 - 18"}, r"date|start|end"),
+        ("schedule", {"displayDate": "TBA"}, r"date|start|end"),
+        ("schedule", {"purse": "$0"}, r"purse"),
+        ("row", {"player_id": LIOR}, r"duplicat"),
+        ("row", {"player_id": "90022"}, r"canonical|player.?id"),
+        ("row", {"pos": "0"}, r"position|finish"),
+        ("row", {"pos": "TBD"}, r"position|finish"),
+        ("row", {"money": -0.01}, r"money|amount|nonnegative"),
+        ("row", {"money": float("inf")}, r"money|amount|finite"),
+        ("row", {"money": float("nan")}, r"money|amount|finite"),
+        ("row", {"money": "EUR 0.00"}, r"money|amount|usd|currency"),
+        ("row", {"money": False}, r"money|amount|numeric"),
+        ("omitted_entrant", {}, r"entrant|field|starter"),
+        ("row", {"player_id": KAI_OLD}, r"entrant|field|starter"),
+        ("total", {"total": "6900000.24"}, r"cent|paid.total|documented|official.total"),
+        ("purse_only", {"money": 5_000_000}, r"purse"),
+        ("missing_field", {}, r"field|entrant|starter|corroborat"),
+        ("missing_edition", {}, r"edition|evidence|format|corroborat"),
+    ],
+)
+def test_backfill_rejects_unsupported_or_incomplete_boards(tmp_path, target, changes, reason):
+    root = build_root(tmp_path / "data")
+    eid = FAILED_BACKFILL
+    payout = root / write_failed_backfill(root)
+    field = root / f"raw/entry-archive/{eid}.json"
+    investigation = root / f"raw/payout-investigation/{eid}.json"
+    if target == "omitted_entrant":
+        # The omitted cut player has $0, so an exact total cannot prove field completeness.
+        original = json.loads(payout.read_bytes())
+        original["data"]["rows"].pop()
+        write_json(payout, original)
+        write_paid_total(
+            root, eid, start="2016-04-14", end="2016-04-17", total="6900000.23", winner=LIOR
+        )
+    elif target == "total":
+        write_paid_total(root, eid, start="2016-04-14", end="2016-04-17", winner=LIOR, **changes)
+    elif target == "missing_field":
+        field.unlink()
+    elif target == "missing_edition":
+        investigation.unlink()
+    else:
+        path = {
+            "field": field,
+            "investigation": investigation,
+            "schedule": root / "raw/analytics-schedules/2016.json",
+        }.get(target, payout)
+        original = json.loads(path.read_bytes())
+        edited = original["data"]
+        if target == "row":
+            edited = edited["rows"][-1]
+        elif target == "purse_only":
+            edited = edited["rows"][0]
+        elif target == "investigation":
+            original["data"]["leaderboard"].update(
+                {k: v for k, v in changes.items() if k == "formatType"}
+            )
+            edited = edited["tournament"]
+        elif target == "schedule":
+            edited = next(e for e in edited if e["tournamentId"] == eid)
+        edited.update(changes)
+        write_json(path, original)
+
+    bundle = load_inputs(root)
+
+    for name in ("payouts", "fields"):
+        assert eid not in {r["event_id"] for r in label(bundle, name)}
+    assert_backfill_disposition(bundle, eid, "rejected", reason)
+
+
+def test_backfill_hashes_original_inputs_without_writing(tmp_path):
+    root = build_root(tmp_path / "data")
+    accepted = write_failed_backfill(root)
+    write_paid_total(
+        root,
+        FAILED_BACKFILL,
+        start="2016-04-14",
+        end="2016-04-17",
+        total="6900000.23",
+        winner=LIOR,
+    )
+    rejected = f"raw/payout-backfill/{AMBIGUOUS_BACKFILL}.json"
+    write_json(
+        root / rejected,
+        envelope(
+            f"{URL}/past-results/{AMBIGUOUS_BACKFILL}",
+            {
+                "id": AMBIGUOUS_BACKFILL,
+                "version": 2,
+                "status": "unverified",
+                "rows": [],
+            },
+        ),
+    )
+    for rel in (accepted, rejected):
+        path = root / rel
+        # Noncanonical bytes distinguish the input hash from a hash of its parsed JSON.
+        write_text(path, "\n" + json.dumps(json.loads(path.read_bytes()), indent=3) + "\n\n")
+    before = tree_state(root)
+    out = tmp_path / "export"
+
+    with read_only_tree(root):
+        bundle = load_inputs(root, output_root=out)
+
+    assert tree_state(root) == before
+    for inventory in (bundle.inventory, pd.read_csv(out / "inventory.csv", dtype=str)):
+        hashes = dict(zip(inventory["path"], inventory["sha256"], strict=True))
+        for rel in (
+            accepted,
+            rejected,
+            BACKFILL_EDITIONS,
+            f"raw/entry-archive/{FAILED_BACKFILL}.json",
+            f"raw/payout-investigation/{FAILED_BACKFILL}.json",
+        ):
+            assert hashes.get(rel) == before[rel][0], rel
+    assert_backfill_disposition(bundle, FAILED_BACKFILL, "accepted", r"documented|cent")
+    assert_backfill_disposition(
+        bundle, AMBIGUOUS_BACKFILL, "rejected", r"status|unverified|not verified"
+    )
+
+
 def test_identity_overrides_apply_only_within_their_dated_window(tmp_path):
     bundle = load_inputs(build_root(tmp_path / "data"))
 
@@ -1178,6 +1567,84 @@ def test_identity_overrides_apply_only_within_their_dated_window(tmp_path):
     unresolved = unresolved_names(bundle)
     assert {"Jon Avery", "Kai Moreno", "Wren Halvorsen"} <= unresolved
     assert (set(GENERIC_IDS) | {"Bryn Castellan", "Ólafur Brekke"}) & unresolved == set()
+
+
+def test_form_identity_uses_decision_window(tmp_path):
+    root = build_root(tmp_path / "data")
+    write_overrides(
+        root,
+        [
+            *OVERRIDES,
+            ("Jon Avery", JON_OLD, "2024-01-17", "2024-06-28"),
+            ("Jon Avery", JON_OLD, "2024-05-01", "2024-06-28"),
+            ("Bryn Castellan", BRYN, "2024-04-01", "2024-06-28"),
+            ("Bryn Castellan", LIOR, "2024-04-02", "2024-06-28"),
+        ],
+    )
+
+    for decision, avery, castellan in [
+        ("2024-01-17", JON_OLD, None),  # inclusive start; no covering override for Bryn
+        ("2024-04-01", JON_OLD, BRYN),
+        ("2024-06-28", JON_OLD, None),  # inclusive end; two distinct ids for Bryn
+        ("2024-06-29", None, None),  # expired and future windows leave a gap
+        ("2024-07-01", JON_NEW, None),  # same form spelling now means the other Jon
+    ]:
+        bundle = load_inputs(root, decision_date=decision)
+        form = {row["entry_name"]: row for row in groups_of(bundle)}
+        unresolved = {
+            row["source"]: row["rows"]
+            for row in coverage(bundle)
+            if row["kind"] == "identity"
+            and row["status"] == "unresolved"
+            and row["detail"].startswith("entry form")
+        }
+        for name, expected in [("Jon Avery", avery), ("Bryn Castellan", castellan)]:
+            row = form[name]
+            if expected is None:
+                assert missing(row["player_id"]) and missing(row["resolution"]), (decision, name)
+                assert unresolved[name] == 1, (decision, name)
+            else:
+                assert (row["player_id"], row["resolution"]) == (expected, "override"), (
+                    decision,
+                    name,
+                )
+                assert name not in unresolved
+
+
+def test_dated_form_preserves_event_identity_and_legacy_calls(tmp_path):
+    root = build_root(tmp_path / "data")
+    write_overrides(root, [*OVERRIDES, ("Jon Avery", JON_OLD, "2011-01-01", "2011-03-01")])
+    # With no schedule, this event's names must resolve across all of 2011.
+    with duckdb.connect(str(root / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            """INSERT INTO pga_archive.tournament_results
+            (season, event_id, "Player", "Position", player_id, money_usd, check_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (2011, "R2011010", "Kai Moreno", "1", None, 520_000.0, OK),
+                (2011, "R2011010", "Jon Avery", "2", None, 300_000.0, OK),
+            ],
+        )
+
+    for options, jon, kai in [
+        ({}, JON_NEW, None),
+        ({"decision_date": "2011-02-01"}, JON_OLD, KAI_OLD),
+    ]:
+        bundle = load_inputs(root, **options)
+        ids = form_ids(bundle)
+        assert (ids["Jon Avery"], ids["Kai Moreno"]) == (jon, kai)
+        payouts = {
+            (row["event_id"], row["name"]): (
+                None if missing(row["player_id"]) else row["player_id"],
+                None if missing(row["resolution"]) else row["resolution"],
+            )
+            for row in label(bundle, "payouts")
+        }
+        assert payouts["R2015010", "Jon Avery"] == (JON_OLD, "field_correction")
+        assert payouts["R2025010", "Jon Avery"] == (JON_NEW, "override")
+        assert payouts["R2025020", "Kai Moreno"] == (None, None)
+        assert payouts["R2011010", "Kai Moreno"] == (KAI_OLD, "override")
+        assert payouts["R2011010", "Jon Avery"] == (None, None)
 
 
 @pytest.mark.parametrize("inside", [".", "export", "manual/export", "manual/../export"])

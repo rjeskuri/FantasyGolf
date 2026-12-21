@@ -5,8 +5,9 @@ writes `forecasts.csv`, `picks.csv` and `manifest.json` there. A registered run 
 again, it replays and must reproduce its outputs byte for byte; a changed spec, input file or
 model needs a new `run_id`. `reproduce` checks registered runs against frozen reference reports
 and writes a discrepancy ledger; `evaluate_runs` scores registered runs against their seasons'
-outcomes with `research_evaluation.evaluate`. docs/design.md (Research runs, Backtest evaluation)
-documents the spec, the outputs, the hashes, the labels and the exploratory and prospective status.
+outcomes with `research_evaluation.evaluate`; `register_draws` registers full-field draws
+under their identity. docs/design.md (Research runs, Backtest evaluation) documents the spec, the
+outputs, the hashes, the labels and the exploratory and prospective status.
 """
 
 from __future__ import annotations
@@ -23,10 +24,11 @@ from pathlib import Path
 import pandas as pd
 
 import fantasygolf
-from fantasygolf import baseline_features, baseline_models, pl_forecast
+from fantasygolf import baseline_features, baseline_models, pl_forecast, season_simulation
 from fantasygolf.baseline_features import build_features
 from fantasygolf.baseline_models import METHODS, ForecastScope, forecast
 from fantasygolf.entry_form import GROUPS
+from fantasygolf.event_draws import KEY, EventDraws
 from fantasygolf.picks import rank_tiers
 from fantasygolf.research_evaluation import evaluate
 from fantasygolf.research_inputs import InputBundle, load_inputs
@@ -34,6 +36,9 @@ from fantasygolf.research_inputs import InputBundle, load_inputs
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.csv"
 PICKS = "picks.csv"
+DRAWS = "draws.csv"
+COVERAGE = "coverage.csv"
+DRAW_KEY = ("seed", *KEY)  # what picks and policies join draws on
 STATUSES = ("exploratory", "prospective")
 REQUIRED = ("run_id", "input_root", "method", "cutoff", "seed", "scope")
 # Optional labels and their values, the first the default: a run forecasts from its cutoff, and
@@ -65,7 +70,10 @@ RTOL, ATOL = 1e-6, 1e-6
 # Full-field simulators a comparison may run, by name. Each takes fields keyed draw_id, event_id,
 # player_id: an actual field repeated in every draw (`timing` diagnostic) or preseason joint
 # fields from `weekly_choice.sample_fields`, and returns `EventDraws` under the same keys.
-SIMULATORS = {pl_forecast.ORDERING_VERSION: pl_forecast.simulate_pl}
+SIMULATORS = {
+    pl_forecast.ORDERING_VERSION: pl_forecast.simulate_pl,
+    season_simulation.ORDERING_VERSION: season_simulation.simulate_season,
+}
 TOLERANCE = "|reproduced - reference| <= atol + rtol x |reference|, in the reference column's unit"
 LEDGER = [
     "run_id", "season", "method", "kind", "group", "entry_name", "player_id",
@@ -83,6 +91,45 @@ def register_run(spec: dict, root: Path) -> Path:
         record["status"] = _status(record, bundle, root)
         _write(root / record["run_id"], {MANIFEST: _json({**record, "outputs": {}})})
     return root / record["run_id"]
+
+
+def register_draws(draws: EventDraws, root: Path, name: str) -> Path:
+    """Register full-field draws as `root/<name>/`: `draws.csv` (the results, sorted by
+    their identity `DRAW_KEY`), `coverage.csv` and `manifest.json` (mode, seed, key, versions,
+    file name -> sha256). The same draws again rewrite nothing; other draws
+    under a registered name raise ValueError."""
+    if not RUN_ID.fullmatch(name):
+        raise ValueError(f"name must match {RUN_ID.pattern}, got {name!r}")
+    if draws.seed is None:
+        raise ValueError("draws need a seed for registration")
+    results = draws.results.assign(seed=int(draws.seed))
+    results = results[[*DRAW_KEY, *(c for c in draws.results.columns if c not in DRAW_KEY)]]
+    files = {
+        DRAWS: _csv(results.sort_values(list(DRAW_KEY), kind="stable")),
+        COVERAGE: _csv(draws.coverage.sort_values("event_id", kind="stable")),
+    }
+    versions = {
+        f"{column}s": sorted(results[column].dropna().unique().tolist())
+        for column in ("rule_version", "mechanism_version", "ordering_version", "format_version")
+        if column in results
+    }
+    manifest = {
+        "name": name,
+        "mode": draws.mode,
+        "seed": int(draws.seed),
+        "key": list(DRAW_KEY),
+        **versions,
+        "outputs": {file: _sha(data) for file, data in files.items()},
+    }
+    directory = Path(root) / name
+    if (directory / MANIFEST).is_file():
+        if json.loads((directory / MANIFEST).read_text(encoding="utf-8")) != manifest:
+            raise ValueError(f"draws {name} are registered with other content: use a new name")
+        return directory
+    if directory.exists():
+        raise ValueError(f"{directory} exists but holds no registered draws")
+    _write(directory, {**files, MANIFEST: _json(manifest)})
+    return directory
 
 
 def run(manifest: Path, output_dir: Path, *, offline: bool) -> dict:
@@ -323,6 +370,12 @@ def _run(
 def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict, InputBundle]:
     """The run's record (everything in its manifest but `status` and `outputs`) and inputs."""
     spec = _validate(spec)
+    target_season = spec.get("target_season")
+    cutoff = baseline_features._decision_cutoff(spec["cutoff"], target_season).date()
+    # Legacy runs infer the first season starting on or after the cutoff.
+    season = target_season or (
+        cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
+    )
     root = Path(spec["input_root"])
     if not root.is_absolute():
         if base is None:
@@ -330,12 +383,11 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
         root = base / root
     if not root.is_dir():
         raise ValueError(f"input root {root} is not a directory")
-    bundle = load_inputs(root)
+    bundle = load_inputs(
+        root, decision_date=cutoff.isoformat(), require_evidence_offsets=target_season is not None
+    )
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
-    cutoff = date.fromisoformat(spec["cutoff"])
-    # The first season starting on or after the cutoff, as `baseline_models.forecast` reads it.
-    season = cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
     sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in MODEL_MODULES}
     package = Path(fantasygolf.__file__).parent
     code = {p.relative_to(package).as_posix(): _sha(p.read_bytes()) for p in package.rglob("*.py")}
@@ -363,6 +415,8 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
         "scoring": SCORING,
         "availability": AVAILABILITY,
     }
+    if target_season is not None:
+        comparison["cutoff"] = spec["cutoff"]
     record = {
         "run_id": spec["run_id"],
         "method": spec["method"],
@@ -386,7 +440,7 @@ def _validate(spec) -> dict:
         raise ValueError("a run spec is a JSON object")
     spec = json.loads(json.dumps(spec))
     missing = [key for key in REQUIRED if key not in spec]
-    unknown = sorted(set(spec) - {*REQUIRED, "status", *LABELS})
+    unknown = sorted(set(spec) - {*REQUIRED, "status", "target_season", *LABELS})
     if missing or unknown:
         raise ValueError(f"run spec: missing {missing}, unknown {unknown}")
     if not isinstance(spec["run_id"], str) or not RUN_ID.fullmatch(spec["run_id"]):
@@ -410,7 +464,8 @@ def _validate(spec) -> dict:
         date.fromisoformat(event["start_date"])
         if not all(isinstance(event[k], int | float) for k in ("purse", "weight")):
             raise ValueError(f"purse and weight must be numbers, got {event!r}")
-    date.fromisoformat(spec["cutoff"])
+    if "target_season" in spec and spec["target_season"] is None:
+        raise ValueError("target_season must be an integer calendar year")
     return spec
 
 
@@ -456,10 +511,19 @@ def _outputs(record: dict, bundle: InputBundle) -> dict[str, bytes]:
     groups = bundle.groups
     candidates = tuple(sorted(groups["player_id"].dropna().unique()))
     events = pd.DataFrame(record["scope"]["events"], columns=list(EVENT_KEYS))
+    target_season = record["spec"].get("target_season")
+    fit_before = (
+        record["cutoff"] if target_season is None else date(target_season, 1, 1).isoformat()
+    )
     result = forecast(
-        build_features(bundle, decision_at=record["cutoff"], mode=record["feature_mode"]),
+        build_features(
+            bundle,
+            decision_at=record["cutoff"],
+            mode=record["feature_mode"],
+            target_season=target_season,
+        ),
         method=record["method"],
-        fit_before=record["cutoff"],
+        fit_before=fit_before,
         seed=record["seed"],
         inputs=bundle,
         scope=ForecastScope(candidates=candidates, events=events),

@@ -176,13 +176,16 @@ def forecast(
         unavailable["players.expected_starts"] = f"{method} forecasts no starts"
     else:
         pool = current.loc[current.index.intersection(players["player_id"])].reset_index()
+        decision = (
+            features.decision_at if features.decision_at is not None else pd.Timestamp(cutoff)
+        )
         rates = _event_model(
             data,
             inputs,
             season,
             pool,
             scope_events,
-            cutoff=pd.Timestamp(cutoff) if complete else None,
+            cutoff=decision.tz_localize(None) if complete else None,
         )
         events = events.merge(rates, on=["player_id", "event_id"], how="left", validate="1:1")
         if method == CAPPED:
@@ -331,7 +334,7 @@ def _history(inputs: InputBundle, season: int, cutoff=None) -> tuple[pd.DataFram
     payouts = inputs.labels["payouts"]
     payouts = payouts.loc[payouts["year"].lt(season)]
     if cutoff is None:
-        counted = _counted_events(schedules, payouts)
+        counted = _counted_events(schedules, payouts, inputs.verified_archive_editions)
         counted = counted.assign(purse=counted["weighted_purse"] / counted["weight"])
     else:
         coverage = _historical_coverage(inputs, cutoff)

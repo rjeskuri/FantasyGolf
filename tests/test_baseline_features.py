@@ -64,11 +64,25 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
+import json
+
 import pandas as pd
 import pytest
 
 from fantasygolf.baseline_features import FeatureBundle, build_features
-from fantasygolf.research_inputs import COLUMNS, InputBundle
+from fantasygolf.research_inputs import COLUMNS, InputBundle, load_inputs
+from test_research_inputs import (
+    BRYN,
+    JON_NEW,
+    KAI_NEW,
+    LIOR,
+    OLAFUR,
+    build_root,
+    schedule_entry,
+    write_backfill,
+    write_json,
+    write_paid_total,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -657,6 +671,74 @@ def test_incumbent_earnings_count_reconciled_events_before_the_playoffs():
     }
     for player, values in lags.items():
         check(row(result, "features", 2024, player), values, f"{player} 2024")
+
+
+def test_verified_repair_counts_under_its_own_audit(tmp_path):
+    root = build_root(tmp_path / "data")
+    event_id, invalid_id = "R2025010", "R2026011"
+    for year, rel in (
+        (2025, "raw/analytics-schedules/2025.json"),
+        (2026, "raw/pgatour-public/2026/schedule.json"),
+    ):
+        path = root / rel
+        schedule = json.loads(path.read_bytes())
+        schedule["data"].append(
+            schedule_entry(f"R{year}027", "Synthetic Playoff", year, "Aug 13 - 16", "$8,000,000")
+        )
+        if year == 2025:
+            schedule["data"][0]["standings"]["value"] = "700 pts"
+        else:
+            schedule["data"].append(
+                schedule_entry(invalid_id, "Synthetic April Open", year, "Apr 9 - 12", "$5,000,000")
+            )
+        write_json(path, schedule)
+    write_backfill(
+        root,
+        event_id,
+        [
+            (JON_NEW, "Jon Avery", "1", 5_000_000),
+            (OLAFUR, "Olafur Brekke", "2", 3_100_000.24),
+            (KAI_NEW, "Kai Moreno", "CUT", 0),
+            (LIOR, "Lior Okonkwo", "DQ", 0),
+        ],
+        starters=["90002", "90022", "90012", "90023"],
+        display="Mar 6 - 9",
+    )
+    write_paid_total(
+        root,
+        event_id,
+        start="2025-03-06",
+        end="2025-03-09",
+        total="8100000.24",
+        winner=JON_NEW,
+    )
+    write_backfill(
+        root,
+        invalid_id,
+        [(BRYN, "Bryn Castellan", "1", 3_000_000), (LIOR, "Lior Okonkwo", "CUT", 0)],
+        starters=["90021", "90023"],
+        display="Apr 9 - 12",
+    )
+
+    result = build(load_inputs(root), decision_at="2026-12-02")
+
+    # The legacy 2026 event still counts. The new 60%-of-purse repair does not qualify.
+    check(
+        row(result, "labels", 2026, BRYN),
+        {"starts": 1, "points": 872_000, "exposure": 1, "share_bps": 1090},
+        "2026 legacy event",
+    )
+    # The independent total qualifies the 2025 board. Both sides of its share are weighted.
+    check(
+        row(result, "labels", 2025, OLAFUR),
+        {
+            "starts": 1,
+            "points": 3_100_000.24 * 0.6,
+            "exposure": 1,
+            "share_bps": 10_000 * 3_100_000.24 / 9_000_000,
+        },
+        "2025 signature repair",
+    )
 
 
 def rolling_bundle(*, future: bool = False) -> InputBundle:

@@ -17,23 +17,24 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from fantasygolf.event_draws import (
+    COVERAGE_COLUMNS,
+    KEY,
+    MODES,
+    UNSUPPORTED,
+    EventDraws,
+    format_disposition,
+)
+from fantasygolf.event_draws import (
+    RESULT_COLUMNS as COMMON_RESULT_COLUMNS,
+)
 from fantasygolf.event_scoring import EventRules, settle_event
 
 ORDERING_VERSION = "plackett-luce-v1"
-KEY = ["draw_id", "event_id", "player_id"]
 STATUSES = ("finished", "cut", "withdrawn")
 MONEY = ["official_usd", "bonus_usd", "eligible_usd", "points"]
 RESULT_COLUMNS = [
-    *KEY,
-    "status",
-    "order",
-    "position",
-    *MONEY,
-    "available",
-    "reason",
-    "rule_version",
-    "mechanism_version",
-    "ordering_version",
+    *COMMON_RESULT_COLUMNS,
 ]
 
 
@@ -66,27 +67,23 @@ class EventSetup:
             raise ValueError("mechanism_version must be a non-empty string")
 
 
-@dataclass(frozen=True)
-class EventDraws:
-    """`results`: one row per field row (columns `RESULT_COLUMNS`, plus `week` when given)."""
-
-    results: pd.DataFrame
-
-
 def simulate_pl(
     fields: pd.DataFrame,
     strengths: pd.DataFrame,
     event_rules: Mapping[str, EventSetup],
     *,
     seed: int,
+    mode: str = "preseason",
 ) -> EventDraws:
     """Seeded PL finishes for every (`draw_id`, `event_id`) of `fields`, settled by the kernel.
 
     `strengths` holds `player_id`, `strength` (finite, > 0); `event_rules` maps every event_id of
     `fields` to its `EventSetup`. ValueError on a repeated field row, a field player without a
     strength or an event without a setup. Same seed and inputs, same results; the paid schedules
-    consume no randomness.
+    consume no randomness. `mode` labels the fields as preseason or actual-field diagnostics.
     """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     columns = [*KEY, "week"] if "week" in fields else KEY
     work = fields[columns].reset_index(drop=True)
     if work.duplicated(KEY).any():
@@ -98,8 +95,16 @@ def simulate_pl(
     unset = sorted(set(work["event_id"]) - set(event_rules), key=str)
     if unset:
         raise ValueError(f"no EventSetup for events {unset}")
+    coverage = pd.DataFrame(
+        [
+            (event, setup.rules.format, *_disposition(setup.rules))
+            for event, setup in sorted(event_rules.items())
+        ],
+        columns=COVERAGE_COLUMNS,
+    )
+    result_columns = [*columns, *RESULT_COLUMNS[len(KEY) :]]
     if work.empty:
-        return EventDraws(pd.DataFrame(columns=[*columns, *RESULT_COLUMNS[len(KEY) :]]))
+        return EventDraws(pd.DataFrame(columns=result_columns), coverage, mode, seed)
 
     work["_row"] = np.arange(len(work))
     work = work.sort_values(KEY, kind="stable").reset_index(drop=True)
@@ -136,11 +141,23 @@ def simulate_pl(
     gone = out["status"] == "withdrawn"
     for col in MONEY:  # a withdrawal earns nothing; unknown (NaN) stays unknown
         out.loc[gone & out[col].notna(), col] = 0.0
+    unsupported_events = coverage.loc[coverage["disposition"] == UNSUPPORTED, "event_id"]
+    unsupported = out["event_id"].isin(unsupported_events)
+    out.loc[unsupported, "status"] = None
+    out.loc[unsupported, ["order", "position"]] = math.nan
     out["mechanism_version"] = out["event_id"].map(lambda e: event_rules[e].mechanism_version)
     out["ordering_version"] = ORDERING_VERSION
     out = out.sort_values("_row").reset_index(drop=True)
-    extra = ["week"] if "week" in columns else []
-    return EventDraws(out[[*RESULT_COLUMNS[: len(KEY)], *extra, *RESULT_COLUMNS[len(KEY) :]]])
+    return EventDraws(out[result_columns], coverage, mode, seed)
+
+
+def _disposition(rules: EventRules) -> tuple[str, str]:
+    if rules.format == "team":
+        return (
+            UNSUPPORTED,
+            f"{ORDERING_VERSION} orders individuals; format {rules.format!r} unsupported",
+        )
+    return format_disposition(rules.format, ("individual",))
 
 
 def _strengths(strengths: pd.DataFrame) -> dict:
@@ -211,7 +228,7 @@ def _individual_only(finishes: pd.DataFrame, rules: EventRules) -> pd.DataFrame:
             "eligible_usd": math.nan,
             "points": math.nan,
             "available": False,
-            "reason": f"{ORDERING_VERSION} orders individuals; format {rules.format!r} unsupported",
+            "reason": _disposition(rules)[1],
             "rule_version": rules.version,
         }
     )
