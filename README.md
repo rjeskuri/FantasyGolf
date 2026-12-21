@@ -199,14 +199,14 @@ only and never a realized rank. `docs/design.md` (Prize forecasts) has the contr
 
 ## Access evidence
 
-Dated field lists, alternates, the priority ranking, qualification routes and purses are captured into an append-only store, selected at an explicit cutoff and frozen:
+Dated fields, alternates, priority rankings, purses, qualification routes and public player availability notices share an append-only evidence store. Copy `data/manual/access_sources.json` to `data/evidence/inputs/draft.json` and add recorded public evidence there. The tracked manifest can also be used directly for the scheduled PGA TOUR sources.
 
 ```sh
-uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/draft.json \
     --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
 ```
 
-The cutoff needs a UTC offset. Recorded responses replay offline; sources without them are fetched live from pgatour.com, one page at a time and at least 2 s apart. Each run writes `coverage/` and `access/` CSVs next to the store. Until the cutoff has passed its selection is provisional: run the command now and rerun it as often as needed before the draft; the last run before the cutoff is the decision record, and after it the selection is final. `docs/data-source.md` describes acquisition and the January 17 refresh, `docs/design.md` the evidence contracts.
+Sources with `replay` use recorded responses. Other sources fetch public PGA TOUR pages at least 2 s apart. Rerun before the draft to update the provisional selection and its `coverage/` and `access/` reports. Once the cutoff passes, those artifacts are immutable. To replay an existing store offline, use a copy of the same manifest with `"replay": []` on every live entry and keep the source names, keys and URLs. See [acquisition and refresh](docs/data-source.md#refresh-procedure) and [the evidence contract](docs/design.md#access-and-purse-evidence-fantasygolfsourcesaccess).
 
 ## Configuration
 

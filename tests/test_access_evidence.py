@@ -21,8 +21,9 @@ Manifest (`SOURCES.json`):
 
     {"sources": [{
         "source": "pga-field-R2027010",   # unique name, reported in coverage rows
-        "kind": "field",                  # field | leaderboard | membership | routes | purse
-        "event": "R2027010",              # every kind but membership
+        "kind": "field",                  # field, leaderboard, membership, routes, purse,
+                                          # or availability
+        "event": "R2027010",              # omitted for membership and availability
         "tour": "R",                      # membership only
         "url": "https://...",             # each snapshot's source_url
         "replay": [{                      # recorded responses, replayed offline
@@ -56,6 +57,8 @@ Bodies by kind (status 200):
   that tour.
 - `purse`: `{"purse": "$20,000,000"}`; the evidence value is whole dollars (20000000). A null
   purse is `absent`, never 0.
+- `availability`: a recorded player notice with `player_id`, `kind` (`injury`, `withdrawal` or
+  `return`), and `effective_from`. Distinct dated notices remain individually selectable.
 
 A 404 or any other failed response is a failed retrieval, never a value. Sources for the same
 event and kind feed one evidence key, so publications that disagree make it `unresolved`.
@@ -94,12 +97,12 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from fantasygolf.sources.access import main
+from fantasygolf.sources.access import load_manifest, main, run_refresh
 from fantasygolf.sources.snapshots import load_records, select_as_of
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +127,13 @@ SCHAUFFELE = "48081"
 RAHM = "46970"
 ABERG = "52955"
 MORIKAWA = "50525"
+
+# Fictional editions and player IDs for the draft refresh tests.
+COASTAL = "R2027990"
+INVITATIONAL = "R2027991"
+ADA = "99101"
+BEN = "99102"
+CAM = "99103"
 
 
 def page(query: str, data: dict) -> dict:
@@ -250,6 +260,244 @@ def records_from(out: Path, url: str) -> list[dict]:
 
 def files(root: Path) -> dict[Path, bytes]:
     return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def frozen_rows(out: Path, cutoff: str) -> dict[str, dict]:
+    document = json.loads(frozen(out, cutoff).read_text(encoding="utf-8"))
+    return {row["key"]: row for row in document["selected"]}
+
+
+def notice(player_id: str, kind: str, effective_from: str, **extra) -> dict:
+    return {"player_id": player_id, "kind": kind, "effective_from": effective_from, **extra}
+
+
+def test_refresh_freezes_routes_purses_and_availability(tmp_path):
+    out = tmp_path / "evidence"
+    rule = "Coastal Amateur champion exemption"
+    routes = {"routes": [{"rule": rule, "players": [ADA]}], "exclusions": []}
+    report_body = notice(
+        ADA,
+        "injury",
+        JAN05,
+        medical_details="fictional-medical-detail",
+        contact="fictional-contact@example.test",
+        requestMetadata={"visitor": "fictional-page-metadata"},
+    )
+    manifest = write_manifest(
+        tmp_path / "sources.json",
+        source(
+            "qualifications",
+            "routes",
+            response(JAN20, routes, published_at=JAN05, publication_verified=True),
+            event=COASTAL,
+        ),
+        source("coastal-purse", "purse", response(JAN12, {"purse": "$6,125,000"}), event=COASTAL),
+        source("invite-purse", "purse", response(JAN12, {"purse": "$0"}), event=INVITATIONAL),
+        source(
+            "player-notice",
+            "availability",
+            response(JAN12, report_body, published_at=JAN05),
+        ),
+    )
+    sources = load_manifest(manifest)
+
+    assert run_refresh(sources, DRAFT, out) == 0
+    assert event_statuses(out, DRAFT, COASTAL) == {ADA: "possible"}
+    assert rule in statuses(out, DRAFT)[(COASTAL, ADA)]["basis"]
+    covered = coverage(out, DRAFT)
+    selected = frozen_rows(out, DRAFT)
+    stored = {record["hash"]: record for record in load_records(out)}
+    for name, disposition, availability, retrieved, published in (
+        ("qualifications", "observed", "reconstructed", JAN20, JAN05),
+        ("coastal-purse", "observed", "captured", JAN12, None),
+        ("invite-purse", "absent", "captured", JAN12, None),
+        ("player-notice", "observed", "captured", JAN12, JAN05),
+    ):
+        row = covered[name]
+        assert (row["disposition"], row["availability"]) == (disposition, availability), name
+        choice = selected[row["key"]]
+        assert (choice["state"], choice["availability"]) == (disposition, availability), name
+        record = stored[choice["hash"]]
+        assert record["source_url"] == f"https://evidence.test/{name}"
+        assert instant(record["retrieved_at"]) == instant(retrieved)
+        if published is not None:
+            assert instant(record["published_at"]) == instant(published)
+    assert selected[covered["coastal-purse"]["key"]]["value"] == 6_125_000
+    assert selected[covered["invite-purse"]["key"]]["value"] is None
+    choice = selected[covered["player-notice"]["key"]]
+    assert (choice["value"]["player_id"], choice["value"]["kind"]) == (ADA, "injury")
+    assert instant(stored[choice["hash"]]["effective_from"]) == instant(JAN05)
+
+    original = files(out)
+    for marker in (
+        "medical_details",
+        "fictional-medical-detail",
+        "fictional-contact@example.test",
+        "requestMetadata",
+        "fictional-page-metadata",
+    ):
+        assert all(marker.encode() not in content for content in original.values()), marker
+    assert run_refresh(sources, DRAFT, out) == 0
+    assert files(out) == original
+
+
+def test_return_and_late_withdrawal_respect_decision_time(tmp_path):
+    out = tmp_path / "evidence"
+    absence = response(JAN05, notice(ADA, "injury", JAN05))
+    # A verified announcement can be used before retrieval, but never before publication.
+    return_at = "2027-01-20T10:00:00-05:00"
+    recovery = response(
+        JAN26,
+        notice(ADA, "return", JAN12),
+        published_at=return_at,
+        publication_verified=True,
+    )
+    # A backdated withdrawal without corroboration becomes known only on retrieval.
+    withdrawal = response(JAN26, notice(BEN, "withdrawal", JAN12), published_at=JAN12)
+    second_absence = response(LATE, notice(ADA, "injury", LATE))
+    manifest = write_manifest(
+        tmp_path / "sources.json",
+        source("ada-notices", "availability", absence, recovery, second_absence),
+        source("ben-notices", "availability", withdrawal),
+    )
+    sources = load_manifest(manifest)
+
+    # Replay latest first so the earlier cutoff must filter a fully populated store.
+    at_retrieval = {
+        (ADA, "injury", "captured", instant(JAN05)),
+        (ADA, "return", "captured", instant(JAN26)),
+        (BEN, "injury", "captured", instant(JAN26)),
+    }
+    for cutoff, expected in (
+        (LATE, at_retrieval | {(ADA, "injury", "captured", instant(LATE))}),
+        (JAN26, at_retrieval),
+        (
+            JAN20,
+            {
+                (ADA, "injury", "captured", instant(JAN05)),
+                (ADA, "return", "reconstructed", instant(return_at)),
+            },
+        ),
+        (DRAFT, {(ADA, "injury", "captured", instant(JAN05))}),
+        ("2027-01-05T14:59:59+00:00", set()),
+    ):
+        assert run_refresh(sources, cutoff, out) == 0
+        records = load_records(out)
+        by_hash = {record["hash"]: record for record in records}
+        chosen = frozen_rows(out, cutoff)
+        as_of = select_as_of(records, cutoff).to_dict("records")
+        assert chosen == {row["key"]: row for row in as_of if row["state"] != "unobserved"}
+        observations = []
+        for row in chosen.values():
+            record = by_hash[row["hash"]]
+            known_at = "published_at" if row["availability"] == "reconstructed" else "retrieved_at"
+            value = row["value"]
+            observations.append(
+                (value["player_id"], value["kind"], row["availability"], instant(record[known_at]))
+            )
+        assert sorted(observations) == sorted(expected), cutoff
+        if instant(cutoff) < instant(JAN26):
+            assert coverage(out, cutoff)["ben-notices"]["disposition"] == "retrospective"
+
+
+def test_missing_membership_cannot_create_exclusion(tmp_path):
+    out = tmp_path / "evidence"
+    conditional = "Top 50 in the ranking on March 30 (conditional)"
+    exclusion = "Ineligible under the Coastal Open local eligibility rule"
+    invite_routes = {
+        "routes": [
+            {"rule": "Priority ranking", "membership": "R"},
+            {"rule": conditional, "players": [ADA]},
+        ],
+        "exclusions": [],
+    }
+    coastal_routes = {"routes": [], "exclusions": [{"rule": exclusion, "players": [ADA]}]}
+    manifest = write_manifest(
+        tmp_path / "sources.json",
+        source("ranking", "membership", tour="R"),
+        source("invite-rules", "routes", response(JAN05, invite_routes), event=INVITATIONAL),
+        source("coastal-rules", "routes", response(JAN05, coastal_routes), event=COASTAL),
+        source(
+            "invite-field",
+            "field",
+            response(JAN05, field_page(INVITATIONAL, [CAM])),
+            event=INVITATIONAL,
+        ),
+        source(
+            "coastal-field", "field", response(JAN05, field_page(COASTAL, [], [BEN])), event=COASTAL
+        ),
+        # A successful HTTP response can be a landing page with no qualification evidence.
+        source(
+            "invite-landing",
+            "routes",
+            response(JAN12, {"title": "Invitational home"}),
+            event=INVITATIONAL,
+        ),
+    )
+
+    assert run_refresh(load_manifest(manifest), DRAFT, out) == 0
+    covered = coverage(out, DRAFT)
+    assert covered["ranking"]["disposition"] == "missing"
+    assert covered["invite-landing"]["disposition"] == "unavailable"
+    assert covered["invite-rules"]["disposition"] == "observed"
+    table = statuses(out, DRAFT)
+    assert {key: row["status"] for key, row in table.items()} == {
+        (INVITATIONAL, ADA): "possible",
+        (INVITATIONAL, CAM): "listed",
+        (COASTAL, ADA): "excluded",
+        (COASTAL, BEN): "alternate",
+    }
+    assert conditional in table[(INVITATIONAL, ADA)]["basis"]
+    assert "coastal-rules" in table[(COASTAL, ADA)]["basis"]
+    assert exclusion in table[(COASTAL, ADA)]["basis"]
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "expected_exit"),
+    [(NOT_YET, 0), (PASSED, 1)],
+    ids=["provisional", "passed"],
+)
+def test_refresh_preserves_frozen_selection_after_deadline(tmp_path, cutoff, expected_exit):
+    out = tmp_path / "evidence"
+    earlier = (instant(cutoff) - timedelta(hours=1)).isoformat()
+    later = (instant(cutoff) + timedelta(hours=1)).isoformat()
+    primary = source("schedule", "purse", response(earlier, {"purse": "$6,125,000"}), event=COASTAL)
+    first = write_manifest(tmp_path / "first.json", primary)
+    conflicting = source(
+        "announcement",
+        "purse",
+        response(later, {"purse": "$7,250,000"}, published_at=cutoff, publication_verified=True),
+        event=COASTAL,
+    )
+    second = write_manifest(tmp_path / "second.json", primary, conflicting)
+    assert run_refresh(load_manifest(first), cutoff, out) == 0
+    original = files(out)
+    key = f"{COASTAL}/purse"
+    assert frozen_rows(out, cutoff)[key]["value"] == 6_125_000
+
+    assert run_refresh(load_manifest(second), cutoff, out) == expected_exit
+    records = load_records(out)
+    assert {record["value"] for record in records} == {6_125_000, 7_250_000}
+    assert all(
+        path.read_bytes() == content
+        for path, content in original.items()
+        if path.is_relative_to(out / "records")
+    )
+    if expected_exit:
+        for path, content in original.items():
+            assert path.read_bytes() == content, path
+
+    # A fresh cutoff can report the conflict even when the earlier decision must be kept.
+    report_at = later if expected_exit else cutoff
+    if expected_exit:
+        assert run_refresh(load_manifest(second), report_at, out) == 0
+        assert frozen_rows(out, cutoff)[key]["value"] == 6_125_000
+    assert {name: row["disposition"] for name, row in coverage(out, report_at).items()} == {
+        "schedule": "conflict",
+        "announcement": "conflict",
+    }
+    choice = frozen_rows(out, report_at)[key]
+    assert (choice["state"], choice["value"], choice["hash"]) == ("unresolved", None, None)
 
 
 def test_refresh_preserves_versions_and_offline_selection(tmp_path):
