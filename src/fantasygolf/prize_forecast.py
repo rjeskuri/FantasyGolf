@@ -85,6 +85,8 @@ def evaluate_prizes(
         )
         if reason
     }
+    if unavailable := sorted(set(points.loc[points["points"].isna(), "phase"])):
+        missing["forecasts"] = f"unavailable roster forecasts in {', '.join(unavailable)}"
     if missing:
         return PrizeResult(POINTS_ONLY, missing, points)
 
@@ -150,7 +152,8 @@ def _opponent_points(rows: pd.DataFrame, draws: pd.DataFrame) -> pd.DataFrame:
     if rows.empty:
         return pd.DataFrame(columns=POINTS)
     joined = rows.merge(draws, on=["event_id", "player_id"])
-    summed = joined.groupby(["entrant_id", "draw_id", "phase"])["points"].sum()
+    grouped = joined.groupby(["entrant_id", "draw_id", "phase"])["points"]
+    summed = grouped.sum().where(grouped.count().eq(grouped.size()))
     pairs = rows[["entrant_id", "phase"]].drop_duplicates()
     index = pd.MultiIndex.from_tuples(
         [

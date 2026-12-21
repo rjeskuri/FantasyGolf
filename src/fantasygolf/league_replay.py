@@ -19,6 +19,8 @@ from pathlib import Path
 import pandas as pd
 
 from fantasygolf import research
+from fantasygolf.baseline_features import MISSED_CUT
+from fantasygolf.entry_form import GROUPS
 from fantasygolf.event_scoring import MISSED_CUT_RULES
 
 ANALYSIS = "fixed_team_replay"
@@ -26,7 +28,6 @@ BASES = ("historical", "harmonized")
 PHASES = ("regular", "playoff")
 SCOPES = ("weighted", "pga_only")
 SCOPE = "weighted"  # a replay sums weighted KFGL points over its whole calendar
-MISSED_CUT_POS = ("CUT", "MC")
 MANIFEST_KEYS = ("analysis", "rules", "runs")
 RULE_KEYS = ("version", "basis", "calendar", "weights", "missed_cut")
 KEYS = ["phase", "event_id", "player_id"]
@@ -87,16 +88,18 @@ class FixedTeam:
 
     team_id: str
     evidence: str
-    slots: Mapping[int, str]
+    slots: Mapping[int, str | None]
 
 
 @dataclass(frozen=True)
 class ReplayCoverage:
     """The historical field: `opponents` (`team_id`, `phase`, `points`, NaN unknown) and
-    `field_size`, how many opponent teams it has (None: unknown)."""
+    `field_size`, how many opponent teams it has (None: unknown). An optional
+    `payout_gaps` maps failed calendar editions to reasons from a payout audit."""
 
     opponents: pd.DataFrame | None = None
     field_size: int | None = None
+    payout_gaps: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -169,13 +172,12 @@ def _eligible_points(event_outcomes: pd.DataFrame, rules: ReplayRules) -> pd.Dat
     return scored.groupby(KEYS, sort=True)["points"].agg(_all_known_sum).reset_index()
 
 
-def _player_points(scored: pd.DataFrame, rules: ReplayRules, players) -> pd.DataFrame:
+def _player_points(scored: pd.DataFrame, rules: ReplayRules, players, gaps) -> pd.DataFrame:
     """Per phase and player: the points of the phase's events, NaN when one of them has no
     outcome rows or the player's payment there is unknown; 0 for a player without rows."""
-    held = set(scored["event_id"])
     rows = []
     for phase in rules.phases():
-        missing = any(e not in held for e, (p, _) in rules.calendar.items() if p == phase)
+        missing = any(e in gaps for e, (p, _) in rules.calendar.items() if p == phase)
         mine = scored.loc[scored["phase"].eq(phase)].groupby("player_id")["points"]
         sums = mine.agg(_all_known_sum)
         for player in players:
@@ -214,47 +216,56 @@ def replay_fixed_team(
     coverage: ReplayCoverage,
 ) -> ReplayResult:
     """Replay `team` against `event_outcomes` (`event_id`, `player_id`, `kind`, `official_usd`)
-    under `rules`. A calendar event without outcome rows, or a rostered player's unknown payment
-    there, leaves its phase incomplete: `points` NaN, `points_lo` the known points, `points_hi`
-    inf. `rank` needs a complete total and every opponent in `coverage` known."""
+    under `rules`. A vacant required slot, a calendar event without outcome rows or an unknown
+    rostered payment leaves a phase incomplete: `points` NaN, `points_lo` the known points and
+    `points_hi` inf. `rank` needs a complete total and every opponent in `coverage` known."""
     scored = _eligible_points(event_outcomes, rules)
-    payments = scored.loc[scored["player_id"].isin(set(team.slots.values()))]
+    gaps = coverage.payout_gaps
+    if gaps is None:
+        gaps = dict.fromkeys(rules.calendar.keys() - set(scored["event_id"]), "no outcome rows")
+    else:
+        scored = scored.loc[~scored["event_id"].isin(gaps)]
+    roster = dict.fromkeys(GROUPS) | dict(team.slots)
+    players = {player for player in roster.values() if player is not None}
+    vacant = sorted(slot for slot, player in roster.items() if player is None)
+    payments = scored.loc[scored["player_id"].isin(players)]
     payments = payments.reset_index(drop=True)
 
-    held = set(scored["event_id"])
     cover = []
     for phase in rules.phases():
         for event_id in sorted(e for e, (p, _) in rules.calendar.items() if p == phase):
             mine = payments.loc[payments["event_id"].eq(event_id)]
             unknown = sorted(mine.loc[mine["points"].isna(), "player_id"])
-            if event_id not in held:
-                cover.append((phase, event_id, False, "no outcome rows"))
+            if event_id in gaps:
+                cover.append((phase, event_id, False, gaps[event_id]))
             elif unknown:
                 cover.append((phase, event_id, False, f"unknown payment of {', '.join(unknown)}"))
             else:
                 cover.append((phase, event_id, True, ""))
     cover = pd.DataFrame(cover, columns=COVERAGE)
 
-    players = _player_points(scored, rules, sorted(set(team.slots.values())))
-    points = players.set_index(["phase", "player_id"])["points"]
+    points = _player_points(scored, rules, sorted(players), gaps)
+    points = points.set_index(["phase", "player_id"])["points"]
     slots = pd.DataFrame(
         [
-            (slot, player, phase, points[(phase, player)])
+            (slot, player, phase, points.get((phase, player), math.nan))
             for phase in rules.phases()
-            for slot, player in sorted(team.slots.items())
+            for slot, player in sorted(roster.items())
         ],
         columns=SLOTS,
     )
 
     totals = []
     for phase in rules.phases():
-        complete = bool(cover.loc[cover["phase"].eq(phase), "available"].all())
+        complete = not vacant and bool(cover.loc[cover["phase"].eq(phase), "available"].all())
         # The known points of each slot (unknown payments skipped): a lower bound, as money
         # and weights are never negative.
         known = payments.loc[payments["phase"].eq(phase)].groupby("player_id")["points"].sum()
-        lo = float(sum(known.get(player, 0.0) for player in team.slots.values()))
+        lo = float(sum(known.get(player, 0.0) for player in roster.values()))
         total = lo if complete else math.nan
         rank, reason = _rank(team.team_id, phase, total, coverage)
+        if vacant:
+            reason = "unfilled required slots: " + ", ".join(map(str, vacant))
         totals.append((phase, total, lo, lo if complete else math.inf, complete, rank, reason))
     return ReplayResult(
         team_id=team.team_id,
@@ -387,15 +398,14 @@ def _read_manifest(data) -> tuple[list[ReplayRules], list]:
     return rules, data["runs"]
 
 
-def _season_outcomes(payouts: pd.DataFrame, season: int) -> pd.DataFrame:
-    """The season's audited payouts as event outcomes; a DNS earned nothing and is dropped."""
-    paid = payouts.dropna(subset=["player_id"])
-    paid = paid.loc[paid["year"].eq(season) & paid["pos"].ne("DNS")]
+def _season_outcomes(paid: pd.DataFrame) -> pd.DataFrame:
+    """Audited payouts as event outcomes; DNS entries earned zero and are omitted."""
+    paid = paid.loc[paid["pos"].ne("DNS")]
     return pd.DataFrame(
         {
             "event_id": paid["event_id"],
             "player_id": paid["player_id"],
-            "kind": paid["pos"].isin(MISSED_CUT_POS).map({True: "missed_cut", False: "position"}),
+            "kind": paid["pos"].isin(MISSED_CUT).map({True: "missed_cut", False: "position"}),
             "official_usd": paid["money"].astype(float),
         }
     )
@@ -415,13 +425,17 @@ def replay_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bool
         run_manifest, record, bundle = research._run(spec, path.parent, Path(output_dir))
         picks = pd.read_csv(
             Path(output_dir) / record["run_id"] / research.PICKS, dtype={"player_id": str}
-        ).dropna(subset=["player_id"])
+        )
+        slots = picks.set_index("group")["player_id"].astype(object)
         team = FixedTeam(
             team_id=record["run_id"],
             evidence=record["evidence"],
-            slots=dict(zip(picks["group"].astype(int), picks["player_id"], strict=True)),
+            slots=slots.where(slots.notna(), None).to_dict(),
         )
-        outcomes = _season_outcomes(bundle.labels["payouts"], record["season"])
+        events = sorted({event for rule in rules for event in rule.calendar})
+        audit, paid = research._scoring_evidence(bundle, record["season"], events)
+        gaps = audit.loc[~audit["payout_complete"], "reason"].to_dict()
+        outcomes = _season_outcomes(paid)
         form = bundle.groups.dropna(subset=["player_id"])[["group", "player_id"]]
         form = form.drop_duplicates().astype({"group": int})
         runs.append(
@@ -431,7 +445,9 @@ def replay_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bool
             }
         )
         for rule in rules:
-            result = replay_fixed_team(team, outcomes, rules=rule, coverage=ReplayCoverage())
+            result = replay_fixed_team(
+                team, outcomes, rules=rule, coverage=ReplayCoverage(payout_gaps=gaps)
+            )
             labels = {
                 "run_id": team.team_id,
                 "rule_version": rule.version,
@@ -439,7 +455,7 @@ def replay_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bool
                 "evidence": team.evidence,
             }
             candidates = _player_points(
-                _eligible_points(outcomes, rule), rule, sorted(set(form["player_id"]))
+                _eligible_points(outcomes, rule), rule, sorted(set(form["player_id"])), gaps
             )
             best = (
                 form.merge(candidates, on="player_id")

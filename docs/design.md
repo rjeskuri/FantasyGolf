@@ -1574,19 +1574,50 @@ replaying), then builds the frames from the registry and each run's input root:
 - forecasts: the run's `forecasts.csv` as season rows, `kind` `learned`, with the run's `method`,
   `season`, `timing`, `evidence` and `comparison_key`. Registered runs carry no event rows, so
   every probability target is reported `unsupported`.
-- outcomes: the input root's payouts for the explicitly requested scope, when every edition
-  passes payout coverage. `points` = KFGL money x scope weight. `entered` excludes `DNS`,
-  `finish` is the numbered position (`T4` is 4), and `made_cut` requires a numbered finish.
+- The outcomes use payouts from the explicitly requested scope when every edition passes
+  payout coverage. Duplicate edition keys are refused at registration. `points` is KFGL
+  money multiplied by the scope weight. DNS and `CUT`, `MC` and `MISSED CUT` earn zero points.
+  Starter-based outcomes require `field_complete` even when `payout_complete` is true.
+  `entered` excludes DNS, and both `finish` and `made_cut` use numbered positions.
 - groups: the input root's entry form, resolved candidates only, under the run's `evidence`.
 
-A run with incomplete scope payouts is listed with `scored: false` when the report contains a
-scorable run. The command refuses (exit 1) two scored runs of one method, season and labels,
-runs of one season with other
-scope events or weights, other entry forms under one evidence label, or other outcomes. It writes
-the report's tables as CSV and `evaluation.json` (`protocol`, `runs`: each run's `run_id`,
+A run with incomplete scope payouts is listed with `scored: false` and contributes no evaluation
+rows or samples. `coverage.csv` includes the event audit and its reason for every requested
+edition, keyed by run ID and event ID. If all runs are unscored, the metric tables contain just
+their headers and `season_blocks` is empty. The command refuses (exit 1) two scored runs of one
+method, season and labels. Scored runs in one season must share scope events, weights and
+every outcome keyed by edition and player, regardless of input snapshot or evidence label.
+Runs under the same evidence label must also share the entry form. The command writes CSV tables
+and `evaluation.json` (`protocol`, `runs`: each run's `run_id`,
 `method`, `cutoff`, `season`, `timing`, `evidence`, `comparison_key`, `status`, `events`,
 `events_with_outcomes` and `scored`; `season_blocks`: the seasons decided per timing and evidence)
 to `--report` (default `reports/backtest`). The protocol is `inclusive_position`.
+
+### Local reproduction
+
+1. Prepare an offline input snapshot and record its inventory. For each fold, use the real
+   form dated to the draft when available. Explicitly label substitute forms `proxy` and
+   inventory the listed, resolved and unresolved candidates by form and group.
+2. Audit historical editions separately with `baseline_features.event_coverage`. Check both
+   coverage flags and record each repair candidate's disposition. Compare eligible KFGL point
+   outcomes on matched season, edition and player keys before comparing forecasts or picks.
+   Check unmatched keys on both sides and reconcile eligible totals by edition and season. Keep
+   the outcome, forecast and pick comparisons separate in the local ledger.
+3. For each fold, compare the first training season, training and prediction panel membership,
+   earlier history coverage, feeder-tour inclusion and date cutoffs against the frozen run. Hold
+   the estimator, settings and seed fixed. Run the reference training and prediction panels
+   together, then swap in the repaired training panel with the reference prediction panel and
+   swap in the repaired prediction panel with the reference training panel. Compare both controls
+   on common prediction keys and record membership changes separately.
+4. Reproduce event forecasts using the original prior-season purse assumptions and league weights
+   by edition, with complete historical fields for fitting and for any historical-field control.
+   Check the weighted budget. Run `backtest --offline --reference` against read-only frozen
+   reports and write the forecast and pick ledger to a separate directory. Record the explanation
+   or outstanding gap for each discrepancy, including candidate differences. Keep the inputs and
+   detailed ledgers local. Building a new portable archive profile is tracked in #88.
+5. Run `backtest --offline` with a separate evaluation registry and review `coverage.csv`
+   before comparing scores. Use fresh run IDs when input files, scope or model change. Repeat
+   each command on unchanged inputs and compare report bytes, including those of the ledger.
 
 ### Frozen folds and evidence limits
 
@@ -2037,8 +2068,8 @@ ranks. The functions are pure; `fantasygolf backtest` runs them on registered ru
 | name | does |
 |---|---|
 | `ReplayRules(version, basis, calendar, weights, missed_cut=None)` | A rule set: `basis` `historical` or `harmonized` (anything else raises ValueError), `calendar` event_id -> (phase `regular` \| `playoff`, event_class), `weights` KFGL points per eligible dollar by class (finite, >= 0; every calendar class needs one), `missed_cut` as `EventRules`. |
-| `FixedTeam(team_id, evidence, slots)` | An anonymous `team_id`, its `evidence` label (`real` \| `proxy`) and `slots` (slot -> player_id). |
-| `ReplayCoverage(opponents=None, field_size=None)` | The historical field: `opponents` (`team_id`, `phase`, `points`, NaN unknown) and how many opponent teams it has. |
+| `FixedTeam(team_id, evidence, slots)` | An anonymous `team_id`, its `evidence` label (`real` \| `proxy`) and `slots` (slot -> player_id, or `None` for an unfilled required slot). |
+| `ReplayCoverage(opponents=None, field_size=None, payout_gaps=None)` | The opponent totals and field size for ranking. When supplied, `payout_gaps` maps editions that failed the payout audit to their reasons. The other calendar editions passed the audit. |
 | `replay_fixed_team(team, event_outcomes, *, rules, coverage) -> ReplayResult` | The team's points per phase, coverage per calendar event and, when justified, its rank. |
 | `compare_replays(results) -> DataFrame` | Per phase and ordered pair of teams with the same `evidence`, `basis`, `rule_version` and `scope`: `team_id`, `versus`, `evidence`, `basis`, `rule_version`, `phase`, `diff` (points - versus points). |
 | `reconcile_envelope(result, observed: ObservedEnvelope) -> Reconciliation` | Checks a replay against an observed phase total and names every exception. |
@@ -2051,7 +2082,8 @@ ranks. The functions are pure; `fantasygolf backtest` runs them on registered ru
 - The same slots play both phases. A slot earns its player's eligible money at each calendar
   event x the weight of the event's class, into the event's phase. Bonuses and events off the
   calendar earn nothing; missed-cut money is eligible, ineligible, or (no rule, `None`) unknown
-  when paid. A rostered player without a row at an event with rows did not earn there.
+  when paid. A rostered player absent from a complete board earned zero there. Without a payout
+  audit, direct replays infer that an edition with outcome rows has a board.
 - `ReplayResult`: `team_id`, `evidence`, `basis`, `rule_version`, `scope` (always `weighted`:
   the weighted league total over the calendar), `totals` (one row per calendar phase: `phase`,
   `points`, `points_lo`, `points_hi`, `complete`, `rank`, `rank_reason`), `coverage` (one row per
@@ -2061,7 +2093,9 @@ ranks. The functions are pure; `fantasygolf backtest` runs them on registered ru
 - Bounds: a calendar event without outcome rows, or a rostered player's unknown payment there,
   makes the event unavailable and its phase incomplete: `points` NaN, `points_lo` the known
   points (money and weights are never negative), `points_hi` inf. A slot's points are NaN when
-  its phase lacks an event or its player's payment is unknown.
+  its phase lacks an event or its player's payment is unknown. Required slots 1–20 appear in
+  each phase. An omitted or explicitly vacant slot has blank points, is named in `rank_reason`
+  and leaves the phase incomplete with a lower bound from the filled slots.
 - `rank` = 1 + the opponents with strictly more points in the phase, only when the phase is
   complete, `field_size` is known and `opponents` holds exactly that many distinct teams with
   known points in that phase. Otherwise `rank` is NaN and `rank_reason` says why (an incomplete
@@ -2069,6 +2103,7 @@ ranks. The functions are pure; `fantasygolf backtest` runs them on registered ru
   totals never rank the playoff contest.
 - `compare_replays` never pairs results across evidence labels, rule bases, rule versions or
   scopes, and never pairs a team with itself: the same team under two labels is two results.
+  A phase difference is available only when both totals are exact.
 
 ### Reconciliation: `reconcile_envelope`
 
@@ -2099,9 +2134,11 @@ replay instead of the evaluation; run specs and their hashes are unchanged, so t
 and replay as in Research runs. Each rule object has exactly `version`, `basis`, `calendar`
 (event_id -> `[phase, event_class]`), `weights` and `missed_cut`; versions and run_ids are
 distinct. `--reference` refuses an analysis manifest. For every run, `replay_runs` reads its
-registered `picks.csv` (the frozen team: group -> player_id; a group without a pick has no slot)
-and its season's audited payouts in the input root (`CUT` and `MC` are missed cuts, `DNS` rows are
-dropped) and replays it under every rule set with no opponent records. It writes to `--report`:
+registered `picks.csv` and audits the payout evidence for each edition in the rule calendar.
+Only complete boards contribute to the replay. DNS earns zero. The rule set decides whether
+`CUT`, `MC` and `MISSED CUT` money is eligible. A phase with a failed audit or an unfilled
+required slot has a blank total, its known lower bound and an infinite upper bound. An
+unfilled slot appears with blank points and regret. The replay writes to `--report`:
 
 - `fixed_team.csv`: `run_id`, `rule_version`, `basis`, `evidence`, `phase`, `group`, `player_id`,
   `points`, `best` (the highest points among the group's resolved entry-form candidates under
@@ -2248,7 +2285,8 @@ slot when an event started. Nothing here acts on a live league or reads the netw
   offset) and `forecast(revealed, *, decision_at, seed)`, returning draws `draw_id`, `event_id`,
   `player_id`, `points` of the events starting at or after `decision_at`. It forecasts from the
   information revealed by then, never a realized path; `seed` is the replay's, so every policy
-  of one seed sees the same draws.
+  of one seed sees the same draws. A missing forecast is represented by NaN. Direct providers
+  may omit rows for zero points. Registered-run scenarios require explicit forecasts.
 - `observations`: `revealed_at`, `kind` (`result` \| `injury`), `event_id`, `player_id`,
   `points`. A `result` is a player's realized KFGL points at an event; an `injury` is evidence,
   from `revealed_at` on, that the player will not play.
@@ -2260,8 +2298,9 @@ slot when an event started. Nothing here acts on a live league or reads the netw
   the last row was revealed); an event without results is not scored.
 - `hold` never acts. `immediate` acts only at the first decision point: same-group swaps by
   decreasing expected gain (the forecast's mean, over draws, of the incoming player's points
-  minus the incumbent's at the remaining events), positive gains only, at most one per slot,
-  while swaps remain. `wait` keeps its allowance until evidence arrives: at each decision point,
+  minus the incumbent's at the remaining events), using available forecasts for both players.
+  It takes positive gains only, at most one per slot, while swaps remain. `wait` keeps its
+  allowance until evidence arrives: at each decision point,
   an incumbent with injury evidence revealed by then goes, while swaps remain, to the same-group
   player without injury evidence with the highest expected points in that decision's forecast,
   if above 0. A swap the rules refuse (a duplicate, a pending change) is skipped.
@@ -2272,7 +2311,7 @@ slot when an event started. Nothing here acts on a live league or reads the netw
 
 `RunScenarios` centres the draws on a registered run's frozen forecasts: a candidate's expected
 points (`forecasts.csv`) are split over the run's scope events by each event's share of purse x
-weight (a candidate without a forecast is 0), and draw d is that mean x an independent
+weight. Missing forecasts stay unavailable. Draw d is that mean x an independent
 gamma(`SHAPE` 0.5) multiplier, rescaled so each event and player's mean over the `DRAWS` (400)
 draws is exactly the forecast. The draws come from `seed` in one order over the whole calendar,
 so forecasts asked at different times share scenarios; a player with injury evidence draws 0.
@@ -2300,6 +2339,10 @@ the trade taking effect in the playoffs (from the playoff start, below), since t
 from the regular roster; a trade decided after the run's last scope event (no remaining scope
 events).
 
+Absolute modeled totals require forecasts for every held player and event. Paired gains use the
+same draws and cancel shared player holdings at each event. A missing forecast for a changed
+holding leaves the affected gain unavailable. Trade reports show unavailable values as `null`.
+
 ### `fantasygolf backtest` with `policy_replay`
 
 A manifest `{"analysis": "policy_replay", "seasons": [...]}`, each season a trade-check manifest
@@ -2317,13 +2360,16 @@ injury evidence, so `wait` never acts here and equals `hold`. It writes to `--re
 
 - `policy_backtest.csv`: per season, policy and phase, `season`, `policy`, `phase`, `realized`
   (the locked points), `realized_vs_hold` (minus hold's in the same season and phase),
-  `modelled_gain` (the mean over the shared draws of the policy's modelled points minus hold's)
-  and `label`. Regular and playoff points are never summed.
+  `modelled_gain` (the mean paired gain over the shared draws, blank if a changed holding has
+  no forecast) and `label`. Regular and playoff points are reported separately.
 - `policy_backtest_summary.csv`: per policy and phase, `seasons`, `mean_vs_hold` and
-  `sd_vs_hold` (sample sd, ddof 1) of `realized_vs_hold` across seasons.
-- `policy_backtest_limits.csv`: `season`, `limit`, each season's limits as a trade check lists
-  them (an assumed undated action among them), the recorded playoff actions a policy skipped and
-  the `wait` note.
+  `sd_vs_hold` (sample sd, ddof 1) of `realized_vs_hold` across complete phases.
+- `policy_backtest_limits.csv`: `season`, `limit`, including failed payout audits by phase
+  and event, trade-check limits, skipped recorded playoff actions and the `wait` note.
+
+Only events with complete payout evidence supply observations. Documented DNS and missed cuts
+earn zero KFGL points. If any event fails coverage, that season's affected phase has blank
+realized totals and paired gains for all policies.
 
 A manifest without seasons exits 1 and writes nothing.
 
@@ -2333,18 +2379,18 @@ A manifest without seasons exits 1 and writes nothing.
   trade) without `effective_at` or `decision_at` is applied at the first decision point as an
   explicit assumption, and `limits` name it (its kind, slot and incoming player). `points-only`:
   no rules, so allowances are unknown; recorded actions apply as recorded (eligibility only), no
-  swap is evaluated, the trade check's gains, alternatives and `remaining` are null and the
-  backtest's `realized_vs_hold` and `modelled_gain` are 0. Neither label is a historical
-  recommendation.
+  swap is evaluated, the trade check's gains and `remaining` are null, its alternatives are
+  empty, and the backtest's `realized_vs_hold` and `modelled_gain` are 0 for complete phases.
+  Neither label is a historical recommendation.
 - No foresight: a decision reads only observations revealed by its time and the forecast asked
   then; it never reads a later result, a later injury or its own payoff path. The run scenarios
   are frozen at the run's cutoff: results and injuries revealed later update nothing but the
   injury zeroes.
 - Coverage: the draws are independent per player and event, not a joint full-field simulation
-  (a joint simulator can plug in as another provider); only the run's scope events are modelled;
-  candidates without a forecast draw 0; the trade check starts from the regular roster, so a
-  trade or prior action taking effect in the playoffs (a playoff wildcard among them) is
-  refused, not checked; the backtest has no injury evidence, so its `wait` equals `hold`.
+  (a joint simulator can plug in as another provider); only the run's scope events are modelled.
+  The limits report lists candidates with unavailable forecasts. The trade check starts from the
+  regular roster and refuses a trade or prior action taking effect in the playoffs, including
+  playoff wildcards. The backtest has no injury evidence, so its `wait` equals `hold`.
 
 ### Rulings
 
@@ -2409,6 +2455,7 @@ For every phase the policy results model (a regular-only replay needs no playoff
 - `prizes`: an `official` schedule for the phase with numeric amounts and distinct places from 1.
   Approximate (introductory) prize language is not a schedule.
 - `ties`: a recognized tie treatment for the phase.
+- `forecasts`: available modeled points for our entry and its opponents across the draws.
 
 Modes:
 
