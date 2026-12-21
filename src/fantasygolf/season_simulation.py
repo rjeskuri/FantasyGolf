@@ -17,17 +17,29 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from fantasygolf.event_draws import (
+    COVERAGE_COLUMNS,
+    KEY,
+    MODES,
+    EventDraws,
+    format_disposition,
+)
+from fantasygolf.event_draws import (
+    RESULT_COLUMNS as COMMON_RESULT_COLUMNS,
+)
 from fantasygolf.event_scoring import SUPPORTED_FORMATS, EventRules, settle_event
 
-MODES = ("preseason", "actual_field")
-SIMULATED, UNSUPPORTED = "simulated", "unsupported_format"
+ORDERING_VERSION = "round-score-v1"
+MECHANISM_VERSION = "round-score-mechanisms-v1"
 KERNEL_COLUMNS = [
-    "player_id", "status", "position", "rounds_played", "strokes", "cut_strokes",
+    "player_id", "status", "order", "position", "rounds_played", "strokes", "cut_strokes",
     "official_usd", "bonus_usd", "eligible_usd", "points", "available", "reason",
 ]  # fmt: skip
 START_COLUMNS = ["draw_id", "week", "event_id", "player_id", "team_id"]
-RESULT_COLUMNS = [*START_COLUMNS, "skill", *KERNEL_COLUMNS[1:], "rule_version", "format_version"]
-COVERAGE_COLUMNS = ["event_id", "format", "disposition", "reason"]
+RESULT_COLUMNS = [
+    *KEY, "week", *COMMON_RESULT_COLUMNS[len(KEY):],
+    "team_id", "skill", "rounds_played", "strokes", "cut_strokes", "bonus_usd", "format_version",
+]  # fmt: skip
 PATH_KEY = ["draw_id", "player_id", "date"]
 
 
@@ -72,16 +84,6 @@ class EventSpec:
             raise ValueError(f"{self.event_id}: a noise sd must be >= 0")
 
 
-@dataclass(frozen=True, eq=False)
-class EventDraws:
-    """The shared draws schema: `results` one row per start, `coverage` one row per spec."""
-
-    results: pd.DataFrame
-    coverage: pd.DataFrame
-    mode: str
-    seed: int
-
-
 def finish_event(scores: pd.DataFrame, event: EventSpec) -> pd.DataFrame:
     """One row per entrant of `scores` (`player_id`, `round`, `strokes`, plus `team_id` at a team
     event): cut, ties, withdrawals and money from exact round scores (`KERNEL_COLUMNS`)."""
@@ -89,6 +91,8 @@ def finish_event(scores: pd.DataFrame, event: EventSpec) -> pd.DataFrame:
         raise ValueError(f"{event.event_id}: two scores for one player and round")
     if not scores["round"].between(1, event.rounds).all():
         raise ValueError(f"{event.event_id}: a round outside 1..{event.rounds}")
+    if scores.empty:
+        return pd.DataFrame(columns=KERNEL_COLUMNS)
     players = np.array(list(dict.fromkeys(scores["player_id"])), dtype=object)
     strokes = scores.pivot(index="player_id", columns="round", values="strokes")
     strokes = strokes.reindex(index=players, columns=range(1, event.rounds + 1))
@@ -128,6 +132,8 @@ def simulate_season(
     if twice.any():
         row = starts.loc[twice].iloc[0]
         raise ValueError(f"player {row['player_id']} starts twice in week {row['week']}")
+    if starts.duplicated(KEY).any():
+        raise ValueError("fields has a repeated draw_id, event_id, player_id row")
     starts = _with_skill(starts[START_COLUMNS], skill_paths, specs)
 
     parts = [
@@ -141,18 +147,12 @@ def simulate_season(
 
     coverage = pd.DataFrame(
         [
-            (event_id, spec.rules.format, *_disposition(spec.rules))
+            (event_id, spec.rules.format, *format_disposition(spec.rules.format, SUPPORTED_FORMATS))
             for event_id, spec in sorted(specs.items())
         ],
         columns=COVERAGE_COLUMNS,
     )
     return EventDraws(results=results, coverage=coverage, mode=mode, seed=seed)
-
-
-def _disposition(rules: EventRules) -> tuple[str, str]:
-    if rules.format in SUPPORTED_FORMATS:
-        return SIMULATED, ""
-    return UNSUPPORTED, f"unsupported format {rules.format!r}"
 
 
 def _dates(values: pd.Series) -> pd.Series:
@@ -202,7 +202,10 @@ def _simulate_event(rows: pd.DataFrame, spec: EventSpec, seed: int) -> pd.DataFr
         out = pd.concat(frames)
     out = out.drop(columns="player_id")
     return pd.concat([rows, out], axis=1).assign(
-        rule_version=spec.rules.version, format_version=spec.format_version
+        rule_version=spec.rules.version,
+        mechanism_version=MECHANISM_VERSION,
+        ordering_version=ORDERING_VERSION,
+        format_version=spec.format_version,
     )
 
 
@@ -243,13 +246,13 @@ def _strokes(rows: pd.DataFrame, spec: EventSpec, seed: int) -> np.ndarray:
 
 def _unsupported(players: np.ndarray, rules: EventRules) -> pd.DataFrame:
     """No fabricated result: the entrants kept, unavailable, with a reason naming the format."""
-    out = pd.DataFrame({"player_id": players}, columns=KERNEL_COLUMNS)
-    out["status"] = None
-    for column in KERNEL_COLUMNS[2:10]:
-        out[column] = math.nan
-    out["available"] = False
-    out["reason"] = _disposition(rules)[1]
-    return out
+    out = pd.DataFrame(math.nan, index=range(len(players)), columns=KERNEL_COLUMNS)
+    return out.assign(
+        player_id=players,
+        status=None,
+        available=False,
+        reason=format_disposition(rules.format, SUPPORTED_FORMATS)[1],
+    )
 
 
 def _finish(players: np.ndarray, teams, strokes: np.ndarray, event: EventSpec) -> pd.DataFrame:
@@ -259,14 +262,17 @@ def _finish(players: np.ndarray, teams, strokes: np.ndarray, event: EventSpec) -
     played = np.cumprod(~np.isnan(strokes), axis=1).sum(axis=1)  # rounds from 1 to the first gap
     if teams is None:
         unit = np.arange(len(players))
+        unit_ids = players
         unit_played, unit_strokes = played, strokes
     else:  # partners post one best-ball score, through the rounds every partner completed
-        unit = pd.factorize(teams)[0]
+        unit, unit_ids = pd.factorize(teams)
         unit_played = np.full(unit.max() + 1, event.rounds)
         np.minimum.at(unit_played, unit, played)
         unit_strokes = np.full((unit.max() + 1, event.rounds), np.inf)
         np.fmin.at(unit_strokes, unit, strokes)
-    status, position, unit_played, total, cut_strokes = _rank(unit_strokes, unit_played, event)
+    status, order, position, unit_played, total, cut_strokes = _rank(
+        unit_strokes, unit_played, unit_ids, event
+    )
 
     finishes = pd.DataFrame(
         {"player_id": players, "position": position[unit], "status": status[unit]}
@@ -281,6 +287,7 @@ def _finish(players: np.ndarray, teams, strokes: np.ndarray, event: EventSpec) -
         {
             "player_id": players,
             "status": status[unit],
+            "order": order[unit],
             "position": position[unit],
             "rounds_played": unit_played[unit],
             "strokes": total[unit],
@@ -296,8 +303,8 @@ def _finish(players: np.ndarray, teams, strokes: np.ndarray, event: EventSpec) -
     )
 
 
-def _rank(strokes: np.ndarray, played: np.ndarray, event: EventSpec):
-    """Per unit: status, tied-best position, rounds played, total strokes and cut strokes."""
+def _rank(strokes: np.ndarray, played: np.ndarray, unit_ids: np.ndarray, event: EventSpec):
+    """Per unit: status, order, tied-best position, rounds played, total and cut strokes."""
     rounds, cut = event.rounds, event.cut
     live = np.where(np.arange(rounds) < played[:, None], strokes, 0.0)
     missed = np.zeros(len(played), dtype=bool)
@@ -314,5 +321,12 @@ def _rank(strokes: np.ndarray, played: np.ndarray, event: EventSpec):
     total = np.where(played > 0, kept, math.nan)
     ahead = np.searchsorted(np.sort(total[finished]), total, side="left")
     position = np.where(finished, 1.0 + ahead, math.nan)
+    # Finishers come first, then missed cuts. Break equal scores by ID for the ordinal only.
+    ranked = np.flatnonzero(finished | missed)
+    scores = np.where(missed, cut_strokes, total)
+    sort_keys = (unit_ids[ranked].astype(str), scores[ranked], missed[ranked])
+    ranked = ranked[np.lexsort(sort_keys)]
+    order = np.full(len(played), math.nan)
+    order[ranked] = np.arange(1, len(ranked) + 1)
     status = np.where(missed, "cut", np.where(finished, "finished", "withdrawn")).astype(object)
-    return status, position, played, total, cut_strokes
+    return status, order, position, played, total, cut_strokes

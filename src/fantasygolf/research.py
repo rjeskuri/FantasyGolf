@@ -5,7 +5,7 @@ writes `forecasts.csv`, `picks.csv` and `manifest.json` there. A registered run 
 again, it replays and must reproduce its outputs byte for byte; a changed spec, input file or
 model needs a new `run_id`. `reproduce` checks registered runs against frozen reference reports
 and writes a discrepancy ledger; `evaluate_runs` scores registered runs against their seasons'
-outcomes with `research_evaluation.evaluate`; `register_draws` registers season-simulation draws
+outcomes with `research_evaluation.evaluate`; `register_draws` registers full-field draws
 under their identity. docs/design.md (Research runs, Backtest evaluation) documents the spec, the
 outputs, the hashes, the labels and the exploratory and prospective status.
 """
@@ -24,21 +24,21 @@ from pathlib import Path
 import pandas as pd
 
 import fantasygolf
-from fantasygolf import baseline_features, baseline_models, pl_forecast
+from fantasygolf import baseline_features, baseline_models, pl_forecast, season_simulation
 from fantasygolf.baseline_features import build_features
 from fantasygolf.baseline_models import METHODS, ForecastScope, forecast
 from fantasygolf.entry_form import GROUPS
+from fantasygolf.event_draws import KEY, EventDraws
 from fantasygolf.picks import rank_tiers
 from fantasygolf.research_evaluation import evaluate
 from fantasygolf.research_inputs import InputBundle, load_inputs
-from fantasygolf.season_simulation import EventDraws
 
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.csv"
 PICKS = "picks.csv"
 DRAWS = "draws.csv"
 COVERAGE = "coverage.csv"
-DRAW_KEY = ("seed", "draw_id", "event_id", "player_id")  # what picks and policies join draws on
+DRAW_KEY = ("seed", *KEY)  # what picks and policies join draws on
 STATUSES = ("exploratory", "prospective")
 REQUIRED = ("run_id", "input_root", "method", "cutoff", "seed", "scope")
 # Optional labels and their values, the first the default: a run forecasts from its cutoff, and
@@ -70,7 +70,10 @@ RTOL, ATOL = 1e-6, 1e-6
 # Full-field simulators a comparison may run, by name. Each takes fields keyed draw_id, event_id,
 # player_id: an actual field repeated in every draw (`timing` diagnostic) or preseason joint
 # fields from `weekly_choice.sample_fields`, and returns `EventDraws` under the same keys.
-SIMULATORS = {pl_forecast.ORDERING_VERSION: pl_forecast.simulate_pl}
+SIMULATORS = {
+    pl_forecast.ORDERING_VERSION: pl_forecast.simulate_pl,
+    season_simulation.ORDERING_VERSION: season_simulation.simulate_season,
+}
 TOLERANCE = "|reproduced - reference| <= atol + rtol x |reference|, in the reference column's unit"
 LEDGER = [
     "run_id", "season", "method", "kind", "group", "entry_name", "player_id",
@@ -91,25 +94,31 @@ def register_run(spec: dict, root: Path) -> Path:
 
 
 def register_draws(draws: EventDraws, root: Path, name: str) -> Path:
-    """Register season-simulation draws as `root/<name>/`: `draws.csv` (the results, sorted by
-    their identity `DRAW_KEY`), `coverage.csv` and `manifest.json` (mode, seed, key, rule and
-    format versions, file name -> sha256). The same draws again rewrite nothing; other draws
+    """Register full-field draws as `root/<name>/`: `draws.csv` (the results, sorted by
+    their identity `DRAW_KEY`), `coverage.csv` and `manifest.json` (mode, seed, key, versions,
+    file name -> sha256). The same draws again rewrite nothing; other draws
     under a registered name raise ValueError."""
     if not RUN_ID.fullmatch(name):
         raise ValueError(f"name must match {RUN_ID.pattern}, got {name!r}")
+    if draws.seed is None:
+        raise ValueError("draws need a seed for registration")
     results = draws.results.assign(seed=int(draws.seed))
     results = results[[*DRAW_KEY, *(c for c in draws.results.columns if c not in DRAW_KEY)]]
     files = {
         DRAWS: _csv(results.sort_values(list(DRAW_KEY), kind="stable")),
         COVERAGE: _csv(draws.coverage.sort_values("event_id", kind="stable")),
     }
+    versions = {
+        f"{column}s": sorted(results[column].dropna().unique().tolist())
+        for column in ("rule_version", "mechanism_version", "ordering_version", "format_version")
+        if column in results
+    }
     manifest = {
         "name": name,
         "mode": draws.mode,
         "seed": int(draws.seed),
         "key": list(DRAW_KEY),
-        "rule_versions": sorted(results["rule_version"].dropna().unique().tolist()),
-        "format_versions": sorted(results["format_version"].dropna().unique().tolist()),
+        **versions,
         "outputs": {file: _sha(data) for file, data in files.items()},
     }
     directory = Path(root) / name
