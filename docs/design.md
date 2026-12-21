@@ -1131,13 +1131,13 @@ forecasts through one interface, from the same candidates, events, weights and p
 model of `event_forecast.event_frames` and `run_events`, and the weekly cap of
 `opportunity.simultaneous_events`. Reporting, backtest tables, intervals, dashboards and the
 attempt model stay behind. The frozen benchmarks import only the feature and input bundles
-from the package. The opt-in pooled challenger loads its own model on demand.
+from the package. The opt-in earnings share challengers load their models on demand.
 
 ### Public interface
 
 | name | does |
 |---|---|
-| `forecast(features: FeatureBundle, *, method: str, fit_before: str, seed: int, inputs: InputBundle, scope: ForecastScope) -> ForecastBundle` | Fits `method` on the seasons before the forecast season and forecasts every candidate at every scope event. An unknown method, or a `fit_before` that is not an ISO date, raises `ValueError`. `seed` is part of the common interface; no benchmark samples, so it changes nothing. |
+| `forecast(features: FeatureBundle, *, method: str, fit_before: str, seed: int, inputs: InputBundle, scope: ForecastScope) -> ForecastBundle` | Fits `method` on the seasons before the forecast season and returns every candidate and scope event. An unknown method or a `fit_before` that is not an ISO date raises `ValueError`. `seed` controls the boosted fit. |
 | `ForecastScope` | Frozen dataclass: `candidates` (tuple of player ids, the rows of every output) and `events` (DataFrame of the forecast season's events: `event_id`, `start_date`, `purse`, the purse assumption, and `weight`, the KFGL weight). |
 | `ForecastBundle` | Frozen dataclass: `method`, `season` (int), `selected` (incumbent-v1's season model, `None` for other methods), `players`, `events`, `unavailable` (below). |
 | `event_points(p_start, conditional_share, purse, weight)` | p_start x conditional_share x purse x weight, on scalars or aligned Series. |
@@ -1153,6 +1153,8 @@ from the package. The opt-in pooled challenger loads its own model on demand.
 | `earnings-lag1` | none: last season's `lag1_share_bps` | lag1 share x budget / 1e4 |
 | `earnings-rolling` | none: `rolling_share_bps`, (4 x lag1 + 2 x lag2 + lag3) / 7 | rolling share x budget / 1e4 |
 | `pooled-share-v1` | shared ridge on complete earlier-season `share_bps`, plus shrunken pathway deviations | share x budget / 1e4 |
+| `boosted-share-v1` | shallow histogram gradient boosting with Poisson loss on the same labels | share x budget / 1e4 |
+| `blend-share-v1` | equal weights on `pooled-share-v1` and `boosted-share-v1` | arithmetic mean of the two priced season expectations |
 
 The budget is sum(purse x weight) over `scope.events`, the same for every method.
 
@@ -1318,13 +1320,25 @@ date. Give a skill contrast weight `1 / (1 + (sd / 2)²)` around a center learne
 with those weights. Missing skill has neutral contrast and its own observation flag.
 
 The forecast's `diagnostics` and the registered `pooled-evidence.json` show training seasons and
-counts, the shared fit and pathway counts, weights and deviations. Backtests with a scored pooled
-run report season-point MAE and RMSE in `cohort_scores.csv` for candidates with finite forecasts
-from every method entered in that season, timing and evidence comparison. A method with only
-missing season forecasts leaves that comparison without cohort scores. The overlapping
-groups use preseason inputs. Limited history means fewer than two ranked seasons. Feeder means
-recent feeder or known graduate evidence. Extreme input means prior share at least 500 bps or
-age below 20 or at least 50. Cohort membership comes from the pooled run's decision evidence.
+counts, the shared fit and pathway counts, weights and deviations.
+
+### Boosted earnings shares and equal-weight blend
+
+`boosted-share-v1` shares the pooled model's eligible labels, evidence masking, decision-time
+skill inputs and candidate support rules. Histogram boosting drops inputs with no training
+observations and learns bin edges and missing-value routing from eligible training rows.
+The fixed settings use Poisson loss, 100 iterations, learning rate 0.05, depth 2, up to four
+leaves per tree, at least 15 rows per leaf, L2 regularization 10 and 64 bins. The fit has early
+stopping disabled and takes the registered seed modulo 2³².
+A fold with only zero labels predicts zero for supported candidates.
+
+`blend-share-v1` prices each component for the same scope and averages the two finite results
+with weights 0.5 and 0.5. For candidates with a feature row, the forecast reason identifies
+any component that lacks support.
+Both challengers output season-point expectations. Start probabilities, event payouts, intervals
+and draws are unavailable. Their diagnostics record training seasons, row and skill counts,
+the boosting configuration and, for the blend, both component fits and weights. Register either
+challenger explicitly through its method name.
 
 ## Research runs (`fantasygolf.research`)
 
@@ -1391,7 +1405,7 @@ it establishes about the original draft.
 - `comparison_key`: sha256 of the canonical JSON of what methods must share to be compared: the
   season, the scope events sorted by `event_id` (purse assumptions and weights included), the
   entry form's resolved `(group, player_id)` pairs and the scoring and availability rules.
-  Explicit targets also include the cutoff with its time and offset as supplied. The key stays
+  It includes the cutoff as supplied, with time and offset for explicit targets. The key stays
   independent of method, seed, `run_id` and labels. Backtest recomputes it on replay.
 
 Frozen runs compare on their resolved scope, purse provenance, cutoff and mapped access claims.
@@ -1420,7 +1434,7 @@ give identical bytes.
 | hash | sha256 of (canonical JSON, sorted keys) |
 |---|---|
 | `inputs` | every file `load_inputs` read, path -> sha256 of its bytes (its `inventory`) |
-| `model` | the method, the feature mode and the sources of `baseline_features` and `baseline_models` |
+| `model` | the method, feature mode and model sources, including the share fit, round-skill and circuit-transfer sources for the earnings share methods |
 | `rules` | the season, the scope and the pick rule |
 | `code` | every `.py` file of the installed `fantasygolf` package |
 | `environment` | the Python implementation and version, platform and the versions of duckdb, numpy, pandas, scikit-learn and scipy |
@@ -1477,6 +1491,51 @@ agree.
 
 The reports forecast each season's own entry form, so a reproduction spec per season points at
 an input root whose `manual/entry_form.xlsx` is that season's form.
+
+### Archived training profile
+
+From a clean checkout, stage the owner’s offline package under `data/private/`. Put each form’s
+input tree in `archive/2024`, `archive/2025` or `archive/2026`. Stage the read-only DuckDB,
+form, reviewed form overrides, graduate, card and status CSVs, raw college classes, feeder
+player directories and finals, calendars, and original payout boards and field corrections at
+their input paths. Use `raw/pgatour-public/2026/schedule.json` for the 2026 calendar.
+[Input paths and capture formats](data-source.md#portable-baseline-inputs)
+
+The owner supplies one `archived-sources.json` in each input tree. Create and retain the
+coverage and disposition entries when reviewing the original source package, before staging
+the files in the checkout. The manifest uses these keys.
+
+| Key | JSON value and source |
+|---|---|
+| `expected_sources` | Array of relative paths exported from the reviewed source package. Include the whole benchmark inventory, especially standalone sources such as `manual/tour_graduates.csv`, player directories, field corrections and selected payout repairs. Keep this list when a staging copy is incomplete. |
+| `required` | Array of relative paths staged for the run, normally the same list. The loader hashes each file and requires the database, form, cards and a college CSV. Retained feeder finals and payouts must have calendar entries even if a calendar is omitted from this list. An early year with no observed payouts needs no substitute calendar or synthetic results. |
+| `excluded_editions` | Array of PGA edition IDs excluded from annual scope. Use the owner’s reviewed early-edition dispositions, identified by comparing the historical calendars with the retained payout boards and auditing paid identities and totals against the purse or official total. The benchmark excludes 37 editions lacking payout boards, 16 with unreconciled payouts and eight with unresolved paid identities. |
+| `unlinked_unpaid_editions` | Array of retained edition IDs with reconciled money and unresolved unpaid entrants, identified from the original boards after applying reviewed identity and finish corrections. The 43 benchmark editions supply annual counts for identified players. The event fit still requires complete fields. |
+| `paid_totals` | Object mapping edition IDs to the relative paths of raw Official Money leaderboards. The owner supplies the three 2026 checks from the archive's payout review. The loader reconciles each board to its recorded total to the cent. |
+| `retrospective_closes` | Object mapping feeder-final paths to lowercase SHA-256 digests of the original JSON envelopes. For this diagnostic replay, the owner reviews finals captured after the last benchmark cutoff whose calendar close was in an earlier year. Use the calendar and envelope `downloaded` timestamp to identify those finals and `shasum -a 256` on each original file. The loader records the assumed close and verifies the digest. |
+
+The date of a recorded feeder observation controls its availability by default. Its event
+close determines the season it describes. The digest-bound exception assumes the designated
+retrospective finals were observable at close. Raw college links use archived directory
+identities and feeder names observable by the class evidence date. A form override establishes
+the identity of a form entry. The dated replay leaves one 2021 class link unresolved because
+the first matching feeder result closed in 2022. This changes forecasts from fits that use
+college strength. The profile requires diagnostic timing.
+
+In `data/private/archive-runs.json`, use the owner’s archived prior-purse scope and each
+corresponding input tree (for example, `"input_root": "archive/2024"`). Set
+`"input_profile": "archived-v1"`, `"evidence": "real"`, seed 11, the target season and its
+January 1 UTC cutoff. Fit from 2014 onward. Earlier payouts supply lags and earlier skill
+seasons count toward experience. The first rolling share is unavailable if its third payout
+lag predates the archive.
+
+Use the README backtest command for lagged earnings, rolling earnings, event-base and five
+incumbent specs per form. Set `season_estimator` to `shared_core`, `shared_pathways`,
+`interactions` or `separate` in the four fixed fits and omit it for automatic selection.
+Use the frozen forecast and pick CSVs only as ledger references. The existing-field,
+world-top-50 and combined event columns require separate access evidence. For challenger
+scoring, use the same archive bytes and scope and run backtest without `--reference`.
+Report portable-profile comparisons in a separate registry and ledger.
 
 ### Rulings
 
@@ -1538,8 +1597,8 @@ forecast at an event with outcomes but without his own row did not enter.
   `preseason` is made at the draft cutoff, `diagnostic` conditional on hindsight; `real` scores
   the season's actual entry form, `proxy` another one.
 - Common set: in each timing, evidence and season, the methods with season rows are compared on
-  the group candidates every one of them forecasts. A candidate one lacks is dropped for all and
-  listed with the methods that lack him.
+  group candidates with finite forecasts from every method, including methods with only missing
+  forecasts. Each excluded candidate is listed with the methods that lack a finite forecast.
 - Decision: per method and group, the kept candidate with the highest `expected_points`, equal
   forecasts to the lower `player_id`; `points` is his realized season value, `best` the highest
   among the kept candidates and `regret` = best - points. On one common set `best` is shared, so
@@ -1567,7 +1626,15 @@ forecast at an event with outcomes but without his own row did not enter.
 - `summary`: per method and labels, `seasons`, `points_mean`, `points_se`, `regret_mean`,
   `regret_se`.
 - `pairs`: per labels and ordered pair `method` != `versus`, their common `seasons`,
-  `points_diff_mean` and `points_diff_se` of the season-total differences.
+  `points_diff_mean`, `points_diff_se`, `regret_diff_mean` and `regret_diff_se` of the paired
+  season-total differences.
+- `cohort_scores.csv` gives season-point MAE, RMSE and sample counts on the common candidates
+  whenever a scored share-method run supplies membership. The overlapping groups are defined
+  before outcomes. Limited history means fewer than two ranked seasons. Feeder means recent
+  feeder or known graduate evidence. Extreme input means prior share of at least 500 bps or age
+  below 20 or at least 50. For extreme inputs, `overprediction` averages the positive part of
+  forecast minus realized points, counting undershoots as zero. Empty cohorts have status
+  `unsupported`, count zero and a blank value.
 
 ### `fantasygolf backtest`
 
@@ -1595,6 +1662,49 @@ and `evaluation.json` (`protocol`, `runs`: each run's `run_id`,
 `method`, `cutoff`, `season`, `timing`, `evidence`, `comparison_key`, `status`, `events`,
 `events_with_outcomes` and `scored`; `season_blocks`: the seasons decided per timing and evidence)
 to `--report` (default `reports/backtest`). The protocol is `inclusive_position`.
+
+For a local expanding-window comparison, give the incumbent, pooled, boosted and blend runs
+the same decision cutoff, candidate form, event scope, purse assumptions, weights and evidence
+labels in each season. Run `fantasygolf backtest --offline` with the comparison manifest and
+private output directories. Review the registered fit evidence (`pooled-evidence.json`,
+`boosted-evidence.json`, `blend-evidence.json`), `coverage.csv` for missing payouts,
+`common_set.csv` for exclusions and `cohort_scores.csv` for rookie and extreme-input support.
+Use `pairs.csv` for season-block uncertainty and `scores.csv` for error and calibration support.
+
+`research_inputs.load_inputs` supplies neither `rounds` nor `round_skill`, so use the registry
+above for the baseline-only comparison and run the added-rounds comparison in Python.
+
+1. For each frozen decision, build the panel with `baseline_features.build_features`, using
+   `mode="complete-coverage"` and the same decision cutoff and target season. Normalize the
+   base and genuinely new rounds to the Circuit transfer and Round skill schema. Use an empty
+   frame with that schema if there are no base rounds. Preserve `InputBundle.inventory` and
+   record the round source hashes privately. Apply each feature fold's round-date and source
+   availability cutoffs from Pooled earnings shares before calling
+   `circuit_transfer.audit_added_inputs(base_rounds, new_rounds, fit_before=fit_day)`, where
+   `fit_day` is the fold's cutoff date. The audit summarizes the supplied rows.
+2. To repeat the comparison as a whole graduating-class holdout, freeze the resolved class IDs
+   from evidence available at the decision, such as the target panel's `known_graduate` rows.
+   Remove all their round observations by `player_id` from both variants before any transfer or
+   skill fit, including fits for earlier feature folds. In a copy of `FeatureBundle.labels`, set
+   their earlier `share_bps` to missing. Keep their candidate and prediction rows in both variants.
+3. For each variant, use `dataclasses.replace` on the `InputBundle` with a copy of its `features`
+   mapping plus `rounds` (base or base plus additions). The share methods call
+   `circuit_transfer.fit_transfer` and `round_skill.fit_round_skill` on eligible rounds for
+   each feature fold. To supply estimates yourself, call those functions in that order on the
+   same eligible fold rows and add `round_skill` instead, using the latest player posterior
+   with drift through the decision and the dated schema above. Call `baseline_models.forecast`
+   with the panel and each variant's bundle, holding the method, `fit_before`, seed and
+   `ForecastScope` fixed.
+4. Feed both `ForecastBundle.players` tables to `research_evaluation.evaluate` as season rows
+   with distinct `method` labels for the variants and the same `timing`, `evidence` and
+   `comparison_key` per season. Use `protocol={"top_k_ties": "inclusive_position"}` and the same
+   groups and weighted outcomes. Pass the diagnostics' `evaluation_cohorts` as a `cohorts` frame
+   with `timing`, `evidence`, `season`, `cohort` and `player_id`. Use
+   `baseline_features.event_coverage` to check the frozen scope's payouts. Score only folds with
+   complete payouts and eligible added evidence. Retain missing forecasts so `common_set` records
+   their exclusions. If the added snapshots were unavailable at every historical cutoff, report
+   no historical accuracy support. At a later decision, compare forecast support and expected
+   points. Score accuracy once eligible outcomes are available.
 
 ### Local reproduction
 

@@ -1,18 +1,31 @@
-"""Preseason earnings shares with a shared ridge fit and shrunken pathway residuals."""
+"""Preseason earnings shares from pooled ridge and shallow Poisson boosting."""
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 
 from fantasygolf.baseline_features import COMPLETE, CORE, FEEDER, KEY
+from fantasygolf.baseline_models import BOOSTED, POOLED
 from fantasygolf.circuit_transfer import fit_transfer
 from fantasygolf.round_skill import DAYS_PER_YEAR, fit_round_skill
 
 RIDGE = 20.0
 PATHWAY_PRIOR_ROWS = 20.0
 SKILL_SCALE = 2.0  # strokes
+BOOSTING = {
+    "loss": "poisson",
+    "learning_rate": 0.05,
+    "max_iter": 100,
+    "max_depth": 2,
+    "max_leaf_nodes": 4,
+    "min_samples_leaf": 15,
+    "l2_regularization": 10.0,
+    "max_bins": 64,
+    "early_stopping": False,
+}
 
 
 def _dates(values, zone):
@@ -104,17 +117,21 @@ def _evaluation_cohorts(test):
     return {group: sorted(test.loc[mask, "player_id"]) for group, mask in groups.items()}
 
 
-def fit_shares(data, features, inputs, season, cutoff, candidates):
-    """Return shares by player and the evidence behind the current earnings fit."""
+def fit_shares(data, features, inputs, season, cutoff, candidates, *, components, seed):
+    """Fit the requested components on one cutoff-scoped design."""
     test = data.loc[data["year"].eq(season)]
     train = data.loc[
         data["year"].lt(season) & data["share_bps"].ge(0) & np.isfinite(data["share_bps"])
     ]
     cohorts = _evaluation_cohorts(test.loc[test["player_id"].isin(candidates)])
-    diagnostics = {"evaluation_cohorts": cohorts, "unavailable": None}
+    fits = {name: {"unavailable": None} for name in components}
+    if BOOSTED in fits:
+        fits[BOOSTED]["configuration"] = {**BOOSTING, "random_state": seed % 2**32}
+    diagnostics = {"evaluation_cohorts": cohorts, "components": fits}
     if features.mode != COMPLETE or train.empty:
-        diagnostics["unavailable"] = "no complete earlier-season earnings to fit pooled-share-v1"
-        return pd.Series(np.nan, index=test["player_id"]), diagnostics
+        for name, fit in fits.items():
+            fit["unavailable"] = f"no complete earlier-season earnings to fit {name}"
+        return {name: pd.Series(np.nan, index=test["player_id"]) for name in fits}, diagnostics
 
     rows = pd.concat([train, test])
     decision = pd.Timestamp(features.decision_at or cutoff)
@@ -137,6 +154,28 @@ def fit_shares(data, features, inputs, season, cutoff, candidates):
     skill_center = (skill["mean"] * reliability).loc[train.index].sum() / (training_weight or 1)
     design["round_skill"] = ((skill_center - skill["mean"]) * reliability).fillna(0.0)
     design["round_skill_observed"] = skill["mean"].notna().astype(float)
+    supported = (
+        test["prior_activity"].eq(1)
+        | test["recent_feeder"].eq(1)
+        | skill.loc[test.index, "mean"].notna()
+    )
+    shares = {}
+    for name, fit in fits.items():
+        fit.update(
+            training_rows=len(train),
+            training_seasons=sorted(train["year"].unique().tolist()),
+            skill_rows=int(design.loc[train.index, "round_skill_observed"].sum()),
+        )
+        if name == POOLED:
+            share = _pooled_fit(design, train, test, fit)
+        else:
+            share = _boosted_fit(design, train, test, fit)
+        share = share.where(supported).mask(test["last_status"].eq("deceased"), 0.0)
+        shares[name] = share.set_axis(test["player_id"])
+    return shares, diagnostics
+
+
+def _pooled_fit(design, train, test, diagnostics):
     imputer = SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)
     scaler = StandardScaler()
     x = scaler.fit_transform(imputer.fit_transform(design.loc[train.index]))
@@ -145,22 +184,25 @@ def fit_shares(data, features, inputs, season, cutoff, candidates):
     residuals["weight"] = residuals["size"] / (residuals["size"] + PATHWAY_PRIOR_ROWS)
     residuals["deviation_bps"] = residuals["sum"] / (residuals["size"] + PATHWAY_PRIOR_ROWS)
     diagnostics.update(
-        training_rows=len(train),
-        training_seasons=sorted(train["year"].unique().tolist()),
-        skill_rows=int(design.loc[train.index, "round_skill_observed"].sum()),
         shared_intercept_bps=float(fit.intercept_),
         shared_coefficients=dict(zip(imputer.get_feature_names_out(), fit.coef_, strict=True)),
         pathways=residuals.drop(columns="sum").to_dict(orient="index"),
     )
-    share = pd.Series(np.nan, index=test.index)
-    if not test.empty:
-        shared = fit.predict(scaler.transform(imputer.transform(design.loc[test.index])))
-        deviation = test["cohort"].map(residuals["deviation_bps"]).fillna(0)
-        supported = (
-            test["prior_activity"].eq(1)
-            | test["recent_feeder"].eq(1)
-            | skill.loc[test.index, "mean"].notna()
-        )
-        share = (shared + deviation).clip(lower=0).where(supported)
-    share = share.mask(test["last_status"].eq("deceased"), 0.0)
-    return share.set_axis(test["player_id"]), diagnostics
+    if test.empty:
+        return pd.Series(np.nan, index=test.index)
+    shared = fit.predict(scaler.transform(imputer.transform(design.loc[test.index])))
+    deviation = test["cohort"].map(residuals["deviation_bps"]).fillna(0)
+    return (shared + deviation).clip(lower=0)
+
+
+def _boosted_fit(design, train, test, diagnostics):
+    if not train["share_bps"].gt(0).any():
+        diagnostics["fit"] = "constant zero from all-zero training shares"
+        return pd.Series(0.0, index=test.index)
+    observed = design.loc[train.index].dropna(axis=1, how="all")
+    diagnostics["features"] = observed.columns.tolist()
+    model = HistGradientBoostingRegressor(**diagnostics["configuration"])
+    model.fit(observed, train["share_bps"])
+    if test.empty:
+        return pd.Series(np.nan, index=test.index)
+    return pd.Series(model.predict(design.loc[test.index, observed.columns]), index=test.index)

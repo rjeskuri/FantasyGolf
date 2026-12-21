@@ -9,7 +9,7 @@ models with the `career_analysis` selection), `event-base-v1` (the reference
 (Baseline models) documents the models, the fit cutoffs and the input and output contracts.
 
 `weekly-choice-v1` shares the event model's conditional payout and uses weekly start choices.
-`pooled-share-v1` loads its seasonal challenger implementation on demand.
+The pooled, boosted and blended seasonal challengers load their implementation on demand.
 """
 
 from __future__ import annotations
@@ -38,16 +38,19 @@ from fantasygolf.baseline_features import (
     _counted_events,
     _historical_coverage,
 )
-from fantasygolf.research_inputs import InputBundle
+from fantasygolf.research_inputs import ARCHIVED, InputBundle
 
 INCUMBENT = "incumbent-v1"
 EVENT_BASE = "event-base-v1"
 CAPPED = "opportunity-capped-v1"
 POOLED = "pooled-share-v1"
+BOOSTED = "boosted-share-v1"
+BLEND = "blend-share-v1"
+SHARE_METHODS = (POOLED, BOOSTED, BLEND)
 WEEKLY = "weekly-choice-v1"
 EARNINGS = {"earnings-lag1": "lag1_share_bps", "earnings-rolling": "rolling_share_bps"}
-METHODS = (INCUMBENT, EVENT_BASE, *EARNINGS, CAPPED, POOLED, WEEKLY)
-SEASONAL = (INCUMBENT, *EARNINGS, POOLED)
+METHODS = (INCUMBENT, EVENT_BASE, *EARNINGS, CAPPED, *SHARE_METHODS, WEEKLY)
+SEASONAL = (INCUMBENT, *EARNINGS, *SHARE_METHODS)
 
 # incumbent-v1, frozen from the reference `pathways.compare` and `career_analysis.run`.
 SUBMODELS = ("shared_core", "shared_pathways", "interactions", "separate")
@@ -99,7 +102,7 @@ class ForecastBundle:
     `points_if_started`, `expected_points`, `reason`). `unavailable` maps `<table>.<column>` for
     every value column the method never fills, and `draws`, to why; a row's `reason` explains its
     other missing values. `selected` is incumbent-v1's season model, None for other methods.
-    `diagnostics` carries the pooled fit's evidence, and `weekly_choices` carries the weekly
+    `diagnostics` carries the share fits' evidence, and `weekly_choices` carries the weekly
     model's player-week probabilities when available."""
 
     method: str
@@ -134,18 +137,25 @@ def forecast(
     seed: int,
     inputs: InputBundle,
     scope: ForecastScope,
+    season_estimator: str | None = None,
     access: pd.DataFrame | None = None,
 ) -> ForecastBundle:
     """Forecast the first season starting on or after `fit_before` (an ISO date) with `method`,
     fitted only on earlier seasons. `features` is `build_features(inputs, ...)`'s bundle; `seed`
-    is accepted for the common interface. `access` holds any frozen player/event statuses."""
+    seeds the boosted fit. `access` holds any frozen player/event statuses.
+    `season_estimator` can fix the archived incumbent's fit for reproduction."""
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}, got {method!r}")
     cutoff = date.fromisoformat(fit_before)
     complete = features.mode == COMPLETE
+    archived = inputs.input_profile == ARCHIVED
     season = cutoff.year if (cutoff.month, cutoff.day) == (1, 1) else cutoff.year + 1
     data = features.features.merge(features.labels[[*KEY, "share_bps"]], on=KEY, validate="1:1")
     data = data.loc[data["year"].le(season)].reset_index(drop=True)
+    if archived and method not in SHARE_METHODS:
+        # The archive's estimators filled structural feature gaps, keeping label gaps masked.
+        columns = _columns("interactions")
+        data[columns] = data[columns].fillna(0)
     current = data.loc[data["year"].eq(season)].set_index("player_id")
     event_columns = ["event_id", "start_date", "purse", "weight"]
     if "event_class" in scope.events:
@@ -166,29 +176,28 @@ def forecast(
     choices = None
     if method in SEASONAL:
         if method == INCUMBENT:
-            selected = _select(data, season, complete=complete)
+            fit_options = {"complete": complete, "archived": archived}
+            selected = season_estimator or _select(data, season, **fit_options)
             share = (
-                _season_shares(data, season, selected, complete=complete)
+                _season_shares(data, season, selected, **fit_options)
                 if selected
                 else pd.Series(np.nan, index=current.index)
             )
             players.loc[known & players["player_id"].map(share).isna(), "reason"] = (
                 "insufficient complete seasons to fit the season model"
             )
-        elif method == POOLED:
-            from fantasygolf.pooled_share import fit_shares
-
-            share, diagnostics = fit_shares(
-                data, features, inputs, season, cutoff, scope.candidates
+            players["expected_points"] = players["player_id"].map(share) * budget / 1e4
+        elif method in SHARE_METHODS:
+            points, diagnostics = _share_points(
+                data, features, inputs, season, cutoff, players, budget, method=method, seed=seed
             )
-            gap = known & players["player_id"].map(share).isna()
-            players.loc[gap, "reason"] = diagnostics["unavailable"] or "no preseason evidence"
+            players["expected_points"] = points
         else:
             column = EARNINGS[method]
             share = current[column].mask(current["last_status"].eq("deceased"), 0.0)
             gap = players["player_id"].map(share).isna() & known
             players.loc[gap, "reason"] = f"no {column}"
-        players["expected_points"] = players["player_id"].map(share) * budget / 1e4
+            players["expected_points"] = players["player_id"].map(share) * budget / 1e4
         players["expected_starts"] = np.nan
         events[EVENT_VALUES] = np.nan
         unavailable = dict.fromkeys(
@@ -248,7 +257,7 @@ def forecast(
         "no benchmark draws joint outcomes: its event probabilities are marginal, "
         "and the capped benchmark only caps them per week"
     )
-    if method == POOLED:
+    if method in SHARE_METHODS:
         unavailable["draws"] = f"{method} forecasts only season expectations"
     return ForecastBundle(
         method=method,
@@ -260,6 +269,40 @@ def forecast(
         diagnostics=diagnostics,
         weekly_choices=choices,
     )
+
+
+def _share_points(data, features, inputs, season, cutoff, players, budget, *, method, seed):
+    from fantasygolf.pooled_share import fit_shares
+
+    components = (POOLED, BOOSTED) if method == BLEND else (method,)
+    shares, diagnostics = fit_shares(
+        data,
+        features,
+        inputs,
+        season,
+        cutoff,
+        players["player_id"],
+        components=components,
+        seed=seed,
+    )
+    fits = diagnostics.pop("components")
+    priced = pd.DataFrame(
+        {name: players["player_id"].map(share) * budget / 1e4 for name, share in shares.items()}
+    )
+    if method != BLEND:
+        gap = players["reason"].eq("") & players["player_id"].map(shares[method]).isna()
+        players.loc[gap, "reason"] = fits[method]["unavailable"] or "no preseason evidence"
+        return priced[method], {**diagnostics, **fits[method]}
+
+    priced = priced.where(np.isfinite(priced))
+    known = players["reason"].eq("")
+    for name in components:
+        gap = known & priced[name].isna()
+        reason = fits[name]["unavailable"] or "no supported preseason expectation"
+        players.loc[gap, "reason"] += f"{name} has {reason}. "
+    players["reason"] = players["reason"].str.rstrip()
+    diagnostics.update(components=fits, weights=dict.fromkeys(components, 0.5))
+    return priced.mean(axis=1, skipna=False), diagnostics
 
 
 # --- incumbent-v1 -------------------------------------------------------------------------------
@@ -282,7 +325,7 @@ def _preprocessing(complete: bool) -> tuple:
     return scaler
 
 
-def _fit_season(train, test, submodel: str, *, complete: bool = False) -> pd.Series:
+def _fit_season(train, test, submodel: str, *, complete=False, archived=False) -> pd.Series:
     """Share forecasts (bps) of one season model for `test`, fitted on `train` as the reference
     `pathways.compare` fits it; `separate` fits established and limited players apart."""
     out = pd.Series(np.nan, index=test.index)
@@ -293,14 +336,15 @@ def _fit_season(train, test, submodel: str, *, complete: bool = False) -> pd.Ser
         if te.empty or (complete and tr.empty):
             continue
         model = make_pipeline(
-            *_preprocessing(complete), TweedieRegressor(power=1, alpha=0.35, max_iter=400)
+            *_preprocessing(complete and not archived),
+            TweedieRegressor(power=1, alpha=0.35, max_iter=400),
         )
         model.fit(tr[columns], tr["share_bps"])
         out.loc[te.index] = model.predict(te[columns])
     return out.mask(test["last_status"].eq("deceased"), 0.0)
 
 
-def _select(data: pd.DataFrame, season: int, *, complete: bool = False) -> str | None:
+def _select(data: pd.DataFrame, season: int, *, complete=False, archived=False) -> str | None:
     """The season model with the lowest mean MAE (bps) over the folds 2018 to `season - 2` and
     the selection cohorts, each fold fitted on every earlier season with known labels."""
     known = data.loc[data["share_bps"].notna()]
@@ -311,7 +355,7 @@ def _select(data: pd.DataFrame, season: int, *, complete: bool = False) -> str |
         if train.empty or test.empty:
             continue
         for submodel in SUBMODELS:
-            predicted = _fit_season(train, test, submodel, complete=complete)
+            predicted = _fit_season(train, test, submodel, complete=complete, archived=archived)
             for _, rows in test.groupby("cohort"):
                 error = (predicted.loc[rows.index] - rows["share_bps"]).abs().mean()
                 errors[submodel].append(
@@ -328,11 +372,13 @@ def _select(data: pd.DataFrame, season: int, *, complete: bool = False) -> str |
     return min(SUBMODELS, key=means.__getitem__)
 
 
-def _season_shares(data, season: int, submodel: str, *, complete: bool = False) -> pd.Series:
+def _season_shares(
+    data, season: int, submodel: str, *, complete=False, archived=False
+) -> pd.Series:
     """`submodel`'s share forecasts (bps) of `season`'s rows, by `player_id`."""
     train = data.loc[data["year"].lt(season) & data["share_bps"].notna()]
     test = data.loc[data["year"].eq(season)]
-    shares = _fit_season(train, test, submodel, complete=complete)
+    shares = _fit_season(train, test, submodel, complete=complete, archived=archived)
     return pd.Series(shares.to_numpy(), index=test["player_id"])
 
 
@@ -404,7 +450,8 @@ def _weekly_choices(data, inputs, season, decision, events, access):
     history["event_class"] = choice_class(history["kind"])
     model = fit_choice(history.loc[single], fit_before=cutoff.date().isoformat())
 
-    target = _describe(events, schedules, prior_season=season)
+    prior_season = None if inputs.input_profile == ARCHIVED else season
+    target = _describe(events, schedules, prior_season=prior_season)
     candidates = target.assign(
         week=week(target["start_date"]).dt.strftime("%Y-%m-%d"),
         event_class=choice_class(target["kind"]),
@@ -503,12 +550,13 @@ def _event_model(
     if pool.empty or events.empty:
         return empty
     history, entries = _history(inputs, season, cutoff)
+    archived = inputs.input_profile == ARCHIVED
     frames = []
     for year, members in data.loc[data["year"].lt(season)].groupby("year"):
         held = history.loc[history["year"].eq(year)]
         if held.empty:
             continue
-        if cutoff is not None:
+        if cutoff is not None and not archived:
             past = history.loc[history["year"].between(year - HISTORY, year - 1), "event_id"]
             starters = entries.loc[entries["event_id"].isin(past), "player_id"]
             # The earnings cohort can include players known only from incomplete fields.
@@ -537,16 +585,17 @@ def _event_model(
     if cutoff is not None and train["started"].nunique() < 2:
         return empty
     train["purse_share_bps"] = train["money"] * 1e4 / train["purse"]
-    scoped = _describe(
-        events, inputs.features["schedules"], prior_season=season if explicit else None
-    )
+    # Portable explicit targets hold out the target edition's class. The archived diagnostic
+    # calendar supplies the edition's observed class, including its additional-event status.
+    prior_season = season if explicit and not archived else None
+    scoped = _describe(events, inputs.features["schedules"], prior_season=prior_season)
     test = _event_rows(pool, scoped, history, entries, season)
-    prep = _preprocessing(cutoff is not None)
-    start = make_pipeline(*prep, LogisticRegression(max_iter=250, C=0.5))
+    impute = cutoff is not None and not archived
+    start = make_pipeline(*_preprocessing(impute), LogisticRegression(max_iter=250, C=0.5))
     start.fit(train[START_COLUMNS].astype(float), train["started"].astype(int))
     entered = train.loc[train["started"]]
     payout = make_pipeline(
-        *_preprocessing(cutoff is not None), TweedieRegressor(power=1, alpha=0.5, max_iter=400)
+        *_preprocessing(impute), TweedieRegressor(power=1, alpha=0.5, max_iter=400)
     )
     payout.fit(entered[PAYOUT_COLUMNS].astype(float), entered["purse_share_bps"])
     p_start = start.predict_proba(test[START_COLUMNS].astype(float))[:, 1]

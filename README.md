@@ -72,6 +72,17 @@ for selection, access and purse coverage and unresolved events.
 
 ### Backtest
 
+For the 2024–2026 archived benchmark, stage the owner’s source snapshots, independent
+coverage lists and reviewed payout dispositions for each form. Use
+`"input_profile": "archived-v1"` and the owner’s prior-purse scope in each run spec.
+The profile records diagnostic timing and has its own comparison key.
+[Archive setup and manifest schema](docs/design.md#archived-training-profile)
+
+```sh
+uv run fantasygolf backtest --manifest data/private/archive-runs.json --offline \
+    --output-dir reports/archive-runs --reference data/private/frozen --ledger reports/archive-ledger
+```
+
 `backtest` registers or replays each run spec and scores it when every edition in its explicit
 scope has complete payout evidence.
 
