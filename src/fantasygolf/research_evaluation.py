@@ -38,10 +38,16 @@ class EvaluationReport:
     common_set: pd.DataFrame
     summary: pd.DataFrame
     pairs: pd.DataFrame
+    cohort_scores: pd.DataFrame | None = None
 
 
 def evaluate(
-    forecasts: pd.DataFrame, outcomes: pd.DataFrame, groups: pd.DataFrame, *, protocol: dict
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    groups: pd.DataFrame,
+    *,
+    protocol: dict,
+    cohorts: pd.DataFrame | None = None,
 ) -> EvaluationReport:
     """Score `forecasts` against `outcomes` and their picks among `groups` under `protocol`.
     ValueError on an unknown tie rule, kind or probability, a forecast targeting another tie
@@ -66,7 +72,8 @@ def evaluate(
 
     known = set(outcomes["season"])
     realized = outcomes.groupby(["season", "player_id"], as_index=False)["points"].sum()
-    seasons = f.loc[f["event_id"].isna() & f["expected_points"].notna() & f["season"].isin(known)]
+    season_rows = f.loc[f["event_id"].isna() & f["season"].isin(known)]
+    seasons = season_rows.loc[season_rows["expected_points"].notna()]
     seasons = seasons[[*METHOD, "season", "player_id", "expected_points", "points_lo", "points_hi"]]
     seasons = seasons.merge(realized.rename(columns={"points": "realized"}), how="left")
     seasons = seasons.astype({"realized": float}).fillna({"realized": 0.0})
@@ -84,7 +91,30 @@ def evaluate(
         common_set=common_set,
         summary=_summary(totals),
         pairs=_pairs(totals),
+        cohort_scores=_cohort_scores(paired, cohorts, season_rows) if cohorts is not None else None,
     )
+
+
+def _cohort_scores(
+    paired: pd.DataFrame, cohorts: pd.DataFrame, season_rows: pd.DataFrame
+) -> pd.DataFrame:
+    """Season-point errors for overlapping preseason cohorts on the same paired candidates."""
+    block = [*LABELS, "season"]
+    candidate = [*block, "player_id"]
+    expected = season_rows[[*METHOD, "season"]].drop_duplicates().groupby(block).size()
+    finite = paired.loc[np.isfinite(paired["expected_points"].astype(float))]
+    covered = finite[[*METHOD, "season", "player_id"]].drop_duplicates()
+    counts = covered.groupby(candidate).size().rename("covered").reset_index()
+    counts = counts.merge(expected.rename("expected"), on=block)
+    matched = counts.loc[counts["covered"].eq(counts["expected"]), candidate]
+    members = finite.merge(matched, on=candidate).merge(cohorts.drop_duplicates(), on=candidate)
+    rows = []
+    for (*key, cohort), group in members.groupby([*METHOD, "cohort"]):
+        error = group["expected_points"] - group["realized"]
+        rows.append(dict(cohort=cohort, **_metric(key, "points", "mae", error.abs())))
+        rows.append(dict(cohort=cohort, **_metric(key, "points", "rmse", error**2, np.sqrt)))
+    columns = [*METHOD, "cohort", "target", "metric", "value", "n", "status"]
+    return pd.DataFrame(rows, columns=columns)
 
 
 def _probabilities(events: pd.DataFrame, outcomes: pd.DataFrame, rule: str) -> pd.DataFrame:
