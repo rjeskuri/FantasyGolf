@@ -557,6 +557,7 @@ normalized tables, the coverage report and the identity rules.
     historical_field_corrections.csv         event_id,archive_name,archive_finish,player_id,tour_name,finish,source
     historical_payout_editions.csv           year,event_id,event_name,purse,...,official_total,winner_ids,winner_share,...
     historical_payout_players.csv            year,event_id,event_name,player_id,name,pos,money,source_url
+    payout_backfill_editions.csv              event_id,year,start_date,end_date,official_total,winner_ids,source_url,retrieved_at
     identity_overrides.csv                   name,player_id,effective_from,effective_to,evidence_url
     entry_form.xlsx                          the league entry form for the decision
   raw/
@@ -564,12 +565,35 @@ normalized tables, the coverage report and the identity rules.
     pgatour-public/<year>/schedule.json      the same, from the public pages
     developmental/schedule-<year>.json       a season's Korn Ferry Tour schedule
     developmental/<event id>.json            one Korn Ferry Tour board (H2025001.json)
+    payout-backfill/<event id>.json           verified v2 payout envelope
+    payout-investigation/<event id>.json      official tournament and leaderboard metadata
+    entry-archive/<event id>.json             listed and started entrants
 ```
 
 The raw files are the cache envelope `{"url", "downloaded", "data"}`: `data` is a list of
 schedule entries (`tournamentId`, `name`, `year`, `displayDate`, `status`, `purse`,
 `standings`, `champions`) or one board (`id`, `players` with `id`, `name`, `position`,
-`rounds`). Other files under the root are ignored and not inventoried.
+`rounds`).
+
+The v2 payout envelope carries `version`, `id`, `status` and `rows` under `data`. Rows carry
+canonical `player_id`, `name`, string `pos` and numeric USD `money`. The schedule supplies dates,
+season and purse. The investigation confirms the completed stroke-play edition and the entry archive
+confirms the starters. For historical editions without an investigation, the tournament results in
+`raw/historical-field-strength/<event id>.json` corroborate positions, money and individual format.
+`manual/historical_field_strength_2018_2026.csv` and `manual/historical_field_members_2018_2026.csv`
+match that field to the published `raw/historical-field-strength/owgr-event-<id>.json`. These fields
+can corroborate a listed zero-paid withdrawal or disqualification missed by the starter parser.
+A documented winner backed by a reconciled paid total can corroborate a zero-paid winner, as can
+a historical results record that identifies the winner as an amateur and confirms zero payment.
+
+The optional `payout_backfill_editions.csv` gives independent paid totals and winner IDs (separated
+by `|`), with edition dates, source URL and retrieval timestamp. The loader also checks independent
+paid totals and winner IDs in `historical_payout_editions.csv` against its season and source URL,
+including when the companion player CSV is missing. Without a documented paid total, the loader
+records the advertised-purse check. Missing or contradictory required evidence rejects the repair.
+The loader inventories and reports each repair and the sources it reads for validation. When a
+retained archive board exactly matches a repair reconciled to the cent, `coverage.csv` records the
+verification under the edition ID alongside the repair disposition.
 
 `identity_overrides.csv` holds the dated evidence that a published name means one player id:
 `effective_from` and `effective_to` are ISO dates, inclusive, and a blank `effective_to` is
@@ -615,7 +639,7 @@ date. Feeder boards are dated by the event's closing day and retain their prior-
 | `status` | `tour_departures.csv` |
 | `graduates` | `tour_graduates.csv` |
 | `developmental` | the completed `H` events of every `raw/developmental/schedule-<year>.json` (closing date, champions) and each event's `raw/developmental/<event id>.json` board |
-| `payouts` | `pga_archive.tournament_results` (audited rows, ids corrected by `historical_field_corrections.csv`), `historical_payout_players.csv` reconciled against `historical_payout_editions.csv`, and `main.results` joined to `main.events` (tournament id, season) and `main.players` (name) |
+| `payouts` | reviewed historical payout boards first, then complete audited archive boards or verified backfills, with `main.results` only for editions outside the archive and selected boards |
 | `fields` | `payouts` |
 | `groups` | `entry_form.xlsx`, ids from `identity_overrides.csv` and `main.players` |
 
@@ -635,7 +659,8 @@ zero-filled and nothing raises.
 | `tour_departures.csv`, `tour_graduates.csv` | `status`, `graduates` are empty |
 | `historical_field_corrections.csv` | archive rows without an id resolve by override or name only |
 | `historical_payout_editions.csv` | the boards cannot be reconciled, so they are not applied (the boards file's coverage row says so); schedule purses are as published |
-| `historical_payout_players.csv` | no `reviewed board` rows; the archive and `main.results` stand for those events |
+| `historical_payout_players.csv` | the ordinary archive, backfill and results selection applies, with purses and independent paid totals still available from the edition CSV |
+| a payout backfill or required evidence | no `verified backfill` rows for that edition; the archive's fallback guard still applies |
 | `identity_overrides.csv` | names resolve by directory match only, so namesakes stay unresolved |
 | `entry_form.xlsx` | `groups` is empty |
 | a schedule year | that season has no schedule rows and its payout rows are dated by season; with no schedule file at all, one `missing` row names the pattern |

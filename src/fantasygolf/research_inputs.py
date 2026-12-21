@@ -6,7 +6,7 @@ labels, the entry-form groups, a coverage report naming every missing table, fil
 and an inventory hashing every file it read. It writes only to an explicit output root outside
 the input root. docs/design.md specifies the tables; docs/data-source.md their sources.
 
-This module imports no local analytics code beyond the entry-form reader.
+This module uses the entry-form reader and the payout scoring audit.
 """
 
 import hashlib
@@ -15,6 +15,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import cache
 from pathlib import Path
 
 import duckdb
@@ -22,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from fantasygolf.entry_form import name_key, read_groups
+from fantasygolf.event_scoring import audit_payouts
 
 DATABASE = "fantasygolf.duckdb"
 TABLES = (
@@ -40,6 +42,13 @@ BOARDS = "manual/historical_payout_players.csv"
 OVERRIDES = "manual/identity_overrides.csv"
 ENTRY_FORM = "manual/entry_form.xlsx"
 AUDITED = "winner and payout match"
+BACKFILL_SOURCE = "verified backfill"
+ARCHIVE_VERIFICATION = "archive_payout_verification"
+RECONCILED = (0.97, 1.03)  # paid total over advertised purse
+BACKFILL_EDITIONS = "manual/payout_backfill_editions.csv"
+PLAYER_ID = re.compile(r"pgatour:(?:[0-9]{5}|[1-9][0-9]{5,})")
+FINISH = re.compile(r"T?[1-9][0-9]*")
+NON_FINISHES = {"CUT", "MC", "MISSED CUT", "MDF", "W/D", "WD", "DQ"}
 SG = {"02567": "ott", "02568": "approach", "02569": "around_green", "02564": "putting"}
 SG_TOTAL = "02675"
 QSCHOOL = re.compile(r"q-school|qualifying (school|tournament)", re.I)
@@ -79,6 +88,15 @@ class InputBundle:
     coverage: pd.DataFrame
     inventory: pd.DataFrame
 
+    @property
+    def verified_archive_editions(self) -> frozenset[str]:
+        """Retained archive editions independently reconciled to a documented paid total."""
+        if self.coverage.empty:
+            return frozenset()
+        verified = self.coverage["kind"].eq(ARCHIVE_VERIFICATION)
+        verified &= self.coverage["status"].eq("verified")
+        return frozenset(self.coverage.loc[verified, "source"])
+
 
 def load_inputs(
     input_root: Path,
@@ -107,7 +125,7 @@ def load_inputs(
     schedules = _schedules(src, purses)
     players = _frame(db["main.players"], "players", dates=["birth_date"])
     identity = _Identity(players, overrides)
-    payouts = _payouts(db, boards, corrections, schedules, players, identity)
+    payouts = _payouts(src, db, boards, editions, corrections, schedules, players, identity)
     entrants = payouts.loc[payouts["pos"].ne("DNS")]
     incomplete = set(entrants.loc[entrants["player_id"].isna(), "event_id"])
     features = {
@@ -406,36 +424,299 @@ class _Identity:
             self.windows.setdefault(name_key(row.name), []).append((*window, row.player_id))
         self.unresolved: dict[tuple[str, str], tuple[int, set[str]]] = {}
 
-    def resolve(self, table, name, start, end) -> tuple[str | None, str | None]:
+    def resolve(self, table, name, start, end, *, record=True) -> tuple[str | None, str | None]:
         """The one player `name` can mean on a row spanning `start`..`end`, and how it was
         resolved; a name that has overrides resolves only inside one of their windows."""
         if not isinstance(name, str):
-            return self._unresolved(table, "(no name)", "no name")
+            return self._unresolved(table, "(no name)", "no name", record)
         key = name_key(name)
         windows = self.windows.get(key, [])
         ids = {pid for lo, hi, pid in windows if lo <= start and (pd.isna(hi) or end <= hi)}
         if len(ids) == 1:
             return ids.pop(), "override"
         if ids:
-            return self._unresolved(table, name, "overrides disagree")
+            return self._unresolved(table, name, "overrides disagree", record)
         if windows:
-            return self._unresolved(table, name, "no identity override covers its date")
+            return self._unresolved(table, name, "no identity override covers its date", record)
         ids = self.directory.get(key, set())
         if len(ids) == 1:
             return next(iter(ids)), "name_match"
         reason = f"{len(ids)} players share the name" if ids else "no player has the name"
-        return self._unresolved(table, name, reason)
+        return self._unresolved(table, name, reason, record)
 
-    def _unresolved(self, table, name, reason) -> tuple[None, None]:
-        rows, reasons = self.unresolved.get((table, name), (0, set()))
-        self.unresolved[(table, name)] = (rows + 1, reasons | {reason})
+    def _unresolved(self, table, name, reason, record) -> tuple[None, None]:
+        if record:
+            rows, reasons = self.unresolved.get((table, name), (0, set()))
+            self.unresolved[(table, name)] = (rows + 1, reasons | {reason})
         return None, None
 
 
-def _payouts(db, boards, corrections, schedules, players, identity) -> pd.DataFrame:
-    """Audited archive rows, reviewed boards in place of the archive for their event, and
-    main.results for events neither covers; ids filled only from dated evidence or a unique name."""
+def _require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def _provenance(url, retrieved):
+    _require(re.fullmatch(r"https?://[^\s]+", url), "missing source URL")
+    stamp = datetime.fromisoformat(retrieved)
+    _require(stamp.tzinfo is not None, "retrieval timestamp needs a UTC offset")
+    return stamp
+
+
+def _historical_backfill(read, event_id, event, rows, winners):
+    """Cross-check the Tour board and its independently published OWGR field."""
+    directory = "raw/historical-field-strength"
+    board = read(f"{directory}/{event_id}.json")
+    _require(board is not None, "missing individual edition evidence")
+    _require(board["id"] == event_id, "historical board edition ID mismatch")
+    _require(not board["teams"] and not board["winningTeam"], "unsupported team format")
+    _require("Official Money" in board["additionalDataHeaders"], "missing Official Money evidence")
+    money_index = board["additionalDataHeaders"].index("Official Money")
+    players = {"pgatour:" + p["player"]["id"].zfill(5): p for p in board["players"]}
+    if len(players) != len(board["players"]) or players.keys() != rows.keys():
+        raise ValueError("historical board entrants disagree")
+    for pid, player in players.items():
+        money = player["additionalData"][money_index].replace("$", "").replace(",", "")
+        _require(float(money) == rows[pid]["money"], "historical board money disagrees")
+        _require(player["position"] == rows[pid]["pos"], "historical board positions disagree")
+    winner = "pgatour:" + board["winner"]["id"].zfill(5)
+    _require({winner} == winners, "historical winner disagrees")
+
+    editions = read("manual/historical_field_strength_2018_2026.csv")
+    members = read("manual/historical_field_members_2018_2026.csv")
+    if editions is None or members is None:
+        raise ValueError("missing independent OWGR field crosswalk")
+    editions = editions.loc[editions["event_id"].eq(event_id)]
+    _require(len(editions) == 1, "missing or duplicate OWGR edition crosswalk")
+    ref = editions.iloc[0]
+    _require(ref.year == str(event["year"]), "OWGR edition season differs from schedule")
+    _require(ref.start_date == event["start_date"].date().isoformat(), "OWGR dates disagree")
+    _require(int(ref.field_size) == len(rows), "OWGR edition field size mismatch")
+    _require(re.fullmatch(r"[0-9]+", ref.owgr_event_id), "invalid OWGR edition ID")
+    published = read(f"{directory}/owgr-event-{ref.owgr_event_id}.json", raw=True)
+    _require(published and published["event_id"] == event_id, "missing or wrong OWGR edition")
+    _require(str(published["owgr_id"]) == ref.owgr_event_id, "published OWGR edition ID mismatch")
+    _require(published["url"] == ref.official_rating_url, "published OWGR edition URL mismatch")
+    field = members.loc[members["event_id"].eq(event_id)].set_index("player_id")
+    world = {str(p["owgr_id"]): p for p in published["results"]}
+    _require(set(field.index) == rows.keys(), "OWGR field crosswalk Tour entrants disagree")
+    _require(set(field["owgr_event_player_id"]) == world.keys(), "published OWGR entrants disagree")
+    unique = field.index.is_unique and field["owgr_event_player_id"].is_unique
+    _require(unique and len(world) == len(published["results"]), "duplicate OWGR field entrant")
+    for pid, pos, owgr in field[["finish", "owgr_event_player_id"]].itertuples():
+        result = world[owgr]
+        if FINISH.fullmatch(pos):
+            matches = result["position"] == int(pos.lstrip("T"))
+        else:
+            statuses = {"CUT", "MC"} if pos in {"CUT", "MC", "MISSED CUT", "MDF"} else {"WD", "DQ"}
+            matches = result["position"] is None and result["status"] in statuses
+        _require(pos == rows[pid]["pos"] and matches, "published OWGR field positions disagree")
+    return {winner} if players[winner]["player"]["amateur"] is True else set()
+
+
+def _check_competition_positions(rows):
+    ranks = {}
+    for row in rows.values():
+        pos = row["pos"]
+        if FINISH.fullmatch(pos):
+            ranks.setdefault(int(pos.lstrip("T")), []).append(pos)
+    expected = 1
+    for rank, positions in sorted(ranks.items()):
+        _require(rank == expected, "impossible finish position for complete board")
+        _require(
+            len(positions) == 1 or all(pos.startswith("T") for pos in positions),
+            "contradictory outright finish positions",
+        )
+        expected += len(positions)
+
+
+def _verify_backfill(read, event_id, event, payload, stamp):
+    version = payload["version"]
+    _require(type(version) is int and version == 2, "unsupported envelope version")
+    _require(payload["status"] == "verified", "payout status is unverified")
+    if payload["id"] != event_id or not re.fullmatch(r"R[0-9]{7}", event_id):
+        raise ValueError("edition ID mismatch")
+    if not event or event["status"] != "COMPLETED":
+        raise ValueError("missing or incomplete schedule edition")
+    year, start, end = (event[k] for k in ("year", "start_date", "end_date"))
+    _require(str(year) == event_id[1:5], "edition season mismatch")
+    if pd.isna(start) or pd.isna(end) or start > end or end.date() > stamp.date():
+        raise ValueError("invalid completed schedule dates")
+    purse = event["purse"]
+    _require(np.isfinite(purse) and purse > 0, "missing or invalid positive schedule purse")
+
+    rows = {}
+    for row in payload["rows"]:
+        pid, name, pos, money = (row[k] for k in ("player_id", "name", "pos", "money"))
+        if not isinstance(pid, str) or not PLAYER_ID.fullmatch(pid) or pid == "pgatour:00000":
+            raise ValueError("invalid canonical player ID")
+        _require(pid not in rows, "duplicate player ID")
+        _require(isinstance(name, str) and name.strip(), "missing player name")
+        if not isinstance(pos, str) or not (FINISH.fullmatch(pos) or pos in NON_FINISHES):
+            raise ValueError("invalid finish position")
+        if type(money) not in (int, float) or not np.isfinite(float(money)) or money < 0:
+            raise ValueError("money must be finite, nonnegative numeric USD")
+        rows[pid] = dict(player_id=pid, name=name, pos=pos, money=money)
+    winners = {pid for pid, row in rows.items() if row["pos"] in {"1", "T1"}}
+    _require(winners, "missing winner position")
+
+    facts = read(f"raw/payout-investigation/{event_id}.json")
+    amateur = set()
+    if facts is None:
+        amateur = _historical_backfill(read, event_id, event, rows, winners)
+    else:
+        tour, board = facts["tournament"], facts["leaderboard"]
+        _require(board["tournamentId"] == event_id, "documented edition ID mismatch")
+        _require(str(tour["seasonYear"]) == str(year), "documented edition season mismatch")
+        if tour["formatType"] != "STROKE_PLAY" or board["formatType"] != "STROKE_PLAY":
+            raise ValueError("unsupported edition format")
+        completed = tour["tournamentStatus"] == board["tournamentStatus"] == "COMPLETED"
+        _require(completed and tour["roundStatus"] == "OFFICIAL", "edition status is incomplete")
+        dates = _span(start.year, tour["displayDate"])
+        _require(dates == (start.date(), end.date()), "documented edition dates disagree")
+        _check_competition_positions(rows)
+    entry = read(f"raw/entry-archive/{event_id}.json")
+    _require(entry and entry["id"] == event_id, "missing or mismatched starter field edition")
+    starters = {"pgatour:" + pid.zfill(5) for pid in entry["started"]}
+    if len(starters) != len(entry["started"]) or not starters <= rows.keys():
+        raise ValueError("starter field entrants disagree")
+    extra = rows.keys() - starters
+    if extra and facts is None:
+        listed = {"pgatour:" + pid.zfill(5) for pid in entry["listed"]}
+        for pid in listed & extra:
+            if rows[pid]["pos"] in {"W/D", "WD", "DQ"} and rows[pid]["money"] == 0:
+                extra.remove(pid)
+    _require(not extra, "payout board and starter field entrants disagree")
+
+    repair = pd.DataFrame(rows.values()).assign(year=year, event_id=event_id)
+    total = repair["money"].astype(float).sum()
+    _require(np.isfinite(total * 100) and total > 0, "invalid paid total")
+    return repair, winners, amateur, total
+
+
+def _backfill_audit(read, event, url, repair, winners, zero_evidence, total):
+    cent_sources = []
+    for path in (EDITIONS, BACKFILL_EDITIONS):
+        editions = read(path)
+        if editions is None:
+            continue
+        found = editions.loc[editions["event_id"].eq(event["event_id"])]
+        if found.empty:
+            continue
+        _require(len(found) == 1, "duplicate documented paid-total edition")
+        ref = found.iloc[0]
+        _require(ref.year == str(event["year"]), "documented paid-total season disagrees")
+        source = ref.source_url
+        _require(source != url, "paid-total evidence must be independent")
+        if path == BACKFILL_EDITIONS:
+            dates = (event["start_date"].date().isoformat(), event["end_date"].date().isoformat())
+            _require(
+                (ref.start_date, ref.end_date) == dates, "documented paid-total dates disagree"
+            )
+            _provenance(source, ref.retrieved_at)
+            source += f" retrieved {ref.retrieved_at}"
+        else:
+            _require(re.fullmatch(r"https?://[^\s]+", source), "missing paid-total source URL")
+        has_winners = pd.notna(ref.winner_ids)
+        if has_winners and set(ref.winner_ids.split("|")) != winners:
+            raise ValueError(f"documented winners disagree in {path} ({source})")
+        if pd.notna(ref.official_total):
+            documented = float(ref.official_total)
+            _require(
+                np.isfinite(documented * 100) and documented > 0, "invalid documented paid total"
+            )
+            official = repair.rename(columns={"money": "official_usd"}).assign(evidence=url)
+            audit = audit_payouts(official, documented)
+            if not audit.ok:
+                raise ValueError(
+                    f"documented paid total in {path} ({source}) does not reconcile to the cent "
+                    f"(board {audit.paid_usd:.2f}, documented {audit.documented_usd:.2f})"
+                )
+            cent_sources.append(source)
+            if has_winners:
+                zero_evidence = zero_evidence | winners
+    zero_winners = winners & set(repair.loc[repair["money"].eq(0), "player_id"])
+    _require(zero_winners <= zero_evidence, "zero-paid winner lacks documented corroboration")
+    if cent_sources:
+        return f"cent reconciliation ({', '.join(cent_sources)})", True
+    ratio = total / event["purse"]
+    if not RECONCILED[0] <= ratio <= RECONCILED[1]:
+        raise ValueError(f"paid/purse ratio {ratio:.2%} outside 97–103%")
+    return f"advertised purse reconciliation ({ratio:.2%}, allowed 97–103%)", False
+
+
+def _backfills(src, schedules, reviewed, editions):
+    pattern = "raw/payout-backfill/*.json"
+    files = src.glob(pattern)
+    if not files:
+        src.cover("file", pattern, "missing", detail="no verified payout envelopes")
+    events = schedules.set_index("event_id", drop=False).to_dict("index")
+    csv = cache(src.csv)
+    for rel in files:
+        event_id = Path(rel).stem
+        trace = []
+
+        def read(path, *, raw=False, trace=trace):
+            trace.append(path)
+            if path == EDITIONS:
+                return editions
+            if path.endswith(".csv"):
+                return csv(path)
+            if raw:
+                data = src.read(path)
+                return json.loads(data) if data is not None else None
+            return src.json(path)
+
+        status, repair = "rejected", None
+        try:
+            envelope = read(rel, raw=True)
+            url, timestamp = envelope["url"], envelope["downloaded"]
+            trace.append(f"{url} retrieved {timestamp}")
+            if event_id in reviewed:
+                status, reason = "superseded", "reviewed board retained"
+            else:
+                event = events.get(event_id)
+                if event is not None:
+                    trace.append(event["source"])
+                repair, winners, amateur, total = _verify_backfill(
+                    read, event_id, event, envelope["data"], _provenance(url, timestamp)
+                )
+                reason, cent_reconciled = _backfill_audit(
+                    read, event, url, repair, winners, amateur, total
+                )
+                status = "accepted"
+        except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            reason = f"invalid payout or edition evidence: {exc}"
+        detail = " | ".join((reason, *trace))
+        count = len(repair) if status == "accepted" else 0
+        disposition = src.cover("payout_backfill", rel, status, count, detail)
+        if status == "accepted":
+            yield event_id, repair, disposition, cent_reconciled
+
+
+def _archive_disposition(prior, repair, start, identity):
+    if prior is None or not prior["check_status"].eq(AUDITED).all():
+        return None
+    ids = prior["player_id"].copy()
+    missing = ids.isna()
+    ids.loc[missing] = prior.loc[missing, "name"].map(
+        lambda name: identity.resolve("payouts", name, start, start, record=False)[0]
+    )
+    complete = not ids.isna().any() and ids.is_unique and set(repair["player_id"]) <= set(ids)
+    valid_money = np.isfinite(prior["money"]).all() and prior["money"].ge(0).all()
+    if not complete or not valid_money:
+        return None
+    old = set(zip(ids, prior["pos"], prior["money"], strict=True))
+    new = set(repair[["player_id", "pos", "money"]].itertuples(index=False, name=None))
+    same_season = prior["year"].eq(repair["year"].iat[0]).all()
+    return "superseded" if old == new and same_season else "conflict"
+
+
+def _payouts(src, db, boards, editions, corrections, schedules, players, identity) -> pd.DataFrame:
+    """Select complete repairs where needed, preserving reviewed and sound archive boards."""
     frames, covered = [], set()
+    reviewed = set(boards["event_id"]) if boards is not None else set()
+    starts = schedules.set_index("event_id")["start_date"]
     archive = db["pga_archive.tournament_results"]
     if archive is not None:
         archive = archive.assign(source="archive", resolution=None)
@@ -458,12 +739,27 @@ def _payouts(db, boards, corrections, schedules, players, identity) -> pd.DataFr
                 "field_correction",
             ]
         covered |= set(archive["event_id"])
+        archive_groups = archive.groupby("event_id")
+    repairs = set()
+    backfills = _backfills(src, schedules, reviewed, editions)
+    for event_id, repair, disposition, cent_reconciled in backfills:
+        prior = archive_groups.get_group(event_id) if event_id in covered else None
+        status = _archive_disposition(prior, repair, starts[event_id], identity)
+        if status:
+            disposition["status"] = status
+            disposition["detail"] += " | complete audited archive retained"
+            if status == "superseded" and cent_reconciled:
+                src.cover(
+                    ARCHIVE_VERIFICATION, event_id, "verified", len(repair), disposition["detail"]
+                )
+        else:
+            repairs.add(event_id)
+            frames.append(repair.assign(source=BACKFILL_SOURCE, resolution="source_id"))
+    if archive is not None:
         audited = archive["check_status"].eq(AUDITED)
-        if boards is not None:
-            audited &= ~archive["event_id"].isin(boards["event_id"])
-        frames.append(archive.loc[audited])
+        frames.append(archive.loc[audited & ~archive["event_id"].isin(reviewed | repairs)])
+    covered |= reviewed | repairs
     if boards is not None:
-        covered |= set(boards["event_id"])
         frames.append(boards.assign(source="reviewed board", resolution="source_id"))
     results, events = db["main.results"], db["main.events"]
     if results is not None and events is not None:
@@ -479,7 +775,6 @@ def _payouts(db, boards, corrections, schedules, players, identity) -> pd.DataFr
     if not frames:
         return _frame(None, "payouts")
     payouts = pd.concat(frames, ignore_index=True)
-    starts = schedules.set_index("event_id")["start_date"]
     for i in payouts.index[payouts["player_id"].isna()]:
         year, event_id = int(payouts.at[i, "year"]), payouts.at[i, "event_id"]
         start = starts.get(event_id, pd.NaT)

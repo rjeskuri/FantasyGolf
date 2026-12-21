@@ -290,7 +290,7 @@ def _history(inputs: InputBundle, season: int) -> tuple[pd.DataFrame, pd.DataFra
     schedules = schedules.loc[schedules["year"].lt(season)]
     payouts = inputs.labels["payouts"]
     payouts = payouts.loc[payouts["year"].lt(season)]
-    counted = _counted_events(schedules, payouts)
+    counted = _counted_events(schedules, payouts, inputs.verified_archive_editions)
     entries = payouts.loc[payouts["event_id"].isin(counted["event_id"]) & payouts["pos"].ne("DNS")]
     unidentified = entries.loc[entries["player_id"].isna(), "event_id"]
     entries = entries.loc[~entries["event_id"].isin(unidentified)]

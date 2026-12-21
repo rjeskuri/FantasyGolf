@@ -777,14 +777,25 @@ Realized outcomes, kept apart from the features: no name is in both.
 
 | table | columns | rows |
 |---|---|---|
-| `payouts` | `year` (season), `event_id`, `player_id`, `name`, `pos`, `money`, `source` (`archive`, `reviewed board`, `results`), `resolution` | one per player and event |
+| `payouts` | `year` (season), `event_id`, `player_id`, `name`, `pos`, `money`, `source` (`archive`, `reviewed board`, `verified backfill`, `results`), `resolution` | one per player and event |
 | `fields` | `event_id`, `player_id`, `pos` | the entrants of payout events whose every entrant is resolved |
 
-- `payouts` takes `pga_archive.tournament_results` rows whose `check_status` is `winner and payout
-  match`; the reviewed boards, which replace the archive for their event whatever its status; and
-  `main.results` rows for events that neither the archive (any status) nor a board covers. An
-  archive event that failed its audit is therefore left out rather than refilled. Unresolved rows
-  stay, with a missing `player_id`. Event-level purse reconciliation is the model's step.
+- Reviewed boards take priority. A verified backfill replaces an absent, failed or incomplete
+  archive board as a whole. An archive board with a passing audit and resolved IDs covering the
+  documented field stays selected, and a disagreement with the repair is reported as a conflict.
+  An exact match on season, player IDs, positions and amounts lets an independent cent audit verify
+  the retained archive board.
+  Other archive rows keep the existing `winner and payout match` requirement. `main.results`
+  supplies events outside the archive and selected boards. Any archive presence blocks that
+  fallback, including a failed audit followed by a rejected repair.
+- The repair must match a completed individually played edition, its season and dates, and the
+  corroborated field. Rows must have unique canonical IDs, valid finishes and finite nonnegative
+  USD amounts. The investigation path checks competition ranks, including skipped places after
+  ties, and allows a singleton tie label. The historical path checks positions against the
+  published Tour and OWGR records. A zero-paid winner needs corroboration. Every available
+  independent documented total must reconcile to the cent, including totals in historical editions
+  without their player file. With purse evidence alone, the positive advertised purse has a
+  separate 97–103% check.
 - `resolution` says how `player_id` was found: `source_id` (the source carried it),
   `field_correction`, `override` or `name_match` (see Identity resolution); missing when
   unresolved. A consumer that trusts only dated evidence drops `name_match` rows.
@@ -800,6 +811,12 @@ Realized outcomes, kept apart from the features: no name is in both.
   unresolved name's row count; missing for a missing source, never 0. `detail` says why where it
   helps: an unverified board, boards not applied, or `<table>: <reason>` for an unresolved name.
   A file family with no file at all (no schedules) gets one `missing` row named by its pattern.
+- `payout_backfill` coverage rows identify the repair by path and report `accepted`, `rejected`,
+  `superseded` or `conflict`, with the basis or reason, source URL, retrieval time and evidence paths
+  where available. The inventory hashes the original bytes, including those of rejected envelopes.
+- `archive_payout_verification` coverage rows use the edition ID as `source` and `verified` as
+  `status`. They record the independent cent audit of an identical retained archive board and link
+  to its repair and evidence in `detail`.
 - `inventory`: `path` and `sha256` of every input file read, the database included. Unread files
   under the input root are not listed.
 
@@ -890,9 +907,11 @@ what was observed apart from what the incumbent imputed. The module imports noth
 - Weight 0.75 for a major (series 014, 026, 033, 100; the 2020-21 second-staging ids map to their
   series), 0.6 for THE PLAYERS (011), the 2023 designated events and from 2024 a `700 pts` event,
   1.0 otherwise.
-- It counts only when reconciled (paid total within 97-103% of the purse, a reviewed board, which
-  `load_inputs` reconciled to the cent, or any 2026 event, the reference's exemption) with no paid
-  row lacking a `player_id`, no missing money, no player listed twice and a positive purse.
+- Reconciliation requires a paid total within 97–103% of the purse, a board verified by the loader,
+  or the legacy 2026 exemption for archive and results boards. Verified backfills qualify through
+  their own audit in every season, as do retained archives with an `archive_payout_verification`
+  record. The event also needs a positive purse, every paid player mapped, known money on every row
+  and unique player IDs.
 - A missed cut (`CUT`, `MC`, `MISSED CUT`) earns 0 KFGL money and a `DNS` row is no start.
   `points` = money x weight; the budget is the sum of purse x weight over the season's counted
   events; `exposure` = entered weighted purse / budget, `share_bps` = 1e4 x points / budget,
@@ -942,9 +961,8 @@ result, `previous_kft_scoring` without a `Y-2` result, the Q-school columns with
 
 ### Compatibility assumptions
 
-- Inputs are task 2's normalized tables. Payouts are what `load_inputs` keeps (audited archive,
-  reviewed boards, `main.results`) with its identity resolution; the reference's unreviewed
-  payout backfill is not in the bundle, and `fields` is not read.
+- Payouts are the boards selected by `load_inputs` with its identity resolution. Counted-event
+  rules read the payouts and schedules.
 - The bundle has no college classes, no PGA TOUR Q-school route (`load_inputs` labels every
   Q-school `kft_qschool`), no historical tour-card list and no entry-form ages. So
   `college_strength`, `pga_qschool` and `q_card` come out 0, pre-ranking card holders are not
