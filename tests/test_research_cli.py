@@ -126,6 +126,7 @@ FORM = {
 }
 NAME = {pid(g, k): name_of(g, k) for g, cands in FORM.items() for k, _ in cands}
 MONEY = {
+    2023: {pid(1, 2): 800_000},
     2024: {pid(1, 1): 500_000, pid(3, 3): 300_000},
     2026: {pid(g, k): m for g, cands in FORM.items() for k, m in cands if m is not None},
     # Only the season-2026 forecasts read 2025.
@@ -143,6 +144,7 @@ MONEY = {
 }
 PURSE = {season: sum(money.values()) for season, money in MONEY.items()}
 DATES = {
+    2023: ("Jan 19 - 22", "Aug 17 - 20"),
     2024: ("Jan 18 - 21", "Aug 15 - 18"),
     2025: ("Jan 16 - 19", "Aug 14 - 17"),
     2026: ("Jan 15 - 18", "Aug 13 - 16"),
@@ -158,6 +160,9 @@ BUDGET_2027 = 9_000_000.0 + 25_000_000.0 * 0.6 + 20_000_000.0 * 0.75
 SCOPE_2026 = [
     {"event_id": "R2026001", "start_date": "2026-01-15", "purse": 8_000_000.0, "weight": 1.0}
 ]
+PLAYOFF_2026 = {
+    "event_id": "R2026027", "start_date": "2026-08-13", "purse": 20_000_000.0, "weight": 2.0
+}  # fmt: skip
 
 
 # ---------------------------------------------------------------- builders
@@ -280,6 +285,12 @@ def predict(spec: Path, out: Path) -> int:
     except SystemExit as exc:
         code = exc.code
     return 0 if code is None else code
+
+
+def backtest(manifest: Path, out: Path, *options: str) -> int:
+    return main(
+        ["backtest", "--manifest", str(manifest), "--output-dir", str(out), "--offline", *options]
+    )
 
 
 def tree(root: Path) -> dict[str, bytes]:
@@ -605,6 +616,180 @@ def test_registered_research_requires_complete_earnings_and_reference_reproduces
         assert pd.isna(forecasts.at[candidate, "expected_points"]), candidate
         assert isinstance(forecasts.at[candidate, "reason"], str)
     assert manifest_of(out)["hashes"]["model"] != manifest_of(frozen)["hashes"]["model"]
+
+
+def test_repaired_reference_ledger_is_reproducible(work, tmp_path, capsys):
+    spec = write_spec(work)
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    best, second = pid(1, 3), pid(1, 1)
+    best_share = 1e4 * 900_000 / PURSE[2026]
+    second_share = 1e4 * 300_000 / PURSE[2026]
+    (reference / "kfgl_form_player_forecasts.csv").write_text(
+        "year,group,entry_name,player_id,lag1_share_bps_forecast_purse_bps\n"
+        f"2027,1,{NAME[best]},{best},{best_share}\n"
+        f"2027,1,{NAME[second]},{second},{second_share + 30}\n",
+        encoding="utf-8",
+    )
+    (reference / "kfgl_form_picks.csv").write_text(
+        f"year,group,method,pick\n2027,1,lag1_share_bps,{NAME[best]}\n", encoding="utf-8"
+    )
+    frozen = tree(reference)
+    out = tmp_path / "out"
+    first, second_ledger = tmp_path / "first", tmp_path / "second"
+    for ledger in (first, second_ledger):
+        code = backtest(spec, out, "--reference", str(reference), "--ledger", str(ledger))
+        assert code == 0, capsys.readouterr().err
+    assert tree(first) == tree(second_ledger)
+    assert tree(reference) == frozen
+
+    summary = json.loads((first / "summary.json").read_text(encoding="utf-8"))
+    assert (summary["forecast_rows"], summary["pick_rows"], summary["discrepancies"]) == (2, 1, 1)
+    ledger = pd.read_csv(first / "ledger.csv")
+    differences = ledger[ledger["status"].ne("match")]
+    assert differences["kind"].tolist() == ["forecast"]
+    assert differences["player_id"].tolist() == [second]
+    assert differences["status"].tolist() == ["discrepancy"]
+    assert float(differences.iloc[0]["difference"]) == pytest.approx(-30.0)
+    assert ledger.loc[ledger["kind"].eq("pick"), "reproduced"].tolist() == [NAME[best]]
+
+
+def evaluation_spec(run_id: str, events: list[dict], **changes) -> dict:
+    return spec_of(run_id=run_id, cutoff="2025-12-01", scope={"events": events}, **changes)
+
+
+def evaluate_manifest(work, tmp_path, capsys, specs) -> tuple[Path, dict]:
+    manifest, report = work / "backtest.json", tmp_path / "report"
+    write_json(manifest, specs)
+    code = backtest(manifest, tmp_path / "out", "--report", str(report))
+    assert code == 0, capsys.readouterr().err
+    return report, json.loads((report / "evaluation.json").read_text(encoding="utf-8"))
+
+
+def evaluation_coverage(report: Path) -> pd.DataFrame:
+    path = report / "coverage.csv"
+    assert path.is_file(), "the evaluation must report the disposition of each scoped event"
+    return pd.read_csv(path)
+
+
+def assert_unscored(report: Path, summary: dict, *, run_id: str, reason: str) -> None:
+    assert [(run["run_id"], run["scored"]) for run in summary["runs"]] == [(run_id, False)]
+    assert summary["season_blocks"] == []
+    coverage = evaluation_coverage(report)
+    assert coverage["run_id"].tolist() == [run_id]
+    assert coverage["reason"].str.contains(reason, case=False, na=False).all()
+    for name in (
+        "scores",
+        "probabilities",
+        "reliability",
+        "decisions",
+        "common_set",
+        "summary",
+        "pairs",
+    ):
+        table = report / f"{name}.csv"
+        if table.exists():
+            assert pd.read_csv(table).empty, name
+
+
+def test_backtest_scores_only_complete_scopes(tmp_path, capsys):
+    work = tmp_path / "work"
+    build_inputs(work / "inputs", seasons=(2023, 2024, 2025, 2026))
+    methods = ("earnings-lag1", "earnings-rolling")
+    complete = [evaluation_spec(m, SCOPE_2026, method=m) for m in methods]
+    incomplete = [
+        evaluation_spec(f"{m}-partial", [*SCOPE_2026, PLAYOFF_2026], method=m, timing="diagnostic")
+        for m in methods
+    ]
+    report, summary = evaluate_manifest(work, tmp_path, capsys, [*incomplete, *complete])
+
+    runs = {run["run_id"]: run for run in summary["runs"]}
+    assert set(runs) == {*methods, *(spec["run_id"] for spec in incomplete)}
+    for method in methods:
+        assert runs[method]["scored"] is True
+        partial = runs[f"{method}-partial"]
+        assert partial["scored"] is False
+        assert (partial["events"], partial["events_with_outcomes"]) == (2, ["R2026001"])
+    assert summary["season_blocks"] == [
+        {"timing": "preseason", "evidence": "proxy", "seasons": [2026]}
+    ]
+    decisions = pd.read_csv(report / "decisions.csv")
+    assert set(decisions["timing"]) == {"preseason"}
+    first_group = decisions[decisions["group"].eq(1)]
+    assert set(first_group["method"]) == set(methods)
+    assert first_group["player_id"].tolist() == [pid(1, 1)] * 2
+    assert first_group["points"].tolist() == [300_000.0] * 2
+    for name in ("scores", "common_set", "probabilities", "reliability", "summary", "pairs"):
+        frame = pd.read_csv(report / f"{name}.csv")
+        assert set(frame["timing"]) <= {"preseason"}, name
+    pairs = pd.read_csv(report / "pairs.csv")
+    assert set(zip(pairs["method"], pairs["versus"], strict=True)) == {methods, methods[::-1]}
+    assert pairs["seasons"].tolist() == [1, 1]
+
+    coverage = evaluation_coverage(report).set_index(["run_id", "event_id"])
+    for spec in incomplete:
+        run_id = spec["run_id"]
+        assert set(coverage.loc[run_id].index) == {"R2026001", "R2026027"}
+        assert "missing" in coverage.loc[(run_id, "R2026027"), "reason"].lower()
+
+
+def test_all_incomplete_runs_report_why_they_cannot_score(work, tmp_path, capsys):
+    spec = evaluation_spec("missing-playoff", [PLAYOFF_2026])
+    report, summary = evaluate_manifest(work, tmp_path, capsys, spec)
+    assert summary["runs"][0]["events_with_outcomes"] == []
+    assert evaluation_coverage(report)["event_id"].tolist() == ["R2026027"]
+    assert_unscored(report, summary, run_id="missing-playoff", reason="missing")
+
+
+@pytest.mark.parametrize(
+    ("position", "money", "identified", "reason"),
+    [
+        pytest.param("24", None, True, "payout", id="null-money"),
+        pytest.param("24", 120_000, False, "identity", id="unresolved-paid-player"),
+        pytest.param("DNS", 120_000, True, "payout", id="positive-dns-is-inconsistent"),
+        pytest.param("DNS", 0, True, None, id="documented-dns"),
+        pytest.param("MISSED CUT", 120_000, True, None, id="paid-cut-earns-no-kfgl-points"),
+        pytest.param("MC", 0, True, None, id="documented-unpaid-cut"),
+        pytest.param("MC", 0, False, None, id="unresolved-unpaid-identity"),
+    ],
+)
+def test_backtest_rejects_partial_paid_boards(
+    work, tmp_path, capsys, position, money, identified, reason
+):
+    # The 2025 board makes this the group 6 pick. Removing $120k is within the archive purse
+    # tolerance, so the null-money row must fail on its own, even though the rest is populated.
+    player = pid(6, 1)
+    with duckdb.connect(str(work / "inputs" / "fantasygolf.duckdb")) as con:
+        con.execute(
+            'UPDATE pga_archive.tournament_results SET "Position" = ?, money_usd = ?, '
+            'player_id = ?, "Player" = ? WHERE event_id = ? AND player_id = ?',
+            [position, money, player if identified else None,
+             NAME[player] if identified else UNRESOLVED, "R2026001", player],
+        )  # fmt: skip
+    spec = evaluation_spec("board-audit", SCOPE_2026)
+    report, summary = evaluate_manifest(work, tmp_path, capsys, spec)
+    if reason:
+        assert_unscored(report, summary, run_id="board-audit", reason=reason)
+    else:
+        assert summary["runs"][0]["scored"] is True
+        decisions = pd.read_csv(report / "decisions.csv").set_index("group")
+        assert decisions.loc[6, "player_id"] == player
+        assert decisions.loc[6, "points"] == 0.0
+        assert decisions.loc[1, "points"] == 300_000.0
+
+
+@pytest.mark.parametrize("weight", [1.0, 0.5], ids=["identical", "different-weight"])
+def test_duplicate_explicit_scope_keys_are_refused(work, tmp_path, capsys, weight):
+    event = SCOPE_2026[0]
+    out = tmp_path / "out"
+    spec = write_spec(
+        work, **evaluation_spec("duplicate-scope", [event, {**event, "weight": weight}])
+    )
+    code = backtest(spec, out, "--report", str(tmp_path / "report"))
+    assert code != 0, "duplicate event key was accepted"
+    error = capsys.readouterr().err.lower()
+    assert "duplicate" in error and event["event_id"].lower() in error
+    assert not (out / "duplicate-scope").exists()
 
 
 def edit_purse(work: Path) -> None:
