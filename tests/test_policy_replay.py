@@ -1220,7 +1220,7 @@ def test_unforecast_player_has_no_exact_trade_gain(work, tmp_path, capsys):
 
 
 def test_trade_gap_is_limited_to_remaining_events(frozen_events, capsys):
-    work, out, case, means = frozen_events
+    work, out, case, _ = frozen_events
     run = case["run"]
     # No major purse or prior matching edition exists in this frozen selection. Before it the
     # proposed swap is unsupported. Once it has started the later priced event still has a mean.
@@ -1228,13 +1228,26 @@ def test_trade_gap_is_limited_to_remaining_events(frozen_events, capsys):
     case = {**case, "run": {**run, "run_id": "event-gap", "scope": {
         "events": [*run["scope"]["events"], gap],
     }}}  # fmt: skip
-    incoming = pid(4, 3)
+    incumbent, incoming = case["roster"]["entry"]["4"], pid(4, 3)
     before = swap_of(4, incoming, "2027-01-25", "2027-01-24")
     after = swap_of(4, incoming, "2027-01-28", "2027-01-27")
     unsupported = run_trade(work, "gap-ahead", {**case, "trade": before}, out, capsys)
-    supported = run_trade(work, "gap-past", {**case, "trade": after}, out, capsys)
     assert unsupported["expected_gain"] is None
-    assert supported["expected_gain"] == pytest.approx(means.loc[("R2027072", incoming)])
+    alternatives = {row["incoming"]: row["expected_gain"] for row in unsupported["alternatives"]}
+    assert alternatives[incoming] is None
+
+    # The added event competes for starts. The first trade check registers the new forecast.
+    forecast = pd.read_csv(out / case["run"]["run_id"] / EVENT_FORECASTS)
+    late_means = forecast.loc[forecast["event_id"].eq("R2027072")].set_index("player_id")[
+        "expected_points"
+    ]
+    expected = late_means.loc[incoming] - late_means.loc[incumbent]
+    assert expected > 0
+
+    supported = run_trade(work, "gap-past", {**case, "trade": after}, out, capsys)
+    gain = supported["expected_gain"]
+    assert isinstance(gain, (int, float)) and gain > 0
+    assert gain == pytest.approx(expected)
 
 
 def test_run_scenarios_recovery_preserves_seeded_event_draws():
