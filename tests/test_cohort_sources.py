@@ -624,14 +624,18 @@ def player_identifiers() -> set[str]:
 
 
 def transfer_rows(run: Run, decision_at: str = T1):
+    return replay_transfer(run.out, run.snapshots, decision_at)
+
+
+def replay_transfer(out: Path, snapshots: Path, decision_at: str = T1):
     # Import at the point of use so the existing acquisition cases still run before #80.
     from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
 
     return transfer_view(
-        load_rows(run.out / "members.json"),
-        load_rows(run.out / "rounds.json"),
+        load_rows(out / "members.json"),
+        load_rows(out / "rounds.json"),
         decision_at=decision_at,
-        records=load_records(run.snapshots),
+        records=load_records(snapshots),
     )
 
 
@@ -1365,3 +1369,196 @@ def test_pgatour_rounds_without_a_score_stay_missing(tmp_path):
     assert stored[hashes["masters-2024"]]["value"]["raw_sha256"] == served_sha256(masters)
     assert stored[hashes["genesis-2023"]]["response"] is None
     assert stored[hashes["genesis-2023"]]["value"]["raw_sha256"] == served_sha256(broken)
+
+
+SYN_NCAA = "ncaa:syn-entrant"
+SYN_PGAT = "pgatour:990081"
+SYN_LINK = (
+    {"id": "syn-link", "kind": "identity", "url": f"{SITE}/syn-links"},
+    {
+        "links": [
+            {
+                "source_player_id": SYN_NCAA,
+                "pgatour_id": SYN_PGAT,
+                "status": "confirmed",
+                "known_on": "2024-05-01",
+            }
+        ]
+    },
+)
+
+
+def synthetic_roster(cohort, *player_ids):
+    return (
+        {"id": cohort, "kind": "entries", "cohort": cohort, "url": f"{SITE}/{cohort}"},
+        {"known_on": "2024-05-01", "players": [{"id": pid} for pid in player_ids]},
+    )
+
+
+def synthetic_event(source_id, event_id, player_id, *rounds, url):
+    return (
+        {"id": source_id, "kind": "rounds", "circuit": "college", "url": url},
+        {
+            "event": {"id": event_id},
+            "players": [
+                {
+                    "id": player_id,
+                    "rounds": [
+                        {"round": number, "date": day, "score": score}
+                        for number, day, score in rounds
+                    ],
+                }
+            ],
+        },
+    )
+
+
+def collect_recordings(root: Path, *recordings, retrieved_at=T1) -> CoverageReport:
+    sources = []
+    for source, payload in recordings:
+        filename = f"{source['id']}.json"
+        (root / filename).write_text(json.dumps(payload), encoding="utf-8")
+        sources.append({**source, "recorded_file": filename})
+    manifest = root / "manifest.json"
+    manifest.write_text(json.dumps({"as_of": "2025-06-30", "sources": sources}), encoding="utf-8")
+    return collect_cohorts(manifest, root / "snapshots", root / "out", retrieved_at=retrieved_at)
+
+
+def test_roster_aliases_share_one_observed_round_per_cohort(tmp_path):
+    report = collect_recordings(
+        tmp_path,
+        synthetic_roster("syn-college", SYN_NCAA, SYN_PGAT),
+        synthetic_roster("syn-invitational", SYN_PGAT),
+        SYN_LINK,
+        synthetic_event(
+            "syn-official", "syn-regional", SYN_PGAT, (1, "2024-05-20", 71), url=f"{SITE}/official"
+        ),
+    )
+    out = tmp_path / "out"
+    assert member_view(out) == {
+        ("syn-college", SYN_NCAA): ("linked", SYN_PGAT),
+        ("syn-college", SYN_PGAT): ("linked", SYN_PGAT),
+        ("syn-invitational", SYN_PGAT): ("linked", SYN_PGAT),
+    }
+
+    fields = ["cohort", "player_id", "event_id", "round", "score", "resolved"]
+    rounds = replay_transfer(out, tmp_path / "snapshots")[fields]
+    coverage = {
+        cohort: tuple(row[field] for field in ("members", "observed_rounds", "new_rounds"))
+        for cohort, row in report.cohorts.items()
+    }
+    assert (coverage, sorted(rounds.itertuples(index=False, name=None))) == (
+        {"syn-college": (2, 1, 1), "syn-invitational": (1, 1, 1)},
+        [
+            ("syn-college", SYN_PGAT, "syn-regional", 1, 71, True),
+            ("syn-invitational", SYN_PGAT, "syn-regional", 1, 71, True),
+        ],
+    )
+
+
+def test_official_copy_of_previously_observed_round_gains_nothing(tmp_path):
+    roster = synthetic_roster("syn-college", SYN_NCAA)
+    listed_round = (1, "2024-05-20", 71)
+    original = synthetic_event(
+        "syn-original", "syn-regional", SYN_NCAA, listed_round, url=f"{SITE}/college-results"
+    )
+    official = synthetic_event(
+        "syn-official", "syn-regional", SYN_PGAT, listed_round, url=f"{SITE}/official"
+    )
+    expanded = synthetic_event(
+        "syn-official",
+        "syn-regional",
+        SYN_PGAT,
+        listed_round,
+        (2, "2024-05-21", 69),
+        url=f"{SITE}/official",
+    )
+    baseline = collect_recordings(tmp_path, roster, SYN_LINK, original)
+    with_official = collect_recordings(
+        tmp_path, roster, SYN_LINK, original, official, retrieved_at=T2
+    )
+    with_extra_round = collect_recordings(
+        tmp_path, roster, SYN_LINK, original, expanded, retrieved_at=T3
+    )
+
+    assert [
+        (row["observed_rounds"], row["new_rounds"])
+        for report in (baseline, with_official, with_extra_round)
+        for row in report.cohorts.values()
+    ] == [(1, 1), (1, 0), (2, 1)]
+
+
+def test_recorded_graphql_errors_keep_previous_successful_rounds(tmp_path):
+    source = {
+        "id": "syn-feeder",
+        "kind": "pgatour_past_results",
+        "tournament_id": "R2025901",
+        "year": 20250,
+        "known_on": "2025-05-18",
+        "circuit": "feeder",
+    }
+    players = [{"player": {"id": "990082"}, "rounds": [{"score": "72"}]}]
+    first = collect_recordings(
+        tmp_path,
+        (source, {"data": {"tournamentPastResults": {"id": "R2025901", "players": players}}}),
+    )
+    good_hash = first.sources[0]["hash"]
+    out, snapshots = tmp_path / "out", tmp_path / "snapshots"
+    expected = {("pgatour:990082", "feeder", "R2025901", 1, None, "2025-05-18", 72, "observed")}
+    assert round_view(out) == expected
+
+    error_text = "synthetic upstream error detail"
+    valid_empty = {"data": {"tournamentPastResults": {"id": "R2025901", "players": []}}}
+    failed = collect_recordings(
+        tmp_path, (source, {**valid_empty, "errors": [{"message": error_text}]}), retrieved_at=T2
+    )
+    entry = failed.sources[0]
+    failure_record = next(r for r in load_records(snapshots) if r["hash"] == entry["hash"])
+    retained = round_view(out)
+
+    assert all(
+        error_text.encode() not in content
+        for root in (out, snapshots)
+        for content in output_files(root).values()
+    )
+    healthy = collect_recordings(tmp_path, (source, valid_empty), retrieved_at=T3)
+    assert (healthy.sources[0]["disposition"], round_view(out)) == ("acquired", set())
+
+    assert (entry["disposition"], entry["evidence_hash"], failure_record["response"], retained) == (
+        "unavailable",
+        good_hash,
+        None,
+        expected,
+    )
+
+
+def test_distinct_recorded_events_share_a_published_url(tmp_path):
+    published_url = f"{SITE}/college-results/two-events"
+    report = collect_recordings(
+        tmp_path,
+        synthetic_roster("syn-college", SYN_PGAT),
+        synthetic_event(
+            "syn-qualifier-file",
+            "syn-qualifier",
+            SYN_PGAT,
+            (1, "2024-05-20", 71),
+            url=published_url,
+        ),
+        synthetic_event(
+            "syn-final-file", "syn-final", SYN_PGAT, (1, "2024-05-22", 68), url=published_url
+        ),
+    )
+    out = tmp_path / "out"
+    event_sources = {s["id"]: s["hash"] for s in report.sources if s["kind"] == "rounds"}
+    written = {
+        (row["event_id"], row["score"], row["source_hash"])
+        for row in load_rows(out / "rounds.json")
+    }
+    replay = replay_transfer(out, tmp_path / "snapshots")
+    assert (written, sorted(zip(replay["event_id"], replay["score"], strict=True))) == (
+        {
+            ("syn-qualifier", 71, event_sources["syn-qualifier-file"]),
+            ("syn-final", 68, event_sources["syn-final-file"]),
+        },
+        [("syn-final", 68), ("syn-qualifier", 71)],
+    )
