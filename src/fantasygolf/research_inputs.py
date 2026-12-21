@@ -52,7 +52,7 @@ NON_FINISHES = {"CUT", "MC", "MISSED CUT", "MDF", "W/D", "WD", "DQ"}
 SG = {"02567": "ott", "02568": "approach", "02569": "around_green", "02564": "putting"}
 SG_TOTAL = "02675"
 QSCHOOL = re.compile(r"q-school|qualifying (school|tournament)", re.I)
-# The entry form is the current decision: only an open-ended override reaches it.
+# With no decision date, only an open-ended override reaches the entry form.
 NOW = pd.Timestamp.max
 
 COLUMNS = {
@@ -98,13 +98,22 @@ class InputBundle:
         return frozenset(self.coverage.loc[verified, "source"])
 
 
-def load_inputs(input_root: Path, *, output_root: Path | None = None) -> InputBundle:
+def load_inputs(
+    input_root: Path,
+    *,
+    output_root: Path | None = None,
+    decision_date: str | None = None,
+    require_evidence_offsets: bool = False,
+) -> InputBundle:
     """Read `input_root` without writing to it; with `output_root` (which must lie outside it)
-    also write the bundle there as CSV."""
+    also write the bundle there as CSV. Resolve the form on the ISO `decision_date` when given.
+    With `require_evidence_offsets`, departure and graduate timestamps must have a UTC offset.
+    """
     root = Path(input_root).resolve()
     out = None if output_root is None else Path(output_root).resolve()
     if out is not None and out.is_relative_to(root):
         raise ValueError(f"output root {out} is inside the input root {root}")
+    form_date = NOW if decision_date is None else pd.Timestamp(date.fromisoformat(decision_date))
     src = _Sources(root)
     db = _read_database(src)
     departures = src.csv(DEPARTURES)
@@ -125,10 +134,18 @@ def load_inputs(input_root: Path, *, output_root: Path | None = None) -> InputBu
         "players": players,
         "identity": _identity_evidence(db["main.player_xref"], overrides, corrections),
         "status": _frame(
-            departures, "status", rename={"full_name": "name"}, dates=["known_on", "effective_on"]
+            departures,
+            "status",
+            rename={"full_name": "name"},
+            timestamps=["known_on", "effective_on"],
+            require_offsets=require_evidence_offsets,
         ),
         "graduates": _frame(
-            graduates, "graduates", dates=["known_on"], numbers=["season", "class_rank"]
+            graduates,
+            "graduates",
+            timestamps=["known_on"],
+            numbers=["season", "class_rank"],
+            require_offsets=require_evidence_offsets,
         ),
         "developmental": _developmental(src),
     }
@@ -138,7 +155,7 @@ def load_inputs(input_root: Path, *, output_root: Path | None = None) -> InputBu
             ~entrants["event_id"].isin(incomplete), COLUMNS["fields"]
         ].reset_index(drop=True),
     }
-    groups = _groups(src, identity)
+    groups = _groups(src, identity, form_date)
     for (table, name), (rows, reasons) in identity.unresolved.items():
         src.cover("identity", name, "unresolved", rows, f"{table}: {'; '.join(sorted(reasons))}")
     bundle = InputBundle(
@@ -245,7 +262,9 @@ def _read_database(src: _Sources) -> dict[str, pd.DataFrame | None]:
     return found
 
 
-def _frame(frame, table, *, rename=None, dates=(), numbers=()) -> pd.DataFrame:
+def _frame(
+    frame, table, *, rename=None, dates=(), timestamps=(), numbers=(), require_offsets=False
+) -> pd.DataFrame:
     """`frame` in the table's columns (empty when its source is missing), types parsed."""
     if frame is None:
         frame = pd.DataFrame(columns=COLUMNS[table])
@@ -256,6 +275,18 @@ def _frame(frame, table, *, rename=None, dates=(), numbers=()) -> pd.DataFrame:
     frame = frame[COLUMNS[table]].copy()
     for column in dates:
         frame[column] = pd.to_datetime(frame[column])
+    for column in timestamps:
+        # Parse separately to preserve calendar dates alongside offset-aware instants.
+        stamps = frame[column].map(pd.Timestamp)
+        if require_offsets:
+            for raw, stamp in zip(frame[column], stamps, strict=True):
+                if pd.notna(stamp) and stamp.tzinfo is None:
+                    # The original text still distinguishes a date from a naive midnight.
+                    try:
+                        date.fromisoformat(raw.strip())
+                    except ValueError:
+                        raise ValueError(f"{table}.{column} timestamp needs a UTC offset") from None
+        frame[column] = stamps
     for column in numbers:
         frame[column] = pd.to_numeric(frame[column])
     return frame.reset_index(drop=True)
@@ -850,13 +881,15 @@ def _event_results(event, board) -> tuple[list[dict], str]:
     return finishers, "usable"
 
 
-def _groups(src, identity) -> pd.DataFrame:
-    """Entry-form candidates with the player each name means now (open-ended overrides only)."""
+def _groups(src, identity, decision: pd.Timestamp) -> pd.DataFrame:
+    """Entry-form candidates with the player each name means on the decision date."""
     if src.read(ENTRY_FORM) is None:
         return _frame(None, "groups")
     groups = read_groups(src.root / ENTRY_FORM)
     src.files[ENTRY_FORM]["rows"] = len(groups)
-    resolved = [identity.resolve("entry form", name, NOW, NOW) for name in groups["entry_name"]]
+    resolved = [
+        identity.resolve("entry form", name, decision, decision) for name in groups["entry_name"]
+    ]
     groups["player_id"] = [player_id for player_id, _ in resolved]
     groups["resolution"] = [how for _, how in resolved]
     return groups[COLUMNS["groups"]]

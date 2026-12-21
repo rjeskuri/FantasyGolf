@@ -74,12 +74,13 @@ import pytest
 
 from fantasygolf import research
 from fantasygolf.cli import main
-from test_research_inputs import write_workbook
+from test_research_inputs import write_csv, write_overrides, write_workbook
 
 URL = "https://example.test"
 DOWNLOADED = "2026-11-01T00:00:00+00:00"
 OK = "winner and payout match"
 RUN_ID = "fixture-2027"
+DRAFT_CUTOFF = "2027-01-17T12:00:00-05:00"
 HASHES = {"inputs", "model", "rules", "code", "environment"}
 OUTPUTS = ("forecasts.csv", "picks.csv")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -125,6 +126,7 @@ FORM = {
 }
 NAME = {pid(g, k): name_of(g, k) for g, cands in FORM.items() for k, _ in cands}
 MONEY = {
+    2024: {pid(1, 1): 500_000, pid(3, 3): 300_000},
     2026: {pid(g, k): m for g, cands in FORM.items() for k, m in cands if m is not None},
     # Only the season-2026 forecasts read 2025.
     2025: {
@@ -137,9 +139,15 @@ MONEY = {
         pid(14, 1): 700_000,
         pid(20, 4): 150_000,
     },
+    2027: {pid(12, 2): 8_000_000, pid(14, 2): 1_000_000},
 }
 PURSE = {season: sum(money.values()) for season, money in MONEY.items()}
-DATES = {2025: ("Jan 16 - 19", "Aug 14 - 17"), 2026: ("Jan 15 - 18", "Aug 13 - 16")}
+DATES = {
+    2024: ("Jan 18 - 21", "Aug 15 - 18"),
+    2025: ("Jan 16 - 19", "Aug 14 - 17"),
+    2026: ("Jan 15 - 18", "Aug 13 - 16"),
+    2027: ("Jan 14 - 17", "Aug 12 - 15"),
+}
 
 SCOPE_2027 = [  # the 2027 comparison scope: event, start, purse assumption, KFGL weight
     {"event_id": "R2027001", "start_date": "2027-01-14", "purse": 9_000_000.0, "weight": 1.0},
@@ -218,7 +226,10 @@ def build_inputs(root: Path, *, seasons=(2025, 2026)) -> Path:
                 [
                     (player, season, measure, value)
                     for player in sorted(MONEY[season])
-                    for measure, value in (("AVG", 0.25), ("MEASURED ROUNDS", 40.0))
+                    for measure, value in (
+                        ("AVG", 8.0 if season == 2027 else 0.25),
+                        ("MEASURED ROUNDS", 40.0),
+                    )
                 ],
             )
     finally:
@@ -359,6 +370,174 @@ def test_predict_fixture_writes_twenty_group_choices(work, tmp_path):
         assert SHA256.fullmatch(manifest["hashes"][key]), key
     for file in OUTPUTS:
         assert manifest["outputs"][file] == sha256(run_dir / file), file
+
+
+def test_january_draft_forecasts_explicit_season(work, tmp_path):
+    inputs = work / "inputs"
+    original, draft_player = pid(1, 3), "pgatour:99999"
+    name = NAME[original]
+    with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+        con.execute("INSERT INTO players VALUES (?, ?, 'XYZ', NULL, NULL)", [draft_player, name])
+        con.execute(
+            "UPDATE pga_archive.tournament_results SET player_id = ? WHERE player_id = ?",
+            [draft_player, original],
+        )
+    write_overrides(
+        inputs,
+        [
+            (name, draft_player, "2026-10-01", "2027-01-17"),
+            (name, original, "2027-02-01", ""),
+        ],
+    )
+    spec = write_spec(work, cutoff=DRAFT_CUTOFF, target_season=2027)
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0
+
+    manifest = manifest_of(out)
+    assert manifest["season"] == 2027
+    assert pd.Timestamp(manifest["cutoff"]) == pd.Timestamp(DRAFT_CUTOFF)
+    forecasts = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")
+    assert forecasts.index.is_unique
+    assert set(forecasts.index) == (set(NAME) - {original}) | {draft_player}
+    expected = MONEY[2026][original] * BUDGET_2027 / PURSE[2026]
+    assert forecasts.loc[draft_player, "expected_points"] == pytest.approx(expected)
+    picks = pd.read_csv(out / RUN_ID / "picks.csv").set_index("group")
+    assert (picks.loc[1, "entry_name"], picks.loc[1, "player_id"]) == (name, draft_player)
+
+
+@pytest.mark.parametrize(
+    "known_on",
+    [
+        ("2027-01-16", "2027-01-17", "2027-01-18"),
+        ("2027-01-18T01:59:59+09:00", "2027-01-18T02:00:00+09:00", "2027-01-18T02:00:02+09:00"),
+    ],
+    ids=["date evidence", "offset evidence"],
+)
+def test_explicit_decision_is_frozen_and_timezone_aware(work, tmp_path, known_on):
+    players = (pid(1, 1), pid(2, 1), pid(3, 3))
+    write_csv(
+        work / "inputs" / "manual" / "tour_departures.csv",
+        ["player_id", "full_name", "known_on", "effective_on", "event", "evidence", "url"],
+        [
+            (player, NAME[player], known, "2026-12-31", "deceased", "Synthetic notice", URL)
+            for player, known in zip(players, known_on, strict=True)
+        ],
+    )
+    draft = write_spec(work, cutoff=DRAFT_CUTOFF, target_season=2027)
+    out = tmp_path / "out"
+
+    assert predict(draft, out) == 0
+
+    frozen = tree(out / RUN_ID)
+    forecasts = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")
+    assert forecasts.loc[list(players[:2]), "expected_points"].tolist() == [0, 0]
+    later_points = MONEY[2026][players[2]] * BUDGET_2027 / PURSE[2026]
+    assert forecasts.loc[players[2], "expected_points"] == pytest.approx(later_points)
+
+    # One second later, the evidence and the form are the same, but the decision differs.
+    changed = {"cutoff": "2027-01-17T12:00:01-05:00", "target_season": 2027}
+    assert predict(write_spec(work, "changed.json", **changed), out) != 0
+    assert tree(out / RUN_ID) == frozen
+    assert predict(write_spec(work, "next.json", run_id="next-decision", **changed), out) == 0
+    assert (out / "next-decision" / "forecasts.csv").read_bytes() == frozen["forecasts.csv"]
+    assert manifest_of(out, "next-decision")["comparison_key"] != manifest_of(out)["comparison_key"]
+
+    naive = write_spec(
+        work, "naive.json", run_id="naive", cutoff="2027-01-17T12:00:00", target_season=2027
+    )
+    assert predict(naive, out) != 0
+    assert not (out / "naive").exists()
+
+
+def test_explicit_decision_rejects_offset_free_departure_evidence(work, tmp_path):
+    player = pid(1, 1)
+    write_csv(
+        work / "inputs" / "manual" / "tour_departures.csv",
+        ["player_id", "full_name", "known_on", "effective_on", "event", "evidence", "url"],
+        [(player, NAME[player], "2027-01-17T11:30:00", "2026-12-31", "deceased", "Notice", URL)],
+    )
+    spec = write_spec(work, cutoff=DRAFT_CUTOFF, target_season=2027)
+    out = tmp_path / "out"
+
+    assert predict(spec, out) != 0
+    assert not tree(out)
+
+
+def test_explicit_earnings_forecast_without_season_stats(work, tmp_path):
+    with duckdb.connect(str(work / "inputs" / "fantasygolf.duckdb")) as con:
+        con.execute("DROP TABLE season_stats")
+    spec = write_spec(work, cutoff=DRAFT_CUTOFF, target_season=2027)
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0
+
+    assert manifest_of(out)["season"] == 2027
+    points = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")["expected_points"]
+    for player in (pid(1, 1), pid(1, 3)):
+        expected = MONEY[2026][player] * BUDGET_2027 / PURSE[2026]
+        assert points[player] == pytest.approx(expected)
+
+
+def test_missing_payouts_preserve_a_forecast_cohort_gap(work, tmp_path):
+    with duckdb.connect(str(work / "inputs" / "fantasygolf.duckdb")) as con:
+        con.execute("DELETE FROM pga_archive.tournament_results")
+    # A legacy January 1 run forecasts 2027, but adds form-only candidates to the 2028 cohort.
+    spec = write_spec(work, cutoff="2027-01-01")
+    out = tmp_path / "out"
+
+    assert predict(spec, out) == 0
+
+    assert manifest_of(out)["season"] == 2027
+    forecasts = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")
+    assert forecasts.loc[pid(1, 1), "expected_points"] == 0  # Skill keeps him in the cohort.
+    gap = forecasts.loc[pid(12, 1)]  # Form only, with no skill season.
+    assert pd.isna(gap["expected_points"])
+    assert isinstance(gap["reason"], str) and gap["reason"].strip()
+
+
+def test_target_season_labels_cannot_change_draft_forecasts(tmp_path):
+    # 2024 gives the 2025 fold training rows. The known graduates supply its feeder cohort.
+    graduates = [(2024, "2023-12-01", pid(1, 1)), (2025, "2024-12-01", pid(3, 3))]
+    cases = [
+        ("earlier", (2024, 2025, 2026), []),
+        ("target-labels", (2024, 2025, 2026, 2027), []),
+        ("target-skill-only", (2024, 2025, 2026, 2027), []),
+        ("after-fold", (2024, 2025, 2026), [(2025, "2025-01-10", pid(14, 1))]),
+        ("at-fold", (2024, 2025, 2026), [(2025, "2025-01-01", pid(14, 1))]),
+    ]
+    results = {}
+    for run_id, seasons, extra_graduates in cases:
+        inputs = build_inputs(tmp_path / run_id / "inputs", seasons=seasons)
+        if run_id == "target-skill-only":
+            with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+                con.execute("DELETE FROM pga_archive.tournament_results WHERE season = 2027")
+        write_csv(
+            inputs / "manual" / "tour_graduates.csv",
+            ["season", "known_on", "player_id", "name", "class_rank", "url"],
+            [
+                (year, known, player, NAME[player], 2, URL)
+                for year, known, player in [*graduates, *extra_graduates]
+            ],
+        )
+        spec = write_spec(
+            inputs.parent,
+            run_id=run_id,
+            method="incumbent-v1",
+            cutoff=DRAFT_CUTOFF,
+            target_season=2027,
+        )
+        out = inputs.parent / "out"
+        assert predict(spec, out) == 0, run_id
+        manifest = manifest_of(out, run_id)
+        assert manifest["season"] == 2027
+        assert manifest["status"] == ("exploratory" if run_id == "target-labels" else "prospective")
+        results[run_id] = manifest["outputs"]
+
+    assert results["target-labels"] == results["earlier"], "2027 payouts or SG changed the fit"
+    assert results["target-skill-only"] == results["earlier"], "2027 SG changed the fit"
+    assert results["after-fold"] == results["earlier"], "the 2025 fold saw a later announcement"
+    assert results["at-fold"]["forecasts.csv"] != results["earlier"]["forecasts.csv"]
 
 
 def test_offline_replay_reproduces_hashes(work, tmp_path):

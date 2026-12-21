@@ -722,7 +722,7 @@ modules import nothing local beyond each other: the standard library, pandas, nu
 
 | function | does |
 |---|---|
-| `load_inputs(input_root: Path, *, output_root: Path \| None = None) -> InputBundle` | Reads the input root without writing to it and returns the bundle. With `output_root` it also writes `inventory.csv`, `coverage.csv`, `groups.csv`, `features/<name>.csv` and `labels/<name>.csv` there; without one it writes nothing. An `output_root` equal to or inside `input_root` (both resolved) raises `ValueError` before anything is read. |
+| `load_inputs(input_root: Path, *, output_root: Path \| None = None, decision_date: str \| None = None) -> InputBundle` | Reads the input root without writing to it and returns the bundle. `decision_date` is an ISO calendar date used for form identities. With `output_root` it also writes `inventory.csv`, `coverage.csv`, `groups.csv`, `features/<name>.csv` and `labels/<name>.csv` there. An output root equal to or inside the input root (both resolved) raises `ValueError` before anything is read. |
 | `read_groups(path: Path) -> DataFrame` | The entry form's candidates: `group` (int) and `entry_name` (the cell text, stripped), one row per candidate, ordered by group. Raises `ValueError` unless the groups are exactly 1..20, no candidate repeats within a group and every group's dropdown is a single-column absolute range on the first sheet. |
 | `name_key(name: str) -> str` | The spelling-insensitive key names are compared by: case, accents, spaces and punctuation ignored (`Ólafur Brekke` and `Olafur Brekke` match). |
 
@@ -842,9 +842,10 @@ it can mean, in this order:
 2. Overrides (`identity_overrides.csv`) whose window covers the row, `effective_from` to
    `effective_to` inclusive, a blank `effective_to` open-ended. A payout row is dated by its
    event's schedule start date, else by its whole season (1 January to 31 December of `year`
-   must lie inside the window). An entry-form name is the current decision, so only an
-   open-ended override reaches it. Exactly one covering player id resolves the row; overrides
-   that disagree leave it unresolved.
+   must lie inside the window). An entry-form name is dated by `decision_date`, with both ends
+   of the span set to that date. When `decision_date` is omitted, only an open-ended override
+   reaches the form. Exactly one covering player id resolves the row. Covering overrides for
+   different ids leave it unresolved.
 3. A name that has overrides, none of which covers the row, stays unresolved: the override is
    evidence the name has meant different players over time.
 4. A name matching exactly one player in `main.players` (by `name_key`) resolves to that player.
@@ -867,7 +868,7 @@ what was observed apart from what the incumbent imputed. The module imports noth
 
 | name | does |
 |---|---|
-| `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1") -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name (schedules, payouts, skill, graduates) through the decision season. `mode` is `incumbent-v1` or `strict-as-of`; any other mode, or a `decision_at` that is not an ISO date, raises `ValueError`. |
+| `build_features(bundle: InputBundle, *, decision_at: str, mode: str = "incumbent-v1", target_season: int \| None = None) -> FeatureBundle` | One row per cohort member and season, from the earliest season the inputs name through the decision season. `mode` is `incumbent-v1` or `strict-as-of`. `decision_at` is an ISO date in the legacy mode and an ISO timestamp with a UTC offset when `target_season` is supplied. |
 | `FeatureBundle` | Frozen dataclass of three DataFrames with the same rows in the same order, keyed by `year` (int, the season forecast) and `player_id`: `features`, `labels`, `evidence`. |
 
 - `features`: what is known before the season (below). No outcome is a feature, and no column is
@@ -880,18 +881,23 @@ what was observed apart from what the incumbent imputed. The module imports noth
 
 ### Seasons, cutoffs and cohorts
 
-- The decision season is the first season starting after `decision_at` (its year plus one) and
-  the last row built.
-- Row `Y` reads dated inputs known by min(1 January `Y`, `decision_at`): graduates (`known_on`
-  up to it), status changes (`known_on` up to it and `effective_on` by 1 January `Y`; the latest
-  by `effective_on`, then `known_on`, wins) and Korn Ferry results (`known_on` before 1 January
-  `Y` and up to it). This parameter replaces the reference's `DECISION_YEAR`, `AS_OF` and
-  `2026-12-02`. Payouts and strokes-gained seasons carry no publication date; row `Y` reads only
-  seasons before `Y`.
+- The last feature season is `target_season` when supplied. Legacy calls build through the
+  year after `decision_at`, including when the date falls on January 1.
+- Historical folds and legacy rows use min(January 1 of season `Y`, `decision_at`) as their
+  `known_on` limit. Their status changes must be effective by January 1 of `Y`. For the explicit
+  target row, graduates, status changes and eligible feeder results use `decision_at` as their
+  inclusive availability limit. Target-row status changes must also be effective by that cutoff.
+  The latest status by `effective_on`, then `known_on`, wins. Korn Ferry and Q-school results
+  retain their prior-calendar-year lags.
+- Offset-aware evidence is compared as instants after conversion to the cutoff's offset (UTC for
+  legacy date-only calls). Date-only evidence uses its calendar date, inclusive through the
+  cutoff's local day. January 1 historical boundaries use midnight at that same offset.
+- Annual payout and skill features for `Y` read only seasons before `Y`. Realized payouts and
+  skill for `Y` remain available as labels.
 - The cohort of `Y` is chosen before its outcomes: players with a start at a counted event or a
   strokes-gained season in `Y-3..Y-1`, graduates of `Y` known by the cutoff, and in the decision
-  season only the entry-form candidates with a `player_id`. Nothing from season `Y` or later
-  reaches row `Y`'s features, evidence or cohort, so appending seasons changes no earlier row.
+  season only the entry-form candidates with a `player_id`. Appending annual payouts or skill
+  for season `Y` or later leaves row `Y`'s features, evidence and cohort unchanged.
 
 ### Counted events and labels
 
@@ -971,8 +977,9 @@ result, `previous_kft_scoring` without a `Y-2` result, the Q-school columns with
   non-feeder (no model column reads it and `cohort` is unchanged). The descriptive `q_event`,
   `q_position`, `q_completed`, `college_rank` and `college_class` are not carried. Two graduate
   rows for one player and season known by the cutoff keep the later; the reference raised.
-- A `decision_at` inside a season reads that season's payouts and skill in full, since neither is
-  dated. The reference decided in December, after every counted event.
+- Annual payout and skill sources have season precision. The annual boundary treats the prior
+  seasons as complete at the fold. The reference's decision was in December after every counted
+  event.
 
 ### Rulings
 
@@ -1148,6 +1155,7 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 | `register_run(spec: dict, root: Path) -> Path` | Registers a spec (its `input_root` absolute) without forecasting: `root/<run_id>/manifest.json` with empty `outputs`, which the first `run` fills. Returns the directory. |
 | `reproduce(manifest, output_dir, reference, ledger, *, offline) -> dict` | Runs every spec in `manifest` (one spec or a list) as `run` does and compares each run with the frozen reports in `reference` (below). |
 | `evaluate_runs(manifest, output_dir, report, *, offline) -> dict` | Runs every spec in `manifest` as `run` does and scores the runs against their seasons' outcomes with `research_evaluation.evaluate` (Backtest evaluation). |
+| `register_draws(draws, root, name) -> Path` | Registers either full-field simulator's draws as `root/<name>/` (Season simulation, Registration). |
 
 ### Run spec (`run.json`)
 
@@ -1156,7 +1164,8 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 | `run_id` | the run's name in its registry: letters, digits, `.`, `_`, `-` |
 | `input_root` | an input root laid out like `data/` (Portable baseline inputs), read with `load_inputs` and never written to; a relative path resolves against the spec file's folder, never the working directory |
 | `method` | a `baseline_models` method, which names its version (`incumbent-v1`, `earnings-lag1`, ...) |
-| `cutoff` | ISO date; the season is the first starting on or after it (2027 for `2026-12-01`), as `forecast` reads `fit_before`; the features are `build_features(..., decision_at=cutoff)` in `incumbent-v1` mode |
+| `cutoff` | ISO date for legacy specs, or an ISO timestamp with a UTC offset when `target_season` is supplied. The cutoff's calendar date resolves form identities. |
+| `target_season` | Optional integer. With it, `forecast` receives January 1 of this season as `fit_before` and the feature builder uses the timestamp for its target row. With a legacy date-only spec, `fit_before` is `cutoff` and the forecast season is the first starting on or after that date. |
 | `seed` | integer, passed to `forecast` |
 | `scope` | `{"events": [{"event_id", "start_date", "purse", "weight"}, ...]}`: the season's events, purse assumptions and KFGL weights, the `ForecastScope` events |
 | `status` | optional: `prospective` or `exploratory` asks for that status (below) |
@@ -1165,6 +1174,16 @@ the registry and, for `backtest`, the ledger or the evaluation report.
 
 Any other key, a missing key or an unknown method raises `ValueError` before anything is read.
 The candidates are the entry form's names that resolve to a `player_id`, sorted by id.
+In a legacy January 1 spec, the model forecasts that calendar year and the feature builder
+adds the form candidates to the following year's cohort, as before. An explicit target adds
+them to the forecast season itself.
+
+The provisional 2027 draft spec uses `"target_season": 2027` and
+`"cutoff": "2027-01-17T12:00:00-05:00"`. The annual fit reads pre-2027 payouts and skill, and
+the spec supplies the remaining-event scope while the league's treatment of events underway
+is unconfirmed. Private retrospective form checks use the January 17 heuristic for 2024–2026.
+Those draft dates are unverified, and the 2024 workbook's December 2026 save date limits what
+it establishes about the original draft.
 
 ### Outputs (`<output-dir>/<run_id>/`)
 
@@ -1180,9 +1199,9 @@ The candidates are the entry form's names that resolve to a `player_id`, sorted 
   (the spec as given).
 - `comparison_key`: sha256 of the canonical JSON of what methods must share to be compared: the
   season, the scope events sorted by `event_id` (purse assumptions and weights included), the
-  entry form's resolved `(group, player_id)` pairs and the scoring and availability rules. It
-  never reads the method, seed, `run_id` or labels, so methods on one scope share it. It is not
-  identity: a run registered before it existed replays unchanged, and the backtest recomputes it.
+  entry form's resolved `(group, player_id)` pairs and the scoring and availability rules.
+  Explicit targets also include the cutoff with its time and offset as supplied. The key stays
+  independent of method, seed, `run_id` and labels. Backtest recomputes it on replay.
 
 CSVs are UTF-8 with `\n` line ends and pandas' shortest round-trip floats, so identical forecasts
 give identical bytes.
@@ -1357,10 +1376,9 @@ to `--report` (default `reports/backtest`). The protocol is `inclusive_position`
 
 ### Frozen folds and evidence limits
 
-- Each run is scored only on its own season, the first starting after its cutoff; its features
-  are as of the cutoff and its models fit on earlier seasons (Baseline models, Fit cutoffs and
-  folds). A list of runs with cutoffs a season apart is an expanding-window backtest whose folds
-  were frozen when they registered.
+- Each run is scored on its forecast season and fits on earlier seasons (Baseline models, Fit
+  cutoffs and folds). A list of runs for consecutive seasons is an expanding-window backtest
+  whose folds were frozen when they registered.
 - A season whose payouts are in the input root registers `exploratory`, so a backtest is a trial
   on inspected seasons, not prospective validation. A `prospective` run's input root lacks its
   season's outcomes, so it is listed unscored.
@@ -1460,6 +1478,186 @@ record. Two people with one name share one id; split them by hand in `entrants.c
 - A record path may climb out of the manifest's directory (`../../manual/...`), so a local-only
   manifest under `data/private/league/` can list workbooks in place; the output root still may
   not lie in the manifest's directory or hold a record.
+
+## Season simulation (`fantasygolf.season_simulation`)
+
+A season draw plays every sampled start once: one joint field per draw
+(`weekly_choice.sample_fields`), one persistent skill trajectory per player and draw
+(`round_skill.draw_skill_paths`) and one coherent result per event and draw, settled through the
+shared payout kernel (`event_scoring.settle_event`). The module allocates no fields and fits no
+skill; it takes both as inputs. The calendar, field capacities (already applied in the fields),
+purses and payout rules are explicit inputs, never inferred from outcomes. The functions are pure:
+no I/O. Both simulators return `fantasygolf.event_draws.EventDraws`, also importable from either
+simulator module. `research.SIMULATORS` lists both by their respective `ORDERING_VERSION`.
+
+### Public interface
+
+| name | does |
+|---|---|
+| `Cut(after_round, top)` | A "top N and ties" cut: after `after_round` rounds, the `top` lowest totals over those rounds and every entrant tied with the `top`-th make it. ValueError when either is below 1. |
+| `EventSpec(...)` | One calendar event's explicit inputs, keyword only (below). ValueError on `rounds` below 1, a cut at or after the last round, a `withdrawal_rate` outside [0, 1] or a negative sd. |
+| `finish_event(scores, event) -> DataFrame` | The event kernel on exact round scores: `scores` has `player_id`, `round` (1..`rounds`), `strokes`, and `team_id` at a team event. One row per entrant with the kernel columns (Draw schemas). ValueError on two scores for one player and round, or a round outside 1..`rounds`. |
+| `simulate_season(fields, skill_paths, event_rules, *, seed: int, mode="preseason") -> EventDraws` | Plays and settles every start of every draw. `fields`: `sample_fields`' starts (`draw_id`, `week`, `event_id`, `player_id`), plus `team_id` on a team event's rows. `skill_paths`: `draw_skill_paths`' frame (`draw_id`, `player_id`, `date`, `skill`; other columns ignored). `event_rules`: `EventSpec`s in any order. |
+| `EventDraws(results, coverage, mode, seed)` | The draws: the two frames below, the mode label and the seed. |
+| `research.register_draws(draws, root, name) -> Path` | Registers draws under their identity (Registration). |
+
+`simulate_season` raises ValueError on a start at an event without a spec, two specs for one
+event, a start without a skill-path value at its event's date in its draw (unsupported formats
+included), a player starting two events of one week in one draw, a team-event start without a
+`team_id`, a repeated draw/event/player key, or a `mode` other than `preseason` and `actual_field`.
+
+### Event inputs: `EventSpec`
+
+| field | holds |
+|---|---|
+| `event_id`, `date` | the calendar event and the date (`YYYY-MM-DD`) whose skill-path value its entrants play at |
+| `rules` | an `EventRules`: rule version, event class, weights, `format`, missed-cut rule |
+| `paid_schedule` | the documented paid schedule in `settle_event`'s form; a team event's amounts are per partner |
+| `purse_usd` | the advertised purse: reported, never used to scale a payment |
+| `rounds`, `cut` | the number of rounds, and a `Cut` or None (no cut: every entrant who completes the rounds finishes) |
+| `course_effect`, `course_sd`, `event_sd`, `round_sd` | strokes: the course's mean effect and the sds of the course, form and round shocks |
+| `withdrawal_rate` | the probability that an entrant withdraws before completing the event |
+| `format_version` | the competition format's version, copied onto every result row |
+
+### Strokes and shared randomness
+
+A round's strokes are whole: x rounded half up, where x is the sum of
+
+- the skill: the player's skill-path value in the draw at the event's `date`, one trajectory per
+  player and draw shared by every event he starts;
+- `course_effect`;
+- a course shock N(0, `course_sd`²), drawn once per draw and event and shared by every entrant
+  and round;
+- a form shock N(0, `event_sd`²), drawn once per draw, event and player and shared by his rounds;
+- round noise N(0, `round_sd`²), one per round.
+
+Withdrawal: one uniform per draw, event and player decides whether he withdraws (below
+`withdrawal_rate`), a second how many rounds he completes, uniform on 0 .. `rounds` - 1; the
+rounds after are never played.
+
+Every number is drawn from a generator keyed by identity, never by row order: the seed and the
+BLAKE2b hashes of (`course`, `draw_id`, `event_id`) or (`player`, `draw_id`, `event_id`,
+`player_id`). The same seed returns the same frames; reordering `fields`, `skill_paths` or the
+specs changes nothing; extra paths (a roster alternative's candidates who do not start) change
+nothing; an entrant added to one event leaves every other player's strokes unchanged (the finishes
+and money at that event may move, as its field changed). A player's scenario in a draw is
+therefore the same in every request with the same seed, inputs and start, so picks, uncertainty
+and policy comparisons join draws on (`seed`, `draw_id`, `event_id`, `player_id`).
+
+### Cuts, ties and withdrawals: `finish_event`
+
+- A player's rounds count from round 1 up to the first round without strokes.
+- Cut: only entrants who completed `after_round` rounds are counted and ranked; the line is the
+  `top`-th lowest of their totals through that round, and every entrant at or under it makes the
+  cut. `cut_strokes` is that total for every entrant who completed the cut round (NaN otherwise,
+  and at a no-cut event).
+- `status`: `cut` (completed the cut round outside the line: his later rounds are never played,
+  even when supplied, so a cut entrant who later withdraws is `cut`), `withdrawn` (stopped before
+  the cut round, or made the cut and did not complete the rounds) or `finished`. A no-cut event
+  keeps every entrant: those who complete the rounds finish.
+- `position`: finishers only, 1 + the finishers with strictly fewer strokes, so ties share the
+  best position; NaN otherwise. A withdrawn entrant never occupies a position.
+- `order` is a consecutive ordinal per competition unit. Finishers are ordered by final strokes,
+  then cut entrants by cut-round total. Equal scores within either group are ordered by the unit's
+  ID as text. This keeps tied finishers consecutive without changing their shared position or
+  payout. Withdrawn entrants have no order.
+- `rounds_played` and `strokes` (over the rounds played, NaN for none).
+
+### Teams
+
+At a `team` event the unit is the team (`team_id`): its round score is the best ball, the lowest
+of its partners' strokes in the round, each partner's strokes drawn under his own identity. The
+team completes the rounds every partner completed, so a partner's withdrawal withdraws the team.
+Partners share one score, status, order and position; the cut and ties count teams, and `settle_event`
+pays each partner the documented per-partner amount once.
+
+### Money
+
+`finish_event` settles each event and draw with `settle_event`, passing `position` and `status`
+(withdrawn entrants as unplaced finishers):
+
+- a tie of n at position p pools the documented amounts of p .. p+n-1 and splits them evenly, and
+  positions past the schedule pay 0;
+- a cut entrant gets the missed-cut payment under the rule's eligibility. A withdrawn entrant
+  receives zero purse money, including zero missed-cut payment;
+- `official_usd` is purse money only (position or missed cut); a documented bonus is paid to an
+  entrant, whatever his status, in `bonus_usd`, and never in `official_usd`, `eligible_usd` or
+  `points`;
+- `points` = `eligible_usd` x `weights[event_class]`; `available` and `reason` are
+  `settle_event`'s (a paid missed cut without a documented rule is unavailable, say).
+
+The paid total of an event and draw is therefore the documented amounts of the positions its
+finishers occupy, plus a missed-cut payment per cut entrant, plus its entrants' bonuses, to the
+cent; it may exceed `purse_usd` when the schedule pays more, as documented.
+
+### Draw schemas
+
+Both models return one `results` row per `fields` start, in input order, and carry the supplied
+`seed` and `mode` on `EventDraws`. The common result columns are below.
+
+| column | holds |
+|---|---|
+| `draw_id`, `event_id`, `player_id`, `week` | the start, with `week` present when supplied (required by the season simulator) |
+| `status`, `order`, `position` | `status` is `finished`, `cut`, `withdrawn` or null for an unsupported format. `order` runs from 1 through the number of finishers and cuts, per competition unit. `position` is the best occupied order in a finisher's tie block and is null for cuts and withdrawals. |
+| `official_usd`, `bonus_usd`, `eligible_usd`, `points`, `available`, `reason` | purse money, separate bonus payments, KFGL-eligible money, points and the kernel's availability and reason |
+| `rule_version`, `mechanism_version`, `ordering_version` | settlement rules, the simulator's cut/tie/withdrawal mechanisms and its ordering algorithm, respectively |
+
+Season results add `team_id` (NaN when absent), `skill`, `rounds_played` (float), `strokes`,
+`cut_strokes` and the input `format_version`. Their `mechanism_version` is
+`round-score-mechanisms-v1`, which identifies the score-based cut and ties, best-ball team handling
+and withdrawal timing. Their `ordering_version` is `round-score-v1`. `finish_event` returns
+`player_id` and the finish and settlement columns, including `order`.
+
+`coverage` has one row per configured event, sorted by `event_id`, with `event_id`, `format`,
+`disposition` (`simulated` or `unsupported_format`) and `reason` (empty for `simulated`). It
+includes events with zero starts. `simulated` indicates format support. Settlement availability
+is reported per result row. Unsupported events keep every start with `available=False`, missing
+status, ranks, scores and money, and a reason naming the format. Season supports individual and
+team stroke play. PL supports individual stroke play.
+
+### Modes
+
+`mode` labels the fields' provenance for both simulators. Both default to `preseason` for sampled
+fields based on information known at the decision. Use `actual_field` for diagnostics on a
+realized field. The label leaves simulation numbers unchanged. Other values raise ValueError.
+
+### Registration (`research.register_draws`)
+
+`register_draws(draws, root, name)` writes `root/<name>/` (`name` as a `run_id`): `draws.csv`, the
+results with a leading `seed` column sorted by the identity `DRAW_KEY` (`seed`, `draw_id`,
+`event_id`, `player_id`), `coverage.csv`, and `manifest.json`. The manifest records `name`, `mode`,
+`seed`, `key`, `rule_versions`, `mechanism_versions`, `ordering_versions`, `format_versions` when
+applicable, and `outputs` (file name to SHA-256 digest). Registering the same draws again rewrites
+nothing. Other draws under a registered name raise ValueError.
+
+### Simulator limits
+
+- Fields: positions rank the starts in `fields` only. A field of league candidates ranks them
+  among themselves; real positions need every entrant of the event in `fields`.
+- No team pairing for preseason fields: `sample_fields` writes no `team_id`, and the simulator never
+  invents pairs, so a team event needs the caller to pair partners. Team rounds are best ball
+  throughout; alternate-shot (foursomes) rounds are not modeled separately.
+- Withdrawal timing: uniform over the rounds completed, independent of score, skill and the cut;
+  a withdrawal before round 1 keeps its start (unpaid, unranked) rather than handing the spot to
+  an alternate. There are no disqualifications.
+- One cut per event: no second cut (made cut, did not finish) and no playoff, so a tie for first
+  shares position 1 and pools the first two amounts instead of paying a playoff winner.
+- Unsupported formats (match play and any other non-stroke format) carry the
+  `unsupported_format` disposition instead of a result.
+- Skill is constant within an event (the form shock is the event-level deviation) and the course
+  effect is the same for every player: no per-player course fit.
+- Cost: `settle_event` runs once per draw and event (about 2 ms), so a run costs about 2 ms x
+  draws x events on top of the draws themselves.
+
+### Rulings
+
+- Team score: best ball, each partner's rounds drawn under his own identity, the team withdrawn
+  with its first partner to withdraw.
+- Withdrawal timing is uniform on 0 .. `rounds` - 1 completed rounds.
+- Strokes round half up (`floor(x + 0.5)`).
+- A documented bonus is paid to an entrant whatever his status, withdrawn included.
+- A team-event start without a `team_id` raises ValueError rather than being paired or dropped.
+- `results.rounds_played` is a float so that unsupported events (NaN) keep one dtype.
 
 ## Weekly choice (`fantasygolf.weekly_choice`)
 
@@ -1724,12 +1922,12 @@ pure; `research.SIMULATORS` registers `simulate_pl` under `ORDERING_VERSION` for
 |---|---|
 | `ORDERING_VERSION` | `"plackett-luce-v1"`: the version of the PL ordering, written on every row as `ordering_version`; never a mechanism version. |
 | `EventSetup(*, rules, paid_schedule, cut=None, p_withdraw=0.0, p_tie=0.0, mechanism_version)` | One event: the kernel's `EventRules` and paid schedule, `cut` (the top `cut` positions and ties make it; None for a no-cut event), `p_withdraw` (each entrant withdraws independently), `p_tie` (each adjacent pair of the PL order is declared tied) and `mechanism_version`, the version of those three approximations. ValueError on a cut that is not a positive integer, a probability outside [0, 1] or an empty version. |
-| `simulate_pl(fields, strengths, event_rules, *, seed: int) -> EventDraws` | Simulates every draw and event of `fields` (below). ValueError on a repeated `draw_id`, `event_id`, `player_id` row, a field player without a strength, a strength that is not finite and positive, or an event without an `EventSetup`. |
-| `EventDraws` | Holds `results`, one row per `fields` row. |
+| `simulate_pl(fields, strengths, event_rules, *, seed: int, mode="preseason") -> EventDraws` | Simulates every draw and event of `fields` (below). ValueError on a repeated `draw_id`, `event_id`, `player_id` row, a field player without a strength, a strength that is not finite and positive, an event without an `EventSetup`, or an unknown `mode`. |
+| `EventDraws` | Holds `results`, `coverage`, `mode` and `seed` (Season simulation, Draw schemas). |
 
 `fields` holds `draw_id`, `event_id`, `player_id` (and `week`, carried over, when it comes from
-`weekly_choice.sample_fields`). An actual-field diagnostic repeats the event's real field in every
-draw; a preseason run passes `sample_fields`' joint fields. Either way only those entrants are
+`weekly_choice.sample_fields`). An `actual_field` diagnostic repeats the event's real field in every
+draw. A `preseason` run passes `sample_fields`' joint fields. Either way only those entrants are
 simulated, under their own `draw_id`, so a draw's scenario key (`draw_id`, `event_id`,
 `player_id`) is shared with every other model run on the same fields. `strengths` holds
 `player_id`, `strength`: PL worths fitted by the caller on observations before the forecast's
@@ -1760,19 +1958,23 @@ draw's finishes.
 
 ### Results
 
-`EventDraws.results` columns: `draw_id`, `event_id`, `player_id` (`week` when given), `status`
+`EventDraws.results` has `draw_id`, `event_id`, `player_id` (`week` when given), `status`
 (`finished` | `cut` | `withdrawn`), `order` (NaN when withdrawn), `position` (finished players
-only, else NaN), `official_usd`, `eligible_usd`, `points` (each summed over the kernel's rows for
-the player, NaN when any of them is unknown), `available` (all of the player's kernel rows),
-`reason` (the kernel's), `rule_version` (the kernel's), `mechanism_version` and
-`ordering_version`. A withdrawn entrant earns 0 official and eligible dollars and 0 points (NaN
-when the kernel cannot score the event). Rows keep the order of `fields`.
+only, else NaN), `official_usd`, `bonus_usd`, `eligible_usd`, `points`, `available` (all of the
+player's kernel rows), `reason`, `rule_version`, `mechanism_version` and `ordering_version`.
+Rows keep the order of `fields`, and empty results retain these columns.
 
-An event the kernel cannot score (an unsupported format such as match play, an event class
-without a weight) keeps a row per entrant with `available` False, NaN money or points and the
-kernel's own `reason`, so the challenger and every other model settled by the kernel report it
-alike; it is never a fabricated result or a dropped row. A `team` event is unavailable too, with
-a reason naming `ORDERING_VERSION`: PL orders individuals, and partners must share one finish.
+`official_usd` sums finish payouts and missed-cut payments. `bonus_usd` sums bonus payments and
+is zero for a supported player with no bonus. `eligible_usd` and `points` sum their respective
+values over the player's kernel rows. Each total is NaN if any of its contributing values is
+unknown. For a withdrawn entrant, known dollar and point totals are zero and unknown totals
+remain NaN.
+
+Unsupported formats such as match play keep a row per entrant with `available` False, NaN for
+all dollar and point totals, and the kernel's reason. PL also reports `team` events as
+unavailable with a reason naming `ORDERING_VERSION`, since partners must share one finish. An
+unresolved scoring rule, such as a missing event-class weight, preserves known dollars along
+with the kernel's `available` flag, reason and unknown values.
 
 ### Not a round-score simulator
 
@@ -1783,6 +1985,11 @@ count of positions plus ties, and ties are a per-pair chance, both approximation
 and the cut from simulated round scores and carries player form across a season; this challenger
 draws every event independently given the strengths. Both return `EventDraws` keyed the same way
 and settle through `settle_event`, so they compare on identical keys.
+
+PL records match play, team and other unsupported formats as `unsupported_format` in `coverage`.
+Their result rows have missing status, order and position. Events with supported formats keep
+their simulated ranks when a scoring rule is unresolved. Use `research.register_draws` to register
+PL draws, coverage and version metadata.
 
 ### Rulings
 

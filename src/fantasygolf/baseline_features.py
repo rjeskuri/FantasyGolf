@@ -156,22 +156,46 @@ class FeatureBundle:
 
 
 def build_features(
-    bundle: InputBundle, *, decision_at: str, mode: str = INCUMBENT
+    bundle: InputBundle,
+    *,
+    decision_at: str,
+    mode: str = INCUMBENT,
+    target_season: int | None = None,
 ) -> FeatureBundle:
-    """The preseason rows of every season up to the first one after `decision_at` (an ISO date),
-    each built from what was known by min(1 January of its season, `decision_at`)."""
+    """Preseason rows through `target_season`, or the year after a legacy ISO decision date.
+
+    With an explicit target, its dated evidence is read through the offset-aware `decision_at`.
+    Earlier folds retain their January 1 limit. Annual features read only earlier seasons.
+    """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    decided = pd.Timestamp(date.fromisoformat(decision_at))
-    inputs = _Inputs.from_bundle(bundle)
-    last = decided.year + 1
+    cutoff = _decision_cutoff(decision_at, target_season)
+    inputs = _Inputs.from_bundle(bundle, cutoff.tzinfo or "UTC")
+    decided = cutoff.tz_localize(None)
+    last = decided.year + 1 if target_season is None else target_season
     first = last if inputs.first is None else min(inputs.first, last)
-    frames = [_season(inputs, year, decided) for year in range(first, last + 1)]
+    frames = [
+        _season(inputs, year, decided, decision=year == last, explicit=year == target_season)
+        for year in range(first, last + 1)
+    ]
     base = pd.concat([f for f in frames if len(f)] or frames[-1:], ignore_index=True)
     observed = _design(base, impute=False)
     features = _design(base, impute=True) if mode == INCUMBENT else observed
     evidence = pd.concat([base[KEY], observed[FEATURES].notna()], axis=1)
     return FeatureBundle(features=features, labels=base[[*KEY, *LABELS]], evidence=evidence)
+
+
+def _decision_cutoff(text: str, target_season: int | None) -> pd.Timestamp:
+    if not isinstance(text, str):
+        raise ValueError("cutoff must be an ISO date or timestamp")
+    if target_season is None:
+        return pd.Timestamp(date.fromisoformat(text))
+    if type(target_season) is not int or not 1 <= target_season <= 9999:
+        raise ValueError("target_season must be an integer calendar year")
+    cutoff = pd.to_datetime(text, format="ISO8601")
+    if cutoff.tzinfo is None:
+        raise ValueError("cutoff with target_season must be an ISO timestamp with a UTC offset")
+    return cutoff
 
 
 def _counted_events(
@@ -251,11 +275,15 @@ def _annual_outcomes(payouts: pd.DataFrame, events: pd.DataFrame) -> pd.DataFram
         unweighted_money=("kfgl", "sum"),
     )
     budget = totals["year"].map(events.groupby("year")["weighted_purse"].sum())
-    return totals.assign(
+    annual = totals.assign(
         exposure=totals["started_purse"] / budget,
         share_bps=1e4 * totals["points"] / budget,
         conditional_bps=1e4 * totals["points"] / totals["started_purse"],
     )
+    # Empty sources can aggregate to object columns. Their lags still need numeric NaNs.
+    if annual.empty:
+        annual = annual.astype({name: float for name in annual.columns if name not in KEY})
+    return annual
 
 
 @dataclass(frozen=True)
@@ -271,16 +299,28 @@ class _Inputs:
     first: int | None  # the earliest season any input names
 
     @classmethod
-    def from_bundle(cls, bundle: InputBundle) -> _Inputs:
+    def from_bundle(cls, bundle: InputBundle, zone) -> _Inputs:
         def known(table: pd.DataFrame) -> pd.DataFrame:
             return table.loc[table["player_id"].notna()]
+
+        def dated(table: str, *columns: str) -> pd.DataFrame:
+            def local(value):
+                stamp = pd.Timestamp(value)
+                if stamp.tzinfo is not None:
+                    return stamp.tz_convert(zone).tz_localize(None)
+                return stamp
+
+            rows = known(bundle.features[table])
+            return rows.assign(**{col: pd.to_datetime(rows[col].map(local)) for col in columns})
 
         features, payouts = bundle.features, bundle.labels["payouts"]
         events = _counted_events(features["schedules"], payouts, bundle.verified_archive_editions)
         skill = known(features["skill"]).astype({"year": int})
+        if skill.empty:
+            skill = skill.astype(dict.fromkeys([*COMPONENTS, "rounds"], float))
         players = known(features["players"]).drop_duplicates("player_id")
-        graduates = known(features["graduates"])
-        results = known(features["developmental"])
+        graduates = dated("graduates", "known_on")
+        results = dated("developmental", "known_on")
         # A scored finisher without a numeric place (a missed cut) is at the bottom.
         percentile = 1 - (results["finish"] - 1) / (results["field"] - 1)
         seasons = (features["schedules"]["year"], payouts["year"], skill["year"])
@@ -290,7 +330,7 @@ class _Inputs:
             covered=frozenset(events["year"]),
             skill=skill,
             births=pd.to_datetime(players.set_index("player_id")["birth_date"]),
-            status=known(features["status"]),
+            status=dated("status", "known_on", "effective_on"),
             graduates=graduates,
             developmental=results.assign(
                 percentile=percentile.where(results["finish"].notna(), 0.0)
@@ -300,12 +340,14 @@ class _Inputs:
         )
 
 
-def _season(inputs: _Inputs, year: int, decided: pd.Timestamp) -> pd.DataFrame:
+def _season(
+    inputs: _Inputs, year: int, decided: pd.Timestamp, *, decision: bool, explicit: bool
+) -> pd.DataFrame:
     """Season `year`'s cohort with its unfilled features (lags of a season with counted events
     hold documented zeros), the third lag's share and the season's labels."""
     start = pd.Timestamp(year, 1, 1)
-    known_by = min(start, decided)
-    decision = year == decided.year + 1
+    known_by = decided if explicit else min(start, decided)
+    effective_by = decided if explicit else start
     annual, skill = inputs.annual, inputs.skill
     past = annual.loc[annual["year"].between(year - 3, year - 1)]
     sg = skill.loc[skill["year"].between(year - 3, year - 1)]
@@ -347,7 +389,7 @@ def _season(inputs: _Inputs, year: int, decided: pd.Timestamp) -> pd.DataFrame:
     d["age_missing"] = d["age"].isna().astype(int)
     status = inputs.status
     dated = (
-        status.loc[status["known_on"].le(known_by) & status["effective_on"].le(start)]
+        status.loc[status["known_on"].le(known_by) & status["effective_on"].le(effective_by)]
         .sort_values(["effective_on", "known_on"], kind="stable")
         .drop_duplicates("player_id", keep="last")
         .set_index("player_id")
@@ -389,7 +431,7 @@ def _feeder(results: pd.DataFrame, year: int, known_by: pd.Timestamp) -> pd.Data
     f["kft_top10"] = f["kft_top10s"] / (f["kft_starts"] + 3)
     f["kft_finish"] = by["percentile"].mean()
     two_back = history["known_on"].between(
-        pd.Timestamp(year - 2, 1, 1), pd.Timestamp(year - 2, 12, 31)
+        pd.Timestamp(year - 2, 1, 1), pd.Timestamp(year - 1, 1, 1), inclusive="left"
     )
     older = history.loc[history["route"].eq("kft") & two_back].groupby("player_id")
     previous = older["relative_strokes"].sum() / (older["rounds"].sum() + 20)
