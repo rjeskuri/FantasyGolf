@@ -41,7 +41,7 @@ REQUIRED = ("run_id", "input_root", "method", "cutoff", "seed", "scope")
 LABELS = {"timing": ("preseason", "diagnostic"), "evidence": ("proxy", "real")}
 EVENT_KEYS = ("event_id", "start_date", "purse", "weight")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-FEATURE_MODE = baseline_features.INCUMBENT
+FEATURE_MODE = baseline_features.COMPLETE
 PICK_RULE = "max expected_points; equal forecasts to the lower player_id; unresolved never picked"
 # What methods must share to be compared, with the season, the scope events and the groups.
 SCORING = "KFGL points = money x scope weight at each scope event; a missed cut pays 0"
@@ -106,7 +106,9 @@ def reproduce(manifest: Path, output_dir: Path, reference: Path, ledger: Path, *
     frozen_picks = pd.read_csv(Path(reference) / REFERENCE_PICKS)
     frames, runs, checked = [], [], set()
     for spec in specs:
-        run_manifest = _run(spec, path.parent, Path(output_dir))[0]
+        run_manifest = _run(spec, path.parent, Path(output_dir), mode=baseline_features.INCUMBENT)[
+            0
+        ]
         directory = Path(output_dir) / run_manifest["run_id"]
         rows, column = _compare(run_manifest, directory, frozen, frozen_picks)
         if column:
@@ -151,8 +153,13 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         run_manifest, record, bundle = _run(spec, path.parent, Path(output_dir))
         season, evidence = record["season"], record["evidence"]
         weights = {e["event_id"]: e["weight"] for e in record["scope"]["events"]}
+        coverage = baseline_features.event_coverage(bundle, season=season, event_ids=weights)
         paid = bundle.labels["payouts"].dropna(subset=["player_id"])
-        paid = paid.loc[paid["year"].eq(season) & paid["event_id"].isin(weights)]
+        paid = paid.loc[
+            paid["year"].eq(season)
+            & paid["event_id"].isin(coverage.loc[coverage["eligible"], "event_id"])
+        ]
+        scorable = bool(coverage["eligible"].all() and not paid.empty)
         keys = ("run_id", "method", "cutoff", "season", *LABELS, "comparison_key")
         runs.append(
             {
@@ -160,10 +167,10 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
                 "status": run_manifest["status"],
                 "events": len(weights),
                 "events_with_outcomes": sorted(set(paid["event_id"])),
-                "scored": not paid.empty,
+                "scored": scorable,
             }
         )
-        if paid.empty:
+        if not scorable:
             continue
         scored = (record["method"], season, *(record[key] for key in LABELS))
         if scored in seen:
@@ -183,7 +190,10 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
                 entered=paid["pos"].ne("DNS"),
                 made_cut=finish.notna(),  # a numbered finish; CUT, MC, WD, DQ and DNS have none
                 finish=finish,
-                points=paid["money"] * paid["event_id"].map(weights),
+                points=paid["money"].mask(
+                    paid["pos"].str.strip().str.upper().isin(baseline_features.MISSED_CUT), 0.0
+                )
+                * paid["event_id"].map(weights),
             )
         )
         ours = pd.read_csv(
@@ -290,9 +300,11 @@ def _statuses(reproduced: pd.Series, within: pd.Series) -> pd.Series:
     return status.mask(reproduced.isna(), "missing")
 
 
-def _run(spec: dict, base: Path, root: Path) -> tuple[dict, dict, InputBundle]:
+def _run(
+    spec: dict, base: Path, root: Path, *, mode=FEATURE_MODE
+) -> tuple[dict, dict, InputBundle]:
     """The run's manifest (registered, or written now), its record and its inputs."""
-    record, bundle = _prepare(spec, base)
+    record, bundle = _prepare(spec, base, mode=mode)
     registered = _registered(record, root)
     if registered is None:
         record["status"] = _status(record, bundle, root)
@@ -308,7 +320,7 @@ def _run(spec: dict, base: Path, root: Path) -> tuple[dict, dict, InputBundle]:
     return json.loads(manifest_text), record, bundle
 
 
-def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
+def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict, InputBundle]:
     """The run's record (everything in its manifest but `status` and `outputs`) and inputs."""
     spec = _validate(spec)
     root = Path(spec["input_root"])
@@ -336,7 +348,7 @@ def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
         "inputs": _digest(
             dict(zip(bundle.inventory["path"], bundle.inventory["sha256"], strict=True))
         ),
-        "model": _digest({"method": spec["method"], "features": FEATURE_MODE, "code": sources}),
+        "model": _digest({"method": spec["method"], "features": mode, "code": sources}),
         "rules": _digest({"season": season, "scope": spec["scope"], "pick": PICK_RULE}),
         "code": _digest(code),
         "environment": _digest(environment),
@@ -354,6 +366,7 @@ def _prepare(spec: dict, base: Path | None) -> tuple[dict, InputBundle]:
     record = {
         "run_id": spec["run_id"],
         "method": spec["method"],
+        "feature_mode": mode,
         "cutoff": spec["cutoff"],
         "season": season,
         "seed": spec["seed"],
@@ -444,7 +457,7 @@ def _outputs(record: dict, bundle: InputBundle) -> dict[str, bytes]:
     candidates = tuple(sorted(groups["player_id"].dropna().unique()))
     events = pd.DataFrame(record["scope"]["events"], columns=list(EVENT_KEYS))
     result = forecast(
-        build_features(bundle, decision_at=record["cutoff"], mode=FEATURE_MODE),
+        build_features(bundle, decision_at=record["cutoff"], mode=record["feature_mode"]),
         method=record["method"],
         fit_before=record["cutoff"],
         seed=record["seed"],

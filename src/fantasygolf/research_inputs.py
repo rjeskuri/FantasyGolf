@@ -340,6 +340,9 @@ def _schedules(src, purses) -> pd.DataFrame:
                 }
             )
     frame = pd.DataFrame(rows, columns=COLUMNS["schedules"])
+    calendar = frame.drop(columns=["source", "name", "purse_source"]).drop_duplicates()
+    for event in calendar.loc[calendar["event_id"].duplicated(keep=False), "event_id"].unique():
+        src.cover("schedule conflict", event, "conflicting")
     frame = frame.drop_duplicates("event_id", keep="first")
     return _frame(frame, "schedules", dates=["start_date", "end_date"])
 
