@@ -12,6 +12,7 @@ docs/design.md (Policy replay) documents the contracts and their limits.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -72,10 +73,10 @@ class PolicyResult:
 @dataclass(frozen=True, eq=False)
 class RunScenarios:
     """Scenarios centred on a registered run's forecasts. `events`: `event_id`, `phase`,
-    `starts_at`; `means`: `event_id`, `player_id`, `points` (expected). Draw d is the mean x a
-    gamma(SHAPE) multiplier, rescaled so each mean over the draws is exactly the forecast, drawn
-    from `seed` in one order over the whole calendar: every decision time sees the same
-    scenarios. Revealed results do not update them; a player with injury evidence draws 0."""
+    `starts_at`; `means`: `event_id`, `player_id`, `points` (expected, NaN if unavailable).
+    Draw d is the mean x a gamma(SHAPE) multiplier, rescaled so each mean over the draws is
+    exactly the forecast, drawn from `seed` in one order over the whole calendar. Revealed
+    results do not update the scenarios. A player with injury evidence draws 0."""
 
     events: pd.DataFrame
     means: pd.DataFrame
@@ -142,8 +143,11 @@ def _replay(
     observations = observations.reset_index(drop=True)
     revealed = pd.to_datetime(observations["revealed_at"], utc=True)
     calendar = scenario_provider.events
-    order = pd.to_datetime(calendar["starts_at"], utc=True).argsort(kind="stable").to_numpy()
+    starts = pd.to_datetime(calendar["starts_at"], utc=True)
+    order = starts.argsort(kind="stable").to_numpy()
     calendar = calendar.iloc[order]
+    # Direct providers may encode zero points with omitted rows. Registered runs need a forecast.
+    sparse = not isinstance(scenario_provider, RunScenarios)
     scored = {
         a.action.event_id
         for s in _phases(initial_state)
@@ -161,12 +165,14 @@ def _replay(
             for action, decided, _ in recorded:
                 changed = _try(state, action, ruled, decided)
                 state = state if changed is None else changed
-        seen = observations.loc[revealed.le(pd.Timestamp(starts_at))]
+        instant = pd.Timestamp(starts_at)
+        seen = observations.loc[revealed.le(instant)]
         first = draws is None
         if first:
             draws = scenario_provider.forecast(seen, decision_at=starts_at, seed=seed)
         if acting and policy == "immediate" and first:
-            state = _immediate(state, _expected(draws), rules, starts_at)
+            value = _expected(draws, starts.ge(instant).sum(), state, rules, sparse=sparse)
+            state = _immediate(state, value, rules, starts_at)
         elif acting and policy == "wait":
             injured = set(seen.loc[seen["kind"].eq("injury"), "player_id"])
             out = [slot for slot, player in sorted(state.roster.items()) if player in injured]
@@ -174,7 +180,8 @@ def _replay(
                 now = draws if first else scenario_provider.forecast(
                     seen, decision_at=starts_at, seed=seed
                 )  # fmt: skip
-                state = _wait(state, out, injured, _expected(now), rules, starts_at)
+                value = _expected(now, starts.ge(instant).sum(), state, rules, sparse=sparse)
+                state = _wait(state, out, injured, value, rules, starts_at)
         at = datetime.fromisoformat(starts_at)
         holders += [(event_id, phase, _holder(changes, at)) for changes in state.tenure.values()]
         state = _score(state, observations, revealed, event_id, starts_at, ruled)
@@ -182,7 +189,7 @@ def _replay(
     return PolicyResult(
         state=state,
         draws=draws,
-        modelled=_modelled(holders, draws),
+        modelled=_modelled(holders, draws, sparse=sparse),
         label=POINTS_ONLY if rules is None else DOCUMENTED,
     )
 
@@ -221,14 +228,18 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
     label = SENSITIVITY if assumed and case.label == DOCUMENTED else case.label
     empty = pd.DataFrame(columns=OBSERVATION)
     draws = case.provider.forecast(empty, decision_at=decided, seed=case.record["seed"])
-    hold = _modelled(_held(case.state, case.events), draws)
+    starts = pd.to_datetime(case.events["starts_at"], utc=True)
+    events = case.events.loc[starts.ge(pd.Timestamp(decided))]
+    held = _held(case.state, events)
+    hold = _modelled(held, draws)
     checked = {
         "run_id": case.record["run_id"],
         "label": label,
         "trade": data["trade"],
         "draws": int(draws["draw_id"].nunique()),
         "expected_points": {
-            p: float(s.mean()) for p, s in hold.groupby("phase", sort=False)["points"]
+            p: research._number(s.mean(skipna=False))
+            for p, s in hold.groupby("phase", sort=False)["points"]
         },
         **dict.fromkeys(("expected_gain", "gain_sd", "gain_lo", "gain_hi", "remaining")),
         "expected_gain_by_phase": {},
@@ -236,27 +247,30 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
         "limits": limits,
     }
     if case.rules is not None:
-        gain = _gain(traded, case.events, draws, hold)
-        total = gain.groupby("draw_id")["points"].sum()
-        lo, hi = np.quantile(total, INTERVAL)
-        checked |= {
-            "expected_gain": float(total.mean()),
-            "gain_sd": float(total.std(ddof=1)),
-            "gain_lo": float(lo),
-            "gain_hi": float(hi),
-            "expected_gain_by_phase": {
-                p: float(s.mean()) for p, s in gain.groupby("phase", sort=False)["points"]
-            },
-            "remaining": dict(traded.remaining),
+        gain = _modelled(_held(traded, events), draws, against=held)
+        total = gain.groupby("draw_id")["points"].sum(min_count=gain["phase"].nunique())
+        if len(total) and total.notna().all():
+            lo, hi = np.quantile(total, INTERVAL)
+            checked.update(
+                expected_gain=float(total.mean()),
+                gain_sd=research._number(total.std()),
+                gain_lo=float(lo),
+                gain_hi=float(hi),
+            )
+        checked["expected_gain_by_phase"] = {
+            p: research._number(s.mean(skipna=False))
+            for p, s in gain.groupby("phase", sort=False)["points"]
         }
+        checked["remaining"] = dict(traded.remaining)
         for incoming in case.rules.groups.get(trade.slot, ()):
             action = Action(
                 kind="swap", effective_at=trade.effective_at, slot=trade.slot, incoming=incoming
             )
             other = _try(case.state, action, case.rules, decided)
             if other is not None:
-                points = _gain(other, case.events, draws, hold).groupby("draw_id")["points"]
-                expected = float(points.sum().mean())
+                gain = _modelled(_held(other, events), draws, against=held)
+                total = gain.groupby("draw_id")["points"].sum(min_count=gain["phase"].nunique())
+                expected = research._number(total.mean(skipna=False))
                 checked["alternatives"].append(
                     {"slot": trade.slot, "incoming": incoming, "expected_gain": expected}
                 )
@@ -312,21 +326,26 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
                 for a, _, _ in case.playoff_actions
                 if a not in applied
             ]  # fmt: skip
-        modelled = {
-            p: r.modelled.set_index(["draw_id", "phase"])["points"] for p, r in replayed.items()
+        holdings = {
+            policy: [
+                holding
+                for state in _phases(result.state)
+                for holding in _held(state, case.events.loc[case.events["phase"].eq(state.phase)])
+            ]
+            for policy, result in replayed.items()
         }
         realized = {p: _realized(r.state) for p, r in replayed.items()}
         for policy in POLICIES:
-            gain = modelled[policy] - modelled["hold"]
+            gain = _modelled(holdings[policy], replayed[policy].draws, against=holdings["hold"])
             for phase in (p for p in PHASES if p in set(event_phases)):
                 if phase in incomplete:
                     rows.append((season, policy, phase, np.nan, np.nan, np.nan, case.label))
                     continue
                 points = realized[policy][phase]
-                mine = gain[gain.index.get_level_values("phase") == phase]
+                mine = gain.loc[gain["phase"].eq(phase), "points"]
                 rows.append(
                     (season, policy, phase, points, points - realized["hold"][phase],
-                     float(mine.mean()) if len(mine) else 0.0, case.label)
+                     float(mine.mean(skipna=False)), case.label)
                 )  # fmt: skip
     frame = pd.DataFrame(rows, columns=BACKTEST)
     summary = (
@@ -411,7 +430,7 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
         f"{events['starts_at'].iloc[-1][:10]}; the trade is checked from the regular roster",
     ]
     if unforecast:
-        limits.append(f"no forecast, drawn as 0: {', '.join(unforecast)}")
+        limits.append(f"forecast unavailable: {', '.join(unforecast)}")
     if rules is None:
         limits.append(
             "points-only: no documented rules, so allowances are unknown, recorded actions "
@@ -456,7 +475,7 @@ def _calendar(record: dict, bundle: InputBundle) -> tuple[pd.DataFrame, str | No
 
 def _means(record: dict, output_dir: Path, events: pd.DataFrame) -> tuple[pd.DataFrame, list]:
     """Each candidate's expected points at each scope event: the run's forecast x the event's
-    share of the scope budget (purse x weight); a candidate without a forecast is 0."""
+    share of the scope budget (purse x weight). Missing forecasts stay NaN."""
     forecasts = pd.read_csv(
         Path(output_dir) / record["run_id"] / research.FORECASTS, dtype={"player_id": str}
     )
@@ -465,7 +484,7 @@ def _means(record: dict, output_dir: Path, events: pd.DataFrame) -> tuple[pd.Dat
     means = forecasts[["player_id", "expected_points"]].merge(
         events[["event_id"]].assign(share=share), how="cross"
     )
-    means["points"] = means["expected_points"].fillna(0.0) * means["share"]
+    means["points"] = means["expected_points"] * means["share"]
     unforecast = sorted(forecasts.loc[forecasts["expected_points"].isna(), "player_id"])
     return means[["event_id", "player_id", "points"]], unforecast
 
@@ -551,10 +570,11 @@ def _results(case: _Case, paid: pd.DataFrame) -> pd.DataFrame:
 def _immediate(state, value: pd.Series, rules: RosterRules, at: str) -> RosterState:
     """Same-group swaps by decreasing expected gain, positive only, one per slot."""
     gains = sorted(
-        (value.get(holder, 0.0) - value.get(incoming, 0.0), slot, incoming)
+        (value[holder] - value[incoming], slot, incoming)
         for slot, holder in state.roster.items()
+        if holder in value
         for incoming in rules.groups.get(slot, ())
-        if incoming != holder
+        if incoming != holder and incoming in value
     )
     swapped = set()
     for loss, slot, incoming in gains:
@@ -572,9 +592,9 @@ def _wait(state, slots, injured: set, value: pd.Series, rules: RosterRules, at: 
     (above 0, without injury evidence)."""
     for slot in slots:
         options = sorted(
-            (-value.get(p, 0.0), p)
+            (-value[p], p)
             for p in rules.groups.get(slot, ())
-            if p != state.roster[slot] and p not in injured
+            if p != state.roster[slot] and p not in injured and p in value
         )
         for negative, incoming in options:
             if negative >= 0 or state.remaining["swap"] < 1:
@@ -611,10 +631,16 @@ def _score(state, observations, revealed, event_id: str, starts_at: str, rules) 
     return apply_action(state, action, rules=rules, decision_at=decided)
 
 
-def _expected(draws: pd.DataFrame) -> pd.Series:
-    """Per player: expected points over the forecast's events (a missing row is 0)."""
+def _expected(draws: pd.DataFrame, events: int, state, rules, *, sparse: bool) -> pd.Series:
+    """Expected points of players with coverage over the remaining events and draws."""
     n = draws["draw_id"].nunique()
-    return draws.groupby("player_id")["points"].sum() / n if n else pd.Series(dtype=float)
+    totals = draws.groupby("player_id")["points"].agg(["sum", "count", "size"])
+    required = totals["size"] if sparse else n * events
+    value = (totals["sum"] / n).where(totals["count"].eq(required))
+    if sparse:
+        players = set(state.roster.values()).union(*rules.groups.values())
+        value = value.reindex(sorted(players), fill_value=0.0)
+    return value.dropna()
 
 
 def _holder(changes, at: datetime) -> str:
@@ -632,23 +658,29 @@ def _held(state: RosterState, events: pd.DataFrame) -> list[tuple]:
     ]
 
 
-def _modelled(holders: list[tuple], draws: pd.DataFrame) -> pd.DataFrame:
-    """Per draw and phase of the held events in `draws`: the holders' points (0 when absent)."""
-    held = pd.DataFrame(holders, columns=["event_id", "phase", "player_id"])
-    held = held.loc[held["event_id"].isin(set(draws["event_id"]))]
+def _modelled(
+    holders: list[tuple], draws: pd.DataFrame, *, against=(), sparse=False
+) -> pd.DataFrame:
+    """Points by draw and phase, or a paired difference after shared holdings cancel."""
+    terms = Counter(holders)
+    terms.subtract(against)
+    held = pd.DataFrame(
+        [(*key, slots) for key, slots in terms.items() if slots],
+        columns=["event_id", "phase", "player_id", "slots"],
+    )
     joined = held.merge(draws[DRAW], on=["event_id", "player_id"])
-    points = joined.groupby(["draw_id", "phase"])["points"].sum()
+    joined["points"] *= joined["slots"]
+    totals = joined.groupby(["draw_id", "phase"])["points"].agg(["sum", "count", "size"])
+    phases = {phase for _, phase, _ in holders}
     index = pd.MultiIndex.from_product(
-        [sorted(set(draws["draw_id"])), [p for p in PHASES if p in set(held["phase"])]],
+        [sorted(set(draws["draw_id"])), [p for p in PHASES if p in phases]],
         names=["draw_id", "phase"],
     )
-    return points.reindex(index, fill_value=0.0).astype(float).reset_index()
-
-
-def _gain(state, events: pd.DataFrame, draws: pd.DataFrame, hold: pd.DataFrame) -> pd.DataFrame:
-    """Per draw and phase: `state`'s modelled points minus holding's."""
-    mine = _modelled(_held(state, events), draws)
-    return mine.assign(points=mine["points"] - hold["points"])
+    totals = totals.reindex(index, fill_value=0)
+    phase_size = index.get_level_values("phase").map(held.groupby("phase").size()).fillna(0)
+    required = totals["size"] if sparse else phase_size
+    points = totals["sum"].astype(float).where(totals["count"].eq(required))
+    return points.rename("points").reset_index()
 
 
 def _phases(state: RosterState) -> list[RosterState]:

@@ -218,7 +218,8 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
     if not offline:
         raise ValueError("research runs read only their input root: run them offline")
     path = Path(manifest)
-    forecasts, outcomes, groups, runs, seen, scopes, forms = [], [], [], [], set(), {}, {}
+    forecasts, groups, runs, seen, scopes, forms = [], [], [], set(), {}, {}
+    outcomes_by_season = {}
     audits = []
     for spec in _specs(path):
         run_manifest, record, bundle = _run(spec, path.parent, Path(output_dir))
@@ -252,15 +253,20 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         groups.append(form.assign(season=season, evidence=evidence))
         field_known = paid["event_id"].map(coverage["field_complete"])
         finish = pd.to_numeric(paid["pos"].str.removeprefix("T"), errors="coerce")
-        outcomes.append(
-            paid[["event_id", "player_id"]].assign(
+        board = (
+            paid[["event_id", "player_id"]]
+            .assign(
                 season=season,
                 entered=paid["pos"].ne("DNS").where(field_known),
                 made_cut=finish.notna().where(field_known),
-                finish=finish.where(field_known),
+                finish=finish.astype(float).where(field_known),
                 points=_kfgl_money(paid) * paid["event_id"].map(weights),
             )
+            .set_index(["event_id", "player_id"])
+            .sort_index()
         )
+        if not outcomes_by_season.setdefault(season, board).equals(board):
+            raise ValueError(f"the runs of season {season} read different outcomes")
         ours = pd.read_csv(
             Path(output_dir) / record["run_id"] / FORECASTS, dtype={"player_id": str}
         )
@@ -272,30 +278,19 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
                 **{key: record[key] for key in LABELS},
             )
         )
-    if not forecasts:
+    if forecasts:
+        outcomes = pd.concat(outcomes_by_season.values()).reset_index()
+    else:
         # Use the evaluation's normal schemas even when every run failed coverage.
         forecasts.append(
             pd.DataFrame(
                 columns=["method", "season", "player_id", "event_id", *LABELS, "comparison_key"]
             )
         )
-        outcomes.append(
-            pd.DataFrame(
-                columns=[
-                    "season",
-                    "event_id",
-                    "player_id",
-                    "entered",
-                    "made_cut",
-                    "finish",
-                    "points",
-                ]
-            )
+        outcomes = pd.DataFrame(
+            columns=["season", "event_id", "player_id", "entered", "made_cut", "finish", "points"]
         )
         groups.append(pd.DataFrame(columns=["season", "evidence", "group", "player_id"]))
-    outcomes = pd.concat(outcomes, ignore_index=True).drop_duplicates()
-    if outcomes.duplicated(["season", "event_id", "player_id"]).any():
-        raise ValueError("the runs of one season read different outcomes")
     result = evaluate(
         pd.concat(forecasts, ignore_index=True),
         outcomes,

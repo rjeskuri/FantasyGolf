@@ -20,6 +20,7 @@ import pandas as pd
 
 from fantasygolf import research
 from fantasygolf.baseline_features import MISSED_CUT
+from fantasygolf.entry_form import GROUPS
 from fantasygolf.event_scoring import MISSED_CUT_RULES
 
 ANALYSIS = "fixed_team_replay"
@@ -215,17 +216,18 @@ def replay_fixed_team(
     coverage: ReplayCoverage,
 ) -> ReplayResult:
     """Replay `team` against `event_outcomes` (`event_id`, `player_id`, `kind`, `official_usd`)
-    under `rules`. A calendar event without outcome rows, or a rostered player's unknown payment
-    there, leaves its phase incomplete: `points` NaN, `points_lo` the known points, `points_hi`
-    inf. `rank` needs a complete total and every opponent in `coverage` known."""
+    under `rules`. A vacant required slot, a calendar event without outcome rows or an unknown
+    rostered payment leaves a phase incomplete: `points` NaN, `points_lo` the known points and
+    `points_hi` inf. `rank` needs a complete total and every opponent in `coverage` known."""
     scored = _eligible_points(event_outcomes, rules)
     gaps = coverage.payout_gaps
     if gaps is None:
         gaps = dict.fromkeys(rules.calendar.keys() - set(scored["event_id"]), "no outcome rows")
     else:
         scored = scored.loc[~scored["event_id"].isin(gaps)]
-    players = {player for player in team.slots.values() if player is not None}
-    vacant = sorted(slot for slot, player in team.slots.items() if player is None)
+    roster = dict.fromkeys(GROUPS) | dict(team.slots)
+    players = {player for player in roster.values() if player is not None}
+    vacant = sorted(slot for slot, player in roster.items() if player is None)
     payments = scored.loc[scored["player_id"].isin(players)]
     payments = payments.reset_index(drop=True)
 
@@ -248,7 +250,7 @@ def replay_fixed_team(
         [
             (slot, player, phase, points.get((phase, player), math.nan))
             for phase in rules.phases()
-            for slot, player in sorted(team.slots.items())
+            for slot, player in sorted(roster.items())
         ],
         columns=SLOTS,
     )
@@ -259,7 +261,7 @@ def replay_fixed_team(
         # The known points of each slot (unknown payments skipped): a lower bound, as money
         # and weights are never negative.
         known = payments.loc[payments["phase"].eq(phase)].groupby("player_id")["points"].sum()
-        lo = float(sum(known.get(player, 0.0) for player in team.slots.values()))
+        lo = float(sum(known.get(player, 0.0) for player in roster.values()))
         total = lo if complete else math.nan
         rank, reason = _rank(team.team_id, phase, total, coverage)
         if vacant:
