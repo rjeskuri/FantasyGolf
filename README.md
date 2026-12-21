@@ -198,8 +198,10 @@ and write nothing. A `backtest` manifest
 is ignored, replays `hold`, `immediate` and `wait` against the season's audited payouts and
 writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
 modelled gain, label) and `policy_backtest_summary.csv` (mean and sd by policy, phase and label).
-Recorded actions reserve the decision phase's allowance when announced. The holder changes at
-the later of the decision and effective times, and each event credits the holder at its start.
+The later of an action's decision and effective times sets its phase and when the holder
+changes. Announcements reserve allowances in that phase. Before the first playoff decision,
+replay applies predeclared playoff commitments under fresh playoff allowances. Each event credits
+the holder at its start.
 Incomplete phases leave realized totals and paired gains blank and contribute no seasons to the
 summary. The limits report names the events with gaps.
 
@@ -208,7 +210,8 @@ Availability is optional. A revealed and effective `injury` or `withdrawal` can 
 Scenarios use independent draws around registered event forecasts or a labelled season-allocation
 approximation. Season allocation requires a known event purse and a positive total weighted
 purse. A changed holding with missing forecast coverage leaves its gain unavailable. Trade checks
-cover the regular roster and include commitments already announced at the proposed decision.
+include announced regular commitments and carry that roster through any remaining playoff events.
+The forecast excludes recorded playoff actions, including those already announced.
 For a hypothetical entry, supply `rules.basis` as `harmonized` to get `sensitivity`. That label
 also applies when a missing action timestamp is set to the supplied timestamp, or to the first
 event start when both are missing. Omit rules for `points-only`. Each label has its own summary rows.

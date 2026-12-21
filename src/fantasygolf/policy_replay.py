@@ -157,8 +157,8 @@ def _replay(
     rules: RosterRules | None,
     seed: int,
     ruled: RosterRules,
-    recorded: tuple = (),
-    playoff_start: str | None = None,
+    regular_actions: tuple = (),
+    playoff_actions: tuple = (),
 ) -> PolicyResult:
     """Reserve announced actions before each event's decision and score effective holders."""
     if policy not in POLICIES:
@@ -179,21 +179,18 @@ def _replay(
         if a.action.kind == "score"
     }
     state, draws, holders, forecasts = initial_state, None, [], []
-    pending = deque(recorded)
+    pending = {"regular": deque(regular_actions), "playoff": deque(playoff_actions)}
     for event_id, phase, starts_at in calendar[["event_id", "phase", "starts_at"]].itertuples(
         index=False
     ):
         if event_id in scored or (phase == "regular" and state.phase == "playoff"):
             continue
         instant = pd.Timestamp(starts_at)
-        while pending and pd.Timestamp(pending[0][1]) <= instant:
-            action, decided, _ = pending.popleft()
-            if state.phase == "regular" and _in_playoffs(decided, playoff_start):
-                state = begin_playoffs(state, ruled, starts_at=playoff_start)
-            changed = _try(state, action, ruled, decided)
-            state = state if changed is None else changed
         if phase == "playoff" and state.phase == "regular":
-            state = begin_playoffs(state, ruled, starts_at=playoff_start or starts_at)
+            # Regular actions can be declared after the last regular event in the scope.
+            state = _apply_recorded(state, pending["regular"], ruled, instant)
+            state = begin_playoffs(state, ruled, starts_at=starts_at)
+        state = _apply_recorded(state, pending[phase], ruled, instant)
         at = datetime.fromisoformat(starts_at)
         roster = state.roster_at(at)
         seen = observations.loc[revealed.le(instant)]
@@ -229,8 +226,8 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
     """`fantasygolf trade-check`: run the manifest's run spec as `research.run` does, check its
     trade against holding over the run's draws and write `trade_check.json` to `report`; return
     the report. ValueError (a `RosterError` for an illegal trade) before anything is forecast
-    or written: a timestamp without a UTC offset, a playoff trade (checked from the regular
-    roster only), a decision after the last scope event."""
+    or written: a timestamp without a UTC offset, a playoff trade, a decision after the last
+    scope event. Forecasts carry the regular roster through any remaining playoff events."""
     if not offline:
         raise ValueError("research runs read only their input root: run them offline")
     path = Path(manifest)
@@ -255,7 +252,13 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
         state = apply_action(state, action, rules=case.ruled, decision_at=known_at)
     if case.rules is not None:
         traded = apply_action(state, trade, rules=case.rules, decision_at=decided)
-    limits = case.limits + ([assumption] if assumption else [])
+    limits = [
+        *case.limits,
+        "trade-check carries the regular roster through remaining playoff events and excludes "
+        "recorded playoff actions from the forecast, including those already announced",
+    ]
+    if assumption:
+        limits.append(assumption)
     label = SENSITIVITY if assumption and case.label == DOCUMENTED else case.label
     draws = case.provider.forecast(case.availability, decision_at=decided, seed=case.record["seed"])
     starts = pd.to_datetime(case.events["starts_at"], utc=True)
@@ -338,7 +341,7 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
             for action, decided, _ in actions:
                 trial = apply_action(trial, action, rules=case.ruled, decision_at=decided)
             if trial.phase == "regular":
-                trial = begin_playoffs(trial, case.ruled, starts_at=case.playoff_start)
+                trial = begin_playoffs(trial, case.ruled)
         audit, paid = research._scoring_evidence(case.bundle, season, case.events["event_id"])
         gaps = audit.loc[~audit["payout_complete"], "reason"]
         event_phases = case.events.set_index("event_id")["phase"]
@@ -351,8 +354,7 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
             policy: _replay(
                 case.state, observations, case.provider, policy=policy, rules=case.rules,
                 seed=case.record["seed"], ruled=case.ruled,
-                recorded=case.regular_actions + case.playoff_actions,
-                playoff_start=case.playoff_start,
+                regular_actions=case.regular_actions, playoff_actions=case.playoff_actions,
             )
             for policy in POLICIES
         }  # fmt: skip
@@ -409,7 +411,7 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
 class _Case:
     """One trade-check manifest prepared: its run, calendar, scenarios, rules and start state.
     `ruled` is the rules or a points-only run's stand-in; `playoff_actions` the recorded actions
-    decided from `playoff_start` (None without a playoff event) on."""
+    taking effect from `playoff_start` (None without a playoff event) on."""
 
     record: dict
     bundle: InputBundle
@@ -428,7 +430,7 @@ class _Case:
 
 
 def _prepare(entry, base: Path, output_dir: Path) -> _Case:
-    """Read the run and entry, ordering recorded actions by their decision times."""
+    """Read the run and entry, grouping actions by effective phase in decision order."""
     if not isinstance(entry, dict) or not {"run", "roster"} <= set(entry) <= set(MANIFEST_KEYS):
         raise ValueError(f"a trade-check manifest has run, roster and optionally {MANIFEST_KEYS}")
     roster = entry["roster"]
@@ -451,8 +453,10 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
             datetime.fromisoformat(item[0].effective_at),
         ),
     )
-    regular = [item for item in recorded if not _in_playoffs(item[1], playoff_start)]
-    playoff = [item for item in recorded if _in_playoffs(item[1], playoff_start)]
+    regular, playoff = [], []
+    for item in recorded:
+        phase_actions = playoff if _in_playoffs(item[0].effective_at, playoff_start) else regular
+        phase_actions.append(item)
     raw_rules = entry.get("rules", {})
     rules = _rules(raw_rules, groups) if "rules" in entry else None
     harmonized = rules is not None and raw_rules.get("basis") == "harmonized"
@@ -469,7 +473,7 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
         if weekly
         else "forecast basis: season-allocation approximation by purse x weight",
         f"calendar: the run's {len(events)} scope events, {first[:10]} to "
-        f"{events['starts_at'].iloc[-1][:10]}; the trade is checked from the regular roster",
+        f"{events['starts_at'].iloc[-1][:10]}",
     ]
     gaps = means.loc[means["points"].isna()].groupby("event_id")["player_id"].agg(", ".join)
     limits.extend(f"forecast unavailable for {event}: {ids}" for event, ids in gaps.items())
@@ -682,6 +686,17 @@ def _try(state, action: Action, rules: RosterRules, decided: str) -> RosterState
         return apply_action(state, action, rules=rules, decision_at=decided)
     except RosterError:
         return None
+
+
+def _apply_recorded(
+    state: RosterState, pending: deque, rules: RosterRules, instant: pd.Timestamp
+) -> RosterState:
+    """Apply this phase's known commitments, skipping conflicts with earlier policy swaps."""
+    while pending and pd.Timestamp(pending[0][1]) <= instant:
+        action, decided, _ = pending.popleft()
+        changed = _try(state, action, rules, decided)
+        state = state if changed is None else changed
+    return state
 
 
 def _score(state, observations, revealed, event_id: str, starts_at: str, rules) -> RosterState:

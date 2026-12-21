@@ -2350,17 +2350,20 @@ series-027 event in the scope or cached schedule.
 
 ### Recorded actions
 
-An announced action spends an allowance in the phase containing `decision_at`. The roster
-changes at the later of `decision_at` and `effective_at`. A Jan 8 decision effective Jan 12
-reserves the allowance on Jan 8 and changes the holder on Jan 12. A Jan 12 decision marked
-effective Jan 8 reserves the allowance and changes the holder on Jan 12.
+An action changes the holder at the later of `decision_at` and `effective_at`. That time also
+determines which phase's allowance the action spends. A Jan 8 decision effective Jan 12 reserves
+an allowance on Jan 8 and changes the holder on Jan 12. A Jan 12 decision marked effective Jan 8
+reserves an allowance and changes the holder on Jan 12.
 
-At each event start, backtest applies announcements through that time in decision order, using
-effective time to break ties. It then evaluates the policy and credits the effective holders
-for that event. The playoff transition carries announced changes with their effective dates and
-starts fresh allowances. A playoff wildcard requires a playoff decision. If a policy's earlier
-swaps prevent a recorded action, it is skipped and listed in the limits. Decisions announced
-after the last scope event are outside the replay.
+At each event start, backtest applies known commitments for the active phase in decision order,
+using effective time to break ties. A commitment can spend an allowance before its incoming
+player starts earning points. Before the first playoff decision, backtest applies any remaining
+regular commitments, carries forward the regular roster and gives it fresh playoff allowances.
+Already announced playoff commitments, including a wildcard declared before the opener, then
+spend playoff allowances. The policy acts after these commitments are applied, and each event
+credits its effective holders. If a policy's earlier swaps prevent a recorded action, it is
+skipped and listed in the limits. Decisions announced after the last scope event are outside the
+replay.
 
 ### `fantasygolf trade-check`
 
@@ -2369,9 +2372,11 @@ spec, registered or replayed in `DIR` as `predict` does), `rules` (the `RosterRu
 `groups`, which are the run's entry-form groups; optional), `roster` (`entry`: slot -> player_id,
 and `actions`: prior actions) and `trade`. Actions and the trade carry `kind`, `slot`,
 `incoming`, `effective_at` and `decision_at` (ISO 8601 with a UTC offset). Both sides include
-recorded actions announced through the proposed decision, including pending commitments and their
+regular actions announced through the proposed decision, including pending commitments and their
 spent allowances. Holdings for each remaining event use the effective dates of those commitments
-and, on the trade side, the proposed change.
+and, on the trade side, the proposed change. The check carries the regular roster through any
+remaining playoff events. The report's limits state that the forecast excludes recorded playoff
+actions, including those already announced.
 `trade_check.json` (in `--report`, default
 `reports/trade-check`) holds `run_id`, `label`, `trade`, `draws`, `expected_points` (holding, by
 phase), `expected_gain`, `gain_sd` (ddof 1), `gain_lo` and `gain_hi` (the 5% and 95% quantiles)
