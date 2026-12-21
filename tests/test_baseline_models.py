@@ -870,9 +870,10 @@ def test_pooled_share_forecasts_through_public_contract():
     )
 
 
-def matched_panel(training, candidates) -> FeatureBundle:
+def matched_panel(training, candidates, *, built=None) -> FeatureBundle:
     """Identical baseline inputs isolate pathway and round-skill evidence from earnings lags."""
-    built = complete_features()
+    if built is None:
+        built = complete_features()
     row = built.features.set_index(KEY).loc[(2023, "p18")].to_dict()
     mask = built.evidence.set_index(KEY).loc[(2023, "p18")].to_dict()
     records = [*training, *((2023, p, cohort, np.nan) for p, cohort in candidates.items())]
@@ -973,6 +974,38 @@ def test_pooled_share_handles_missing_and_uncertain_skill():
     pd.testing.assert_series_equal(
         by_player(pooled(panel, revised, candidates, events))["expected_points"], points
     )
+
+
+def test_pooled_backtest_caps_dated_skill_on_later_target_panel():
+    panel = build_features(
+        inputs(),
+        decision_at="2023-12-15T12:00:00-05:00",
+        mode="complete-coverage",
+        target_season=2024,
+    )
+    events = events_frame(SCOPES["backtest"][1])
+    player = "p01"
+    dated = pd.DataFrame(
+        [
+            (p, y, 68.0 if share == 160 else 72.0, 0.1, f"{y - 1}-12-15")
+            for y, p, _, share in skill_training()
+        ]
+        + [(player, 2023, 68.0, 0.1, "2022-12-15")],
+        columns=["player_id", "season", "mean", "sd", "evidence_cutoff"],
+    )
+
+    def points(estimates):
+        data = replace(inputs(), features={**inputs().features, "round_skill": estimates})
+        return by_player(pooled(panel, data, [player], events)).loc[player, "expected_points"]
+
+    original = points(dated)
+    revision = dated.iloc[[-1]].assign(mean=82.0)
+    eligible = pd.concat([dated, revision.assign(evidence_cutoff="2022-12-20")], ignore_index=True)
+    late = pd.concat([dated, revision.assign(evidence_cutoff="2023-07-15")], ignore_index=True)
+    earlier = points(eligible)
+    assert np.isfinite([original, earlier]).all()
+    assert earlier != pytest.approx(original)
+    assert points(late) == pytest.approx(original)
 
 
 def pooled_rounds():
@@ -1078,6 +1111,44 @@ def test_pooled_share_excludes_future_and_held_out_evidence():
     )
     with_late = points(pd.concat([rounds, late], ignore_index=True))
     assert with_late["no-rounds"] == pytest.approx(original["no-rounds"])
+
+
+def test_pooled_in_season_forecast_excludes_untagged_graduate_round():
+    graduate, returning = "p18", "p01"
+    tables = inputs().features
+    data = replace(
+        inputs(),
+        features={
+            **tables,
+            "graduates": tables["graduates"].loc[tables["graduates"]["player_id"].ne(graduate)],
+        },
+    )
+    built = build_features(
+        data,
+        decision_at="2023-01-17T12:00:00-05:00",
+        mode="complete-coverage",
+        target_season=2023,
+    )
+    candidates = {graduate: "limited with feeder", returning: "established"}
+    panel = matched_panel(skill_training(), candidates, built=built)
+    events = events_frame(SCOPES["backtest"][1])
+    rounds = pooled_rounds()
+    own_rounds = rounds["player_id"].eq(graduate)
+    in_season = own_rounds & rounds["circuit"].eq("PGAT")
+    preseason = own_rounds & rounds["circuit"].eq("KFT")
+    rounds.loc[in_season, ["cohort", "round_date"]] = [None, pd.Timestamp("2023-01-16")]
+
+    def points(observations):
+        observed = replace(data, features={**data.features, "rounds": observations})
+        result = pooled(panel, observed, candidates, events)
+        return by_player(result)["expected_points"]
+
+    original = points(rounds)
+    better_preseason = points(rounds.assign(score=rounds["score"] - 5 * preseason))
+    assert np.isfinite(original).all() and np.isfinite(better_preseason[graduate])
+    assert better_preseason[graduate] != pytest.approx(original[graduate])
+    changed_outcome = points(rounds.assign(score=rounds["score"] + 24 * in_season))
+    pd.testing.assert_series_equal(changed_outcome, original)
 
 
 # --- packaging -----------------------------------------------------------------------------------

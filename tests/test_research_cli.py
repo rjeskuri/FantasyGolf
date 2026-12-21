@@ -601,6 +601,38 @@ def test_pooled_method_registers_reproducibly(tmp_path):
     assert forecasts["expected_starts"].isna().all()
 
 
+def test_evaluate_runs_omits_cohort_scores_when_a_method_has_no_projections(tmp_path):
+    # 2025 has payouts for lag1 to read, but no preseason cohort to train the pooled fit.
+    build_inputs(tmp_path / "inputs", seasons=(2025, 2026))
+    season = {"cutoff": "2025-12-01", "scope": {"events": SCOPE_2026}}
+    spec = tmp_path / "runs.json"
+    write_json(
+        spec,
+        [
+            spec_of(run_id="lag1", method="earnings-lag1", **season),
+            spec_of(run_id="pooled", method="pooled-share-v1", **season),
+        ],
+    )
+    out, report = tmp_path / "out", tmp_path / "report"
+
+    summary = research.evaluate_runs(spec, out, report, offline=True)
+
+    assert {run["method"]: (run["season"], run["scored"]) for run in summary["runs"]} == {
+        "earnings-lag1": (2026, True),
+        "pooled-share-v1": (2026, True),
+    }
+    pooled = pd.read_csv(out / "pooled" / "forecasts.csv")
+    assert pooled["expected_points"].isna().all()
+    lag1 = pd.read_csv(out / "lag1" / "forecasts.csv").set_index("player_id")
+    # This player's only preseason rank is in 2025, so he is in the limited-history cohort.
+    player = pid(1, 1)
+    expected = MONEY[2025][player] * SCOPE_2026[0]["purse"] / PURSE[2025]
+    assert lag1.loc[player, "expected_points"] == pytest.approx(expected)
+    scores = pd.read_csv(report / "cohort_scores.csv")
+    scored = scores.loc[scores["status"].eq("scored"), ["method", "cohort", "metric", "n"]]
+    assert scored.empty, scored.to_string(index=False)
+
+
 def test_registered_research_requires_complete_earnings_and_reference_reproduces(work, tmp_path):
     path = work / "inputs" / "raw" / "analytics-schedules" / "2026.json"
     schedule = json.loads(path.read_text(encoding="utf-8"))
