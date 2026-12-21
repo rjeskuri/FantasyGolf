@@ -98,9 +98,12 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
         '{"analysis": "fixed_team_replay", "rules": [...], "runs": [...]} replays the runs\' '
         'frozen picks under explicit league rules; {"analysis": "policy_replay", "seasons": '
         "[...]}, each season a trade-check manifest, replays the hold, immediate and wait roster "
-        "policies against the season's audited payouts (no foresight; recorded playoff actions "
-        "apply when the playoffs begin; wait equals hold, as the backtest has no injury "
-        "evidence). docs/design.md: Research runs, Fixed-team replay, Policy replay."
+        "policies against audited payouts. Optional availability notices carry player_id, kind "
+        "(injury, withdrawal or return), revealed_at and effective_from with UTC offsets. "
+        "An applicable return ends the absence. Independent draws use registered event forecasts "
+        "or a season-allocation approximation. Forecast gaps leave affected gains blank. "
+        "Harmonized rules produce sensitivity rows; missing rules give points-only rows. "
+        "See Policy replay in docs/design.md."
     )
     _configure_run(
         parser,

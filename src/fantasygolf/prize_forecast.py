@@ -117,7 +117,8 @@ def evaluate_prizes(
 def _common_draws(policy_results: Mapping[str, PolicyResult]) -> pd.DataFrame:
     if not policy_results:
         raise ValueError("no policy results to evaluate")
-    frames = [_canonical(r.draws) for r in policy_results.values()]
+    frames = [_canonical(r.event_draws if r.event_draws is not None else r.draws)
+              for r in policy_results.values()]
     if any(not frames[0].equals(f) for f in frames[1:]):
         raise ValueError("policy results must share the same league-wide draws")
     return frames[0]

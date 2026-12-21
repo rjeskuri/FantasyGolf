@@ -175,6 +175,9 @@ rules' groups), the entry with its dated prior actions and one proposed trade:
              "actions": [{"kind": "swap", "slot": 2, "incoming": "pgatour:...",
                           "effective_at": "2027-01-05T00:00:00-05:00",
                           "decision_at": "2027-01-04T12:00:00-05:00"}]},
+  "availability": [{"player_id": "pgatour:00001", "kind": "injury",
+                    "revealed_at": "2027-01-07T12:00:00-05:00",
+                    "effective_from": "2027-01-07T12:00:00-05:00"}],
   "trade": {"kind": "swap", "slot": 1, "incoming": "pgatour:...",
             "effective_at": "2027-01-12T00:00:00-05:00",
             "decision_at": "2027-01-10T12:00:00-05:00"}
@@ -188,23 +191,24 @@ uv run fantasygolf trade-check --manifest runs/trade.json --output-dir reports/r
 It registers (or replays) the run as `predict` does and writes `trade_check.json` to
 `reports/trade-check` (`--report` to change it): the expected gain over holding, its sd and 90%
 interval, the gain of every legal swap of the traded slot, the allowances left and the limits.
-An illegal trade (wrong group, no swap left), a timestamp without a UTC offset, a trade or prior
-action taking effect in the playoffs and a trade decided after the run's last scope event exit 1
+An illegal trade (wrong group, no swap left), a timestamp without a UTC offset, a playoff trade
+and a trade decided after the run's last scope event exit 1
 and write nothing. A `backtest` manifest
 `{"analysis": "policy_replay", "seasons": [...]}`, each season a trade-check manifest whose trade
 is ignored, replays `hold`, `immediate` and `wait` against the season's audited payouts and
 writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
-modelled gain, label) and `policy_backtest_summary.csv` (mean and sd across seasons). Its
-recorded actions apply in date order, those dated in the playoffs when the playoffs begin, under
-the playoff allowances. Incomplete phases leave realized totals and paired gains blank and
+modelled gain, label) and `policy_backtest_summary.csv` (mean and sd by policy, phase and label).
+Recorded actions apply once decided and effective, using their phase's allowances. Incomplete
+phases leave realized totals and paired gains blank and
 contribute no seasons to the summary. The limits report names the events with gaps.
 
-Limits: decisions see only what was revealed by then, never a realized future; the scenarios
-are independent draws around the run's frozen forecasts, not a full-field simulation; the trade
-check starts from the regular roster, so playoff trades are not checked; the backtest has no
-injury evidence, so its `wait` equals `hold`; an undated prior action is assumed at the first
-decision point (`sensitivity`), and without rules no swap is evaluated (`points-only`). Neither
-label is a historical recommendation.
+Availability is optional. A revealed and effective `injury` or `withdrawal` can trigger a
+`wait` swap. A later applicable `return` restores forecast availability at that decision.
+Scenarios use independent draws around registered event forecasts or a labelled season-allocation
+approximation. A changed holding with missing forecast coverage leaves its gain unavailable.
+Trade checks cover the regular roster. For a hypothetical entry, supply `rules.basis` as
+`harmonized` to get `sensitivity`, which also labels runs that assume undated actions at the first
+event. Omit rules for `points-only`. Each label has its own summary rows.
 `docs/design.md` (Policy replay) has the contracts.
 
 ### Prize forecasts
