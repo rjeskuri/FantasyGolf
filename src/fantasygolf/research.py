@@ -326,9 +326,13 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
     }
     files = {f"{name}.csv": _csv(getattr(result, name)) for name in TABLES}
     files[COVERAGE] = _csv(pd.concat(audits, ignore_index=True))
+    report = Path(report)
+    cohort_file = report / "cohort_scores.csv"
     if result.cohort_scores is not None:
-        files["cohort_scores.csv"] = _csv(result.cohort_scores)
-    _write(Path(report), {**files, "evaluation.json": _json(summary)})
+        files[cohort_file.name] = _csv(result.cohort_scores)
+    else:
+        cohort_file.unlink(missing_ok=True)
+    _write(report, {**files, "evaluation.json": _json(summary)})
     return summary
 
 
