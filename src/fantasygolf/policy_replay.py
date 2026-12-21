@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -160,7 +160,7 @@ def _replay(
     recorded: tuple = (),
     playoff_start: str | None = None,
 ) -> PolicyResult:
-    """Replay known, effective recorded actions before each event's policy decision."""
+    """Reserve announced actions before each event's decision and score effective holders."""
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {POLICIES}, got {policy!r}")
     acting = rules is not None and policy != "hold"
@@ -186,14 +186,16 @@ def _replay(
         if event_id in scored or (phase == "regular" and state.phase == "playoff"):
             continue
         instant = pd.Timestamp(starts_at)
-        while pending and pd.Timestamp(pending[0][0].effective_at) <= instant:
+        while pending and pd.Timestamp(pending[0][1]) <= instant:
             action, decided, _ = pending.popleft()
-            if state.phase == "regular" and _late(action, playoff_start):
-                state = begin_playoffs(state, ruled)
+            if state.phase == "regular" and _in_playoffs(decided, playoff_start):
+                state = begin_playoffs(state, ruled, starts_at=playoff_start)
             changed = _try(state, action, ruled, decided)
             state = state if changed is None else changed
         if phase == "playoff" and state.phase == "regular":
-            state = begin_playoffs(state, ruled)
+            state = begin_playoffs(state, ruled, starts_at=playoff_start or starts_at)
+        at = datetime.fromisoformat(starts_at)
+        roster = state.roster_at(at)
         seen = observations.loc[revealed.le(instant)]
         now = scenario_provider.forecast(seen, decision_at=starts_at, seed=seed)
         forecasts.append(now.loc[now["event_id"].eq(event_id)])
@@ -201,16 +203,15 @@ def _replay(
         if first:
             draws = now
         if acting and policy == "immediate" and first:
-            value = _expected(now, starts.ge(instant).sum(), state, rules, sparse=sparse)
-            state = _immediate(state, value, rules, starts_at)
+            value = _expected(now, starts.ge(instant).sum(), roster, rules, sparse=sparse)
+            state = _immediate(state, roster, value, rules, starts_at)
         elif acting and policy == "wait":
             injured = _absent(seen, instant)
-            out = [slot for slot, player in sorted(state.roster.items()) if player in injured]
+            out = [slot for slot, player in sorted(roster.items()) if player in injured]
             if out and state.remaining["swap"] > 0:
-                value = _expected(now, starts.ge(instant).sum(), state, rules, sparse=sparse)
+                value = _expected(now, starts.ge(instant).sum(), roster, rules, sparse=sparse)
                 state = _wait(state, out, injured, value, rules, starts_at)
-        at = datetime.fromisoformat(starts_at)
-        holders += [(event_id, phase, _holder(changes, at)) for changes in state.tenure.values()]
+        holders += [(event_id, phase, player) for player in state.roster_at(at).values()]
         state = _score(state, observations, revealed, event_id, starts_at, ruled)
     draws = pd.DataFrame(columns=DRAW) if draws is None else draws
     event_draws = pd.concat(forecasts, ignore_index=True) if forecasts else draws
@@ -237,10 +238,8 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
     if not isinstance(data, dict) or not isinstance(data.get("trade"), dict):
         raise ValueError(f"a trade-check manifest needs a trade object with {ACTION_KEYS}")
     case = _prepare(data, path.parent, Path(output_dir))
-    trade, decided, assumed = _action(data["trade"], case.first)
-    if _late(trade, case.playoff_start) or _late(
-        replace(trade, effective_at=decided), case.playoff_start
-    ):
+    trade, decided, assumption = _action(data["trade"], case.first)
+    if _in_playoffs(trade.effective_at, case.playoff_start):
         raise ValueError("trade-check checks a trade from the regular roster, before the playoffs")
     last = case.events["starts_at"].iloc[-1]
     if datetime.fromisoformat(decided) > datetime.fromisoformat(last):
@@ -251,12 +250,13 @@ def check_trade(manifest: Path, output_dir: Path, report: Path, *, offline: bool
     _check_forecast_cutoff(case.record, decided)
     state = case.state
     for action, known_at, _ in case.regular_actions:
-        if pd.Timestamp(action.effective_at) <= pd.Timestamp(decided):
-            state = apply_action(state, action, rules=case.ruled, decision_at=known_at)
+        if pd.Timestamp(known_at) > pd.Timestamp(decided):
+            break
+        state = apply_action(state, action, rules=case.ruled, decision_at=known_at)
     if case.rules is not None:
         traded = apply_action(state, trade, rules=case.rules, decision_at=decided)
-    limits = case.limits + ([_assumed(trade, case.first)] if assumed else [])
-    label = SENSITIVITY if assumed and case.label == DOCUMENTED else case.label
+    limits = case.limits + ([assumption] if assumption else [])
+    label = SENSITIVITY if assumption and case.label == DOCUMENTED else case.label
     draws = case.provider.forecast(case.availability, decision_at=decided, seed=case.record["seed"])
     starts = pd.to_datetime(case.events["starts_at"], utc=True)
     events = case.events.loc[starts.ge(pd.Timestamp(decided))]
@@ -338,7 +338,7 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
             for action, decided, _ in actions:
                 trial = apply_action(trial, action, rules=case.ruled, decision_at=decided)
             if trial.phase == "regular":
-                trial = begin_playoffs(trial, case.ruled)
+                trial = begin_playoffs(trial, case.ruled, starts_at=case.playoff_start)
         audit, paid = research._scoring_evidence(case.bundle, season, case.events["event_id"])
         gaps = audit.loc[~audit["payout_complete"], "reason"]
         event_phases = case.events.set_index("event_id")["phase"]
@@ -409,7 +409,7 @@ def backtest_policies(manifest: Path, output_dir: Path, report: Path, *, offline
 class _Case:
     """One trade-check manifest prepared: its run, calendar, scenarios, rules and start state.
     `ruled` is the rules or a points-only run's stand-in; `playoff_actions` the recorded actions
-    taking effect from `playoff_start` (None without a playoff event) on, kept for the playoffs."""
+    decided from `playoff_start` (None without a playoff event) on."""
 
     record: dict
     bundle: InputBundle
@@ -428,7 +428,7 @@ class _Case:
 
 
 def _prepare(entry, base: Path, output_dir: Path) -> _Case:
-    """Read the run and entry, keeping actions pending until decided and effective."""
+    """Read the run and entry, ordering recorded actions by their decision times."""
     if not isinstance(entry, dict) or not {"run", "roster"} <= set(entry) <= set(MANIFEST_KEYS):
         raise ValueError(f"a trade-check manifest has run, roster and optionally {MANIFEST_KEYS}")
     roster = entry["roster"]
@@ -445,11 +445,14 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
     events, playoff_start = _calendar(record, bundle)
     first = events["starts_at"].iloc[0]
     recorded = sorted(
-        (_recorded(raw, first) for raw in roster.get("actions", [])),
-        key=lambda item: datetime.fromisoformat(item[0].effective_at),
+        (_action(raw, first) for raw in roster.get("actions", [])),
+        key=lambda item: (
+            datetime.fromisoformat(item[1]),
+            datetime.fromisoformat(item[0].effective_at),
+        ),
     )
-    regular = [item for item in recorded if not _late(item[0], playoff_start)]
-    playoff = [item for item in recorded if _late(item[0], playoff_start)]
+    regular = [item for item in recorded if not _in_playoffs(item[1], playoff_start)]
+    playoff = [item for item in recorded if _in_playoffs(item[1], playoff_start)]
     raw_rules = entry.get("rules", {})
     rules = _rules(raw_rules, groups) if "rules" in entry else None
     harmonized = rules is not None and raw_rules.get("basis") == "harmonized"
@@ -477,8 +480,9 @@ def _prepare(entry, base: Path, output_dir: Path) -> _Case:
         )
     if harmonized:
         limits.append("sensitivity: supplied harmonized roster rules")
-    limits += [_assumed(action, first) for action, _, undated in recorded if undated]
-    assumed = harmonized or any(undated for _, _, undated in recorded)
+    assumptions = [assumption for _, _, assumption in recorded if assumption]
+    limits += assumptions
+    assumed = harmonized or bool(assumptions)
     label = POINTS_ONLY if rules is None else SENSITIVITY if assumed else DOCUMENTED
     provider = RunScenarios(events=events[["event_id", "phase", "starts_at"]], means=means)
     return _Case(
@@ -519,8 +523,10 @@ def _means(directory: Path, events: pd.DataFrame, players: set, *, weekly: bool)
     if weekly:
         points = forecast.set_index(index.names)["expected_points"].reindex(index)
     else:
-        budget = events.set_index("event_id").eval("purse * weight")
-        share = budget / budget.sum() if budget.sum() > 0 else budget * 0.0
+        calendar = events.set_index("event_id")
+        budget = pd.to_numeric(calendar["purse"], errors="coerce") * calendar["weight"]
+        total = budget.sum()
+        share = budget / (total if np.isfinite(total) and total > 0 else np.nan)
         points = index.get_level_values("player_id").map(
             forecast.set_index("player_id")["expected_points"]
         ) * index.get_level_values("event_id").map(share)
@@ -562,13 +568,6 @@ def _availability(raw) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=[*OBSERVATION, "effective_from"])
 
 
-def _recorded(raw, first: str) -> tuple[Action, str, bool]:
-    action, decided, undated = _action(raw, first)
-    if pd.Timestamp(decided) > pd.Timestamp(action.effective_at):
-        action = replace(action, effective_at=decided)
-    return action, decided, undated
-
-
 def _unruled(groups: dict | None = None, regular=(), playoff=()) -> RosterRules:
     """The stand-in of a points-only run: group eligibility only and as many swaps (and playoff
     wildcards) as the `regular` and `playoff` recorded actions hold, so they apply as recorded
@@ -581,30 +580,39 @@ def _unruled(groups: dict | None = None, regular=(), playoff=()) -> RosterRules:
     )  # fmt: skip
 
 
-def _action(raw, first: str) -> tuple[Action, str, bool]:
-    """(action, decision_at, undated): an action without `effective_at` or `decision_at` is
-    assumed at the first decision point `first`. ValueError on a timestamp that is not ISO 8601
-    with a UTC offset."""
+def _action(raw, first: str) -> tuple[Action, str, str | None]:
+    """Return an action, its decision time and any timestamp assumption for the limits."""
     if not isinstance(raw, dict) or "kind" not in raw or set(raw) - set(ACTION_KEYS):
         raise ValueError(f"an action holds {ACTION_KEYS}, got {raw!r}")
-    undated = raw.get("effective_at") is None or raw.get("decision_at") is None
-    for key in ("effective_at", "decision_at"):
-        if raw.get(key) is not None:
-            _instant(raw[key], f"{key} of the {raw['kind']} of slot {raw.get('slot')}")
+    kind, slot, incoming = raw["kind"], raw.get("slot"), raw.get("incoming")
+    effective, decided = raw.get("effective_at"), raw.get("decision_at")
+    assumed = []
+    for key, value in (("effective_at", effective), ("decision_at", decided)):
+        if value is None:
+            assumed.append(key)
+        else:
+            _instant(value, f"{key} of the {kind} of slot {slot}")
+    decided = decided or effective or first
+    effective = effective or decided
+    limit = None
+    if assumed:
+        fields = " and ".join(assumed)
+        limit = (
+            f"sensitivity: assumed {fields} = {decided} for the {kind} of slot {slot} to {incoming}"
+        )
     action = Action(
-        kind=raw["kind"],
-        effective_at=first if undated else raw["effective_at"],
-        slot=raw.get("slot"),
-        incoming=raw.get("incoming"),
+        kind=kind,
+        effective_at=max((effective, decided), key=datetime.fromisoformat),
+        slot=slot,
+        incoming=incoming,
     )
-    return action, first if undated else raw["decision_at"], undated
+    return action, decided, limit
 
 
-def _late(action: Action, playoff_start: str | None) -> bool:
-    """Whether `action` takes effect in the playoffs: at or after `playoff_start`."""
+def _in_playoffs(at: str, playoff_start: str | None) -> bool:
     if playoff_start is None:
         return False
-    return datetime.fromisoformat(action.effective_at) >= datetime.fromisoformat(playoff_start)
+    return datetime.fromisoformat(at) >= datetime.fromisoformat(playoff_start)
 
 
 def _check_forecast_cutoff(record: dict, decision_at: str) -> None:
@@ -613,13 +621,6 @@ def _check_forecast_cutoff(record: dict, decision_at: str) -> None:
         cutoff = pd.Timestamp(cutoff.date().isoformat() + CLOCK)
     if cutoff > pd.Timestamp(decision_at):
         raise ValueError(f"run {record['run_id']} cutoff {record['cutoff']} is after {decision_at}")
-
-
-def _assumed(action: Action, first: str) -> str:
-    return (
-        f"sensitivity: the undated {action.kind} of slot {action.slot} to {action.incoming} is "
-        f"assumed at the first decision point, {first}"
-    )
 
 
 def _results(case: _Case, paid: pd.DataFrame) -> pd.DataFrame:
@@ -638,11 +639,11 @@ def _results(case: _Case, paid: pd.DataFrame) -> pd.DataFrame:
     ).reset_index(drop=True)
 
 
-def _immediate(state, value: pd.Series, rules: RosterRules, at: str) -> RosterState:
+def _immediate(state, roster, value: pd.Series, rules: RosterRules, at: str) -> RosterState:
     """Same-group swaps by decreasing expected gain, positive only, one per slot."""
     gains = sorted(
         (value[holder] - value[incoming], slot, incoming)
-        for slot, holder in state.roster.items()
+        for slot, holder in roster.items()
         if holder in value
         for incoming in rules.groups.get(slot, ())
         if incoming != holder and incoming in value
@@ -663,9 +664,7 @@ def _wait(state, slots, injured: set, value: pd.Series, rules: RosterRules, at: 
     (above 0, without injury evidence)."""
     for slot in slots:
         options = sorted(
-            (-value[p], p)
-            for p in rules.groups.get(slot, ())
-            if p != state.roster[slot] and p not in injured and p in value
+            (-value[p], p) for p in rules.groups.get(slot, ()) if p not in injured and p in value
         )
         for negative, incoming in options:
             if negative >= 0 or state.remaining["swap"] < 1:
@@ -702,30 +701,26 @@ def _score(state, observations, revealed, event_id: str, starts_at: str, rules) 
     return apply_action(state, action, rules=rules, decision_at=decided)
 
 
-def _expected(draws: pd.DataFrame, events: int, state, rules, *, sparse: bool) -> pd.Series:
+def _expected(draws: pd.DataFrame, events: int, roster, rules, *, sparse: bool) -> pd.Series:
     """Expected points of players with coverage over the remaining events and draws."""
     n = draws["draw_id"].nunique()
     totals = draws.groupby("player_id")["points"].agg(["sum", "count", "size"])
     required = totals["size"] if sparse else n * events
     value = (totals["sum"] / n).where(totals["count"].eq(required))
     if sparse:
-        players = set(state.roster.values()).union(*rules.groups.values())
+        players = set(roster.values()).union(*rules.groups.values())
         value = value.reindex(sorted(players), fill_value=0.0)
     return value.dropna()
-
-
-def _holder(changes, at: datetime) -> str:
-    return next(player for start, player in reversed(changes) if start is None or start <= at)
 
 
 def _held(state: RosterState, events: pd.DataFrame) -> list[tuple]:
     """(event_id, phase, player_id) per slot: who holds it at each event's start."""
     return [
-        (event_id, phase, _holder(changes, datetime.fromisoformat(starts_at)))
+        (event_id, phase, holder)
         for event_id, phase, starts_at in events[["event_id", "phase", "starts_at"]].itertuples(
             index=False
         )
-        for changes in state.tenure.values()
+        for holder in state.roster_at(datetime.fromisoformat(starts_at)).values()
     ]
 
 

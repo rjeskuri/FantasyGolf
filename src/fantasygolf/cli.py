@@ -102,6 +102,9 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
         "(injury, withdrawal or return), revealed_at and effective_from with UTC offsets. "
         "An applicable return ends the absence. Independent draws use registered event forecasts "
         "or a season-allocation approximation. Forecast gaps leave affected gains blank. "
+        "Announced actions spend allowances at decision time and change event holders at the "
+        "later of the decision and effective times. A missing timestamp uses the supplied time "
+        "or the first event start when both are missing. "
         "Phases with incomplete payouts are unscored. "
         "Harmonized rules produce sensitivity rows; missing rules give points-only rows. "
         "See Policy replay in docs/design.md."
@@ -196,13 +199,11 @@ def _configure_trade_check(parser: argparse.ArgumentParser) -> None:
         "left and the coverage limits. An illegal trade exits 1 and writes nothing."
     )
     parser.epilog = (
-        "Limits: no foresight, a decision sees only evidence revealed by its time; the draws are "
-        "independent per player and event, centred on the run's forecasts, not a joint "
-        "full-field simulation; the trade is checked from the regular-phase roster only, so a "
-        "trade or prior action taking effect in the playoffs (a playoff wildcard among them) is "
-        "refused; an undated prior action or trade is assumed at the first decision point "
-        "(label sensitivity), and a manifest without rules evaluates no swap (label "
-        "points-only). docs/design.md, Policy replay."
+        "The decision includes announced commitments and their spent allowances. Draws are "
+        "independent per player and event. The proposed trade must be decided and take effect "
+        "before the playoffs. Sensitivity runs fill a missing action timestamp from the one "
+        "supplied, or use the first event start for both when neither is supplied. A manifest "
+        "without rules gives a points-only report. See Policy replay in docs/design.md."
     )
     parser.add_argument(
         "--manifest",

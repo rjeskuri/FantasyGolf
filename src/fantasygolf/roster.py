@@ -8,7 +8,7 @@ documents the contract.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
@@ -106,6 +106,10 @@ class RosterState:
     def roster(self) -> Mapping[int, str]:
         return MappingProxyType({slot: changes[-1][1] for slot, changes in self.tenure.items()})
 
+    def roster_at(self, at: datetime) -> Mapping[int, str]:
+        """The effective holder of each slot at `at`."""
+        return _frozen({slot: _holder(changes, at) for slot, changes in self.tenure.items()})
+
 
 def start_regular(roster: Mapping[int, str], rules: RosterRules) -> RosterState:
     """The regular-season state for an entry of one eligible player per group."""
@@ -115,7 +119,9 @@ def start_regular(roster: Mapping[int, str], rules: RosterRules) -> RosterState:
         if roster[slot] not in rules.groups.get(slot, ()):
             raise RosterError(f"{roster[slot]!r} is not eligible in group {slot}")
     for slot in SLOTS:
-        _check_duplicate(roster, slot, roster[slot], rules)
+        incoming = roster[slot]
+        others = (other for other, player in roster.items() if other != slot and player == incoming)
+        _check_duplicate(others, slot, incoming, rules)
     return RosterState(
         phase="regular",
         tenure=_frozen({slot: ((None, roster[slot]),) for slot in SLOTS}),
@@ -154,7 +160,20 @@ def apply_action(
     if action.incoming == state.roster[slot]:
         raise RosterError(f"{action.incoming!r} already holds slot {slot}")
     _check_timing(state, slot, effective)
-    _check_duplicate(state.roster, slot, action.incoming, rules)
+    # This change follows the slot's last commitment, so it overlaps all later tenures.
+    others = (
+        other
+        for other, changes in state.tenure.items()
+        if other != slot
+        and (
+            _holder(changes, effective) == action.incoming
+            or any(
+                start is not None and start > effective and player == action.incoming
+                for start, player in changes
+            )
+        )
+    )
+    _check_duplicate(others, slot, action.incoming, rules)
 
     tenure = dict(state.tenure)
     tenure[slot] = (*tenure[slot], (effective, action.incoming))
@@ -162,13 +181,26 @@ def apply_action(
     return replace(state, tenure=_frozen(tenure), remaining=_frozen(remaining), actions=applied)
 
 
-def begin_playoffs(state: RosterState, rules: RosterRules) -> RosterState:
-    """The playoff contest: the final regular roster, fresh allowances and no points yet."""
+def begin_playoffs(
+    state: RosterState, rules: RosterRules, *, starts_at: str | None = None
+) -> RosterState:
+    """Start the playoffs with fresh allowances. A dated boundary preserves pending tenures."""
     if state.phase != "regular":
         raise RosterError(f"playoffs begin from the regular phase, not {state.phase!r}")
+    tenure = {slot: ((None, player),) for slot, player in state.roster.items()}
+    if starts_at is not None:
+        boundary = _timestamp(starts_at, "starts_at")
+        for slot, changes in state.tenure.items():
+            earlier = [player for start, player in changes if start is None or start < boundary]
+            pending = [
+                (start, player)
+                for start, player in changes
+                if start is not None and start >= boundary
+            ]
+            tenure[slot] = ((None, earlier[-1]), *pending)
     return RosterState(
         phase="playoff",
-        tenure=_frozen({slot: ((None, player),) for slot, player in state.roster.items()}),
+        tenure=_frozen(tenure),
         remaining=_frozen({"swap": rules.playoff_swaps, "wildcard": rules.playoff_wildcards}),
         regular=state,
     )
@@ -221,19 +253,17 @@ def _check_timing(state: RosterState, slot: int, effective: datetime) -> None:
         )
 
 
-def _check_duplicate(
-    roster: Mapping[int, str], slot: int, incoming: str, rules: RosterRules
-) -> None:
-    others = [other for other, player in roster.items() if other != slot and player == incoming]
-    if not others:
-        return
+def _check_duplicate(others: Iterator[int], slot: int, incoming: str, rules: RosterRules) -> None:
     if rules.duplicates == "allowed":
         return
+    other = next(others, None)
+    if other is None:
+        return
     if rules.duplicates == "rejected":
-        raise RosterError(f"{incoming!r} already holds slot {others[0]} (rules {rules.version})")
+        raise RosterError(f"{incoming!r} already holds slot {other} (rules {rules.version})")
     raise UnresolvedRule(
         f"rules {rules.version} do not document whether {incoming!r}, already in slot "
-        f"{others[0]}, may also fill slot {slot}"
+        f"{other}, may also fill slot {slot}"
     )
 
 

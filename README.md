@@ -198,17 +198,20 @@ and write nothing. A `backtest` manifest
 is ignored, replays `hold`, `immediate` and `wait` against the season's audited payouts and
 writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
 modelled gain, label) and `policy_backtest_summary.csv` (mean and sd by policy, phase and label).
-Recorded actions apply at the later of their decision and effective times, using that phase's
-allowances. Incomplete phases leave realized totals and paired gains blank and contribute no
-seasons to the summary. The limits report names the events with gaps.
+Recorded actions reserve the decision phase's allowance when announced. The holder changes at
+the later of the decision and effective times, and each event credits the holder at its start.
+Incomplete phases leave realized totals and paired gains blank and contribute no seasons to the
+summary. The limits report names the events with gaps.
 
 Availability is optional. A revealed and effective `injury` or `withdrawal` can trigger a
 `wait` swap. A later applicable `return` restores the original forecast where one exists.
 Scenarios use independent draws around registered event forecasts or a labelled season-allocation
-approximation. A changed holding with missing forecast coverage leaves its gain unavailable.
-Trade checks cover the regular roster. For a hypothetical entry, supply `rules.basis` as
-`harmonized` to get `sensitivity`, which also labels runs that assume undated actions at the first
-event. Omit rules for `points-only`. Each label has its own summary rows.
+approximation. Season allocation requires a known event purse and a positive total weighted
+purse. A changed holding with missing forecast coverage leaves its gain unavailable. Trade checks
+cover the regular roster and include commitments already announced at the proposed decision.
+For a hypothetical entry, supply `rules.basis` as `harmonized` to get `sensitivity`. That label
+also applies when a missing action timestamp is set to the supplied timestamp, or to the first
+event start when both are missing. Omit rules for `points-only`. Each label has its own summary rows.
 `docs/design.md` (Policy replay) has the contracts.
 
 ### Prize forecasts

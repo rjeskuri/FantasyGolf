@@ -733,7 +733,7 @@ swaps plus one playoff wildcard (any player, on or off the entry form) whose out
 | `regular` | None in the regular phase; the final regular state in the playoffs |
 
 It also keeps each slot's tenure (who held it from when), so points go to whoever held a slot
-when an event started.
+when an event started. `roster_at(at)` gives the effective holders at an offset-aware datetime.
 
 ### Actions: `apply_action(state, action, *, rules, decision_at)`
 
@@ -756,18 +756,21 @@ interval. A scored event that starts before a pending change still credits the i
 starting exactly when a change takes effect credits the replacement. An invalid action raises
 `RosterError`.
 
-### Playoffs: `begin_playoffs(state, rules)`
+### Playoffs: `begin_playoffs(state, rules, *, starts_at=None)`
 
-Only from the regular phase. The playoff state starts from the final regular roster (the latest
-holders, pending changes included) with fresh playoff allowances, no earned points and no
-actions; the regular state is kept unchanged as `.regular`, so its result stays as scored.
+Only from the regular phase. The playoff state starts with fresh playoff allowances, no earned
+points and no actions. The regular state is kept as `.regular`, so its result stays as scored.
+With `starts_at` (an ISO 8601 timestamp with an offset), it carries the effective roster at the
+boundary and preserves the dates of changes due at or after the boundary. Calls without a date
+start from the latest holders, including pending changes.
 
 ### Unresolved rules
 
 A rule the supplied league rules do not settle is an explicit, versioned input, never a guessed
 default. `duplicates` says whether an action may bring in a player already rostered in another
-slot: `allowed`, `rejected`, or None when undocumented. With None, such an action raises
-`UnresolvedRule` (a `RosterError`), raised only when that undocumented rule is the sole blocker:
+slot during any overlapping tenure: `allowed`, `rejected`, or None when undocumented. With None,
+such an action raises `UnresolvedRule` (a `RosterError`) only when the undocumented rule is the
+sole blocker:
 every other check runs first. Answering it means publishing a new rule version, not changing the
 code.
 
@@ -2328,9 +2331,10 @@ active status across its remaining forecast horizon.
 
 `RunScenarios` uses a run's registered `event_forecasts.csv` where supplied, preserving each
 player's expected points for each event. For season-only runs it allocates the `forecasts.csv`
-means in proportion to each event's purse times weight and labels this approximation in the
-limits. A missing or unavailable event forecast stays unavailable. An explicit forecast of zero
-is usable.
+means in proportion to each priced event's purse times weight and labels this approximation in
+the limits. Unpriced events have unavailable allocations. Without a positive, finite total
+weighted purse, all allocations are unavailable. A missing or unavailable event forecast stays
+unavailable. An explicit forecast of zero is usable where forecast coverage exists.
 
 Each draw multiplies the event mean by an independent gamma multiplier (shape 0.5), rescaled
 to preserve that mean across the 400 draws. Both workflows generate these draws with the run's
@@ -2346,19 +2350,17 @@ series-027 event in the scope or cached schedule.
 
 ### Recorded actions
 
-An action with both times activates at the later of `decision_at` and `effective_at`. A decision
-known early with a future effective time leaves the incumbent and the allowance in place until
-the effective time. An action decided after its stated effective time takes effect at the decision
-time for replay, preserving earlier holdings and points. For example, an action decided Jan 8
-and effective Jan 12 first counts on Jan 12. If decided Jan 12 and marked effective Jan 8, it
-also first counts on Jan 12.
+An announced action spends an allowance in the phase containing `decision_at`. The roster
+changes at the later of `decision_at` and `effective_at`. A Jan 8 decision effective Jan 12
+reserves the allowance on Jan 8 and changes the holder on Jan 12. A Jan 12 decision marked
+effective Jan 8 reserves the allowance and changes the holder on Jan 12.
 
-Backtest applies actions in activation order, before the policy decision and scoring at each
-event start. Actions use regular or playoff allowances based on their activation time. The
-playoff roster carries over before applying playoff actions. Each applied action spends its usual
-allowance, and points stay with the player holding each slot at the event start. If a policy's
-earlier swaps prevent a recorded action, it is skipped and listed in the limits. A recorded
-action after the last scope event also has no effect in the replay.
+At each event start, backtest applies announcements through that time in decision order, using
+effective time to break ties. It then evaluates the policy and credits the effective holders
+for that event. The playoff transition carries announced changes with their effective dates and
+starts fresh allowances. A playoff wildcard requires a playoff decision. If a policy's earlier
+swaps prevent a recorded action, it is skipped and listed in the limits. Decisions announced
+after the last scope event are outside the replay.
 
 ### `fantasygolf trade-check`
 
@@ -2366,10 +2368,10 @@ action after the last scope event also has no effect in the replay.
 spec, registered or replayed in `DIR` as `predict` does), `rules` (the `RosterRules` fields but
 `groups`, which are the run's entry-form groups; optional), `roster` (`entry`: slot -> player_id,
 and `actions`: prior actions) and `trade`. Actions and the trade carry `kind`, `slot`,
-`incoming`, `effective_at` and `decision_at` (ISO 8601 with a UTC offset). Only recorded actions
-already decided and effective at the proposed decision enter the regular roster and use its
-allowance. Future recorded actions are ignored for both sides of the comparison. The proposal
-changes holdings at remaining events starting on or after its own effective time.
+`incoming`, `effective_at` and `decision_at` (ISO 8601 with a UTC offset). Both sides include
+recorded actions announced through the proposed decision, including pending commitments and their
+spent allowances. Holdings for each remaining event use the effective dates of those commitments
+and, on the trade side, the proposed change.
 `trade_check.json` (in `--report`, default
 `reports/trade-check`) holds `run_id`, `label`, `trade`, `draws`, `expected_points` (holding, by
 phase), `expected_gain`, `gain_sd` (ddof 1), `gain_lo` and `gain_hi` (the 5% and 95% quantiles)
@@ -2412,10 +2414,11 @@ A manifest without seasons exits 1 and writes nothing.
 ### Rules and labels
 
 - `documented` uses supplied rules with the default `historical` basis and fully dated actions.
-- `sensitivity` uses explicit `rules.basis: "harmonized"` or assumes an action or proposal with
-  either timestamp missing was decided and effective at the first event. The limits identify
-  the assumed rules or action. Supply a fictional entry and actions in `roster` for a local
-  sensitivity even when historical rosters are unavailable. Each label has separate summary rows.
+- `sensitivity` uses explicit `rules.basis: "harmonized"` or fills a missing action or proposal
+  timestamp with the one supplied. When both are missing, it uses the first event start for both.
+  The limits identify the assumed rules or the exact timestamp fields and value. Supply a
+  fictional entry and actions in `roster` for a local sensitivity even when historical rosters
+  are unavailable. Each label has separate summary rows.
 - `points-only` applies when rules are omitted. For recorded actions, stand-in allowances cover
   the recorded counts with no barred wildcard slot. Policies make no additional swaps. Trade
   gains and `remaining` are null and alternatives are empty. Backtest reports the held roster's
