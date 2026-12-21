@@ -64,3 +64,31 @@ def test_design_documents_weekly_choice_contract():
     names = ("fit_choice", "predict_choices", "sample_fields", "compare_participation", "NO_START")
     for name in names:
         assert name in section, f"weekly choice section does not document {name}"
+
+
+def test_design_documents_pl_forecast_contract():
+    text = (ROOT / "docs" / "design.md").read_text()
+    match = re.search(
+        r"^## [^\n]*`fantasygolf\.pl_forecast`[^\n]*\n(.*?)(?=^## |\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match, "docs/design.md has no section for fantasygolf.pl_forecast"
+    section = match.group(1)
+    for name in ("simulate_pl", "EventDraws", "EventSetup", "ORDERING_VERSION", "settle_event"):
+        assert name in section, f"pl_forecast section does not document {name}"
+
+
+def test_design_documents_prize_forecast_gate():
+    text = (ROOT / "docs" / "design.md").read_text()
+    match = re.search(
+        r"^## [^\n]*`fantasygolf\.prize_forecast`[^\n]*\n(.*?)(?=^## |\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match, "docs/design.md has no section for fantasygolf.prize_forecast"
+    section = match.group(1)
+    for name in ("evaluate_prizes", "PrizeResult", "supported", "hypothetical", "points_only"):
+        assert name in section, f"prize_forecast section does not document {name}"
+    readme = (ROOT / "README.md").read_text()
+    assert "points_only" in readme and "hypothetical" in readme, "README names the prize modes"

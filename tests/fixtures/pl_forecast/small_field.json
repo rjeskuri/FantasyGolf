@@ -1,0 +1,14 @@
+{
+  "about": "Synthetic small-field event for tests/test_pl_forecast.py. Amounts are small round dollars, not a real purse: 60/30/10 to the top three positions and 5 to every player who misses the cut. Weights are synthetic; signature 0.6 makes 100 eligible dollars 60 points.",
+  "rules": {
+    "version": "kfgl-synthetic-pl-1",
+    "weights": {"regular": 1.0, "signature": 0.6}
+  },
+  "players": ["a", "b", "c", "d", "e"],
+  "schedule": [
+    {"kind": "position", "position": 1, "player_id": null, "amount_usd": 60, "evidence": "synthetic purse breakdown, 1st"},
+    {"kind": "position", "position": 2, "player_id": null, "amount_usd": 30, "evidence": "synthetic purse breakdown, 2nd"},
+    {"kind": "position", "position": 3, "player_id": null, "amount_usd": 10, "evidence": "synthetic purse breakdown, 3rd"},
+    {"kind": "missed_cut", "position": null, "player_id": null, "amount_usd": 5, "evidence": "synthetic missed-cut payment, each player"}
+  ]
+}
