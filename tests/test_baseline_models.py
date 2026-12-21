@@ -61,6 +61,7 @@ import os
 import pickle
 import subprocess
 import sys
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -634,6 +635,124 @@ def test_event_model_learns_from_past_starts():
         dead = events.loc[DECEASED]
         assert dead["p_start"].eq(0).all(), f"{method}: a deceased golfer may start"
         assert dead["expected_points"].eq(0).all(), method
+
+
+def test_participation_history_uses_only_complete_fields():
+    base = inputs()
+    event = "R2023001"
+    paid = base.labels["payouts"]
+    # Leave the Classic missing in all variants. Adding the Open can improve event history
+    # while 2023 remains too incomplete to contribute exact annual earnings in any variant.
+    other_boards = paid.loc[~paid["event_id"].isin([event, "R2023004"])]
+    board = frame(
+        (
+            {
+                "year": 2023,
+                "event_id": event,
+                "player_id": player,
+                "name": f"{player.upper()} Synthetic",
+                "pos": pos,
+                "money": money,
+                "source": "archive",
+                "resolution": "source_id",
+            }
+            for player, pos, money in [("p01", "1", 1000.0), ("p20", "CUT", 0.0)]
+        ),
+        "payouts",
+    )
+
+    def fitted_starts(editions):
+        payouts = pd.concat([other_boards, editions], ignore_index=True)
+        unresolved = payouts.loc[payouts["player_id"].isna(), "event_id"]
+        fields = payouts.loc[~payouts["event_id"].isin(unresolved), COLUMNS["fields"]]
+        data = replace(base, labels={"payouts": payouts, "fields": fields})
+        result = forecast(
+            build_features(data, decision_at=DECIDE, mode="complete-coverage"),
+            method="event-base-v1",
+            fit_before=DECIDE,
+            seed=11,
+            inputs=data,
+            scope=ForecastScope(candidates=("p01", "p20"), events=events_frame(SCOPE_2024)),
+        )
+        rate = by_event(result)["p_start"]
+        assert rate.between(0, 1, inclusive="neither").all()
+        return rate
+
+    absent = fitted_starts(board.iloc[:0])
+    # The purse still reconciles when a zero-dollar starter cannot be identified.
+    unresolved = board.copy()
+    unresolved.loc[unresolved["pos"].eq("CUT"), ["player_id", "resolution"]] = None
+    pd.testing.assert_series_equal(fitted_starts(unresolved), absent, atol=1e-10, rtol=1e-10)
+    pd.testing.assert_series_equal(
+        fitted_starts(board.assign(source="unreviewed")), absent, atol=1e-10, rtol=1e-10
+    )
+    complete = fitted_starts(board)
+    assert (complete.sub(absent).abs() > 1e-5).any(), "completing the field did not affect the fit"
+
+
+def test_incomplete_field_does_not_add_a_starter_to_later_training():
+    base = inputs()
+    event = "R2022001"
+    schedules = base.features["schedules"]
+    # Keep a single regular 2022 edition so its verified payout is the whole annual label.
+    schedules = schedules.loc[
+        schedules["year"].ne(2022) | schedules["event_id"].isin([event, "R2022027"])
+    ]
+    board = frame(
+        (
+            {
+                "year": 2022,
+                "event_id": event,
+                "player_id": player,
+                "name": name,
+                "pos": pos,
+                "money": money,
+                "source": "archive",
+                "resolution": "source_id" if player else None,
+            }
+            for player, name, pos, money in [
+                ("p01", "P01 Synthetic", "1", 1000.0),
+                (None, "Unresolved Starter", "CUT", 0.0),
+                (NEWCOMER, "P25 Synthetic", "CUT", 0.0),
+            ]
+        ),
+        "payouts",
+    )
+    paid = base.labels["payouts"]
+    paid = paid.loc[paid["year"].ne(2022)]
+    fields = base.labels["fields"]
+    fields = fields.loc[fields["event_id"].isin(paid["event_id"])]
+
+    def fitted_starts(early_board):
+        data = replace(
+            base,
+            features={**base.features, "schedules": schedules},
+            labels={
+                "payouts": pd.concat([paid, early_board], ignore_index=True),
+                "fields": fields,
+            },
+        )
+        built = build_features(data, decision_at=DECIDE, mode="complete-coverage")
+        outcome = built.labels.set_index(KEY).loc[(2022, "p01")]
+        assert outcome["points"] == 1000.0
+        assert pd.isna(outcome["starts"])
+        assert built.features.set_index(KEY).at[(2023, "p01"), "lag1_share_bps"] == 10000.0
+        result = forecast(
+            built,
+            method="event-base-v1",
+            fit_before=DECIDE,
+            seed=11,
+            inputs=data,
+            scope=ForecastScope(candidates=("p01", "p20"), events=events_frame(SCOPE_2024)),
+        )
+        rate = by_event(result)["p_start"]
+        assert rate.between(0, 1, inclusive="neither").all()
+        return rate
+
+    # The unresolved starter keeps both fields incomplete. P25 has no other training evidence.
+    # Adding P25 must leave the fit on the later complete 2023 boards unchanged.
+    without_newcomer = fitted_starts(board.loc[board["player_id"].ne(NEWCOMER)])
+    pd.testing.assert_series_equal(fitted_starts(board), without_newcomer, atol=1e-10, rtol=1e-10)
 
 
 # --- the benchmarks ------------------------------------------------------------------------------

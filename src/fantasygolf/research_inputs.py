@@ -52,6 +52,7 @@ NON_FINISHES = {"CUT", "MC", "MISSED CUT", "MDF", "W/D", "WD", "DQ"}
 SG = {"02567": "ott", "02568": "approach", "02569": "around_green", "02564": "putting"}
 SG_TOTAL = "02675"
 QSCHOOL = re.compile(r"q-school|qualifying (school|tournament)", re.I)
+UNPOINTED = {"027", "028", "060"}  # kept although no FedEx points are published
 # With no decision date, only an open-ended override reaches the entry form.
 NOW = pd.Timestamp.max
 
@@ -360,6 +361,27 @@ def _reviewed_boards(src, editions, boards) -> tuple[pd.DataFrame | None, pd.Ser
     return rows, purses
 
 
+def _additional_event_exemption(schedules: pd.DataFrame) -> pd.Series:
+    return schedules["year"].eq(2027) & (
+        schedules["name"].fillna("").astype(str).str.contains("Additional Event", regex=False)
+    )
+
+
+def _schedule_conflicts(schedules: pd.DataFrame) -> list[str]:
+    """Edition IDs with conflicting dates, status, purse or points eligibility evidence."""
+    name_exemption = (
+        _additional_event_exemption(schedules)
+        & schedules["fedex_points"].fillna("").astype(str).eq("")
+        & ~schedules["event_id"].astype(str).str[-3:].isin(UNPOINTED)
+    )
+    calendar = (
+        schedules.drop(columns=["source", "name", "purse_source"])
+        .assign(name_exemption=name_exemption)
+        .drop_duplicates()
+    )
+    return calendar.loc[calendar["event_id"].duplicated(keep=False), "event_id"].unique().tolist()
+
+
 def _schedules(src, purses) -> pd.DataFrame:
     """One row per schedule entry; `year` is the season the file was fetched for."""
     files = src.glob("raw/analytics-schedules/[0-9][0-9][0-9][0-9].json")
@@ -389,6 +411,8 @@ def _schedules(src, purses) -> pd.DataFrame:
                 }
             )
     frame = pd.DataFrame(rows, columns=COLUMNS["schedules"])
+    for event in _schedule_conflicts(frame):
+        src.cover("schedule conflict", event, "conflicting")
     frame = frame.drop_duplicates("event_id", keep="first")
     return _frame(frame, "schedules", dates=["start_date", "end_date"])
 

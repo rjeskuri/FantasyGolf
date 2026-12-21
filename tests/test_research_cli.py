@@ -488,12 +488,16 @@ def test_missing_payouts_preserve_a_forecast_cohort_gap(work, tmp_path):
 
     assert predict(spec, out) == 0
 
-    assert manifest_of(out)["season"] == 2027
+    manifest = manifest_of(out)
+    assert manifest["season"] == 2027
+    assert manifest["feature_mode"] == "complete-coverage"
     forecasts = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")
-    assert forecasts.loc[pid(1, 1), "expected_points"] == 0  # Skill keeps him in the cohort.
+    skill = forecasts.loc[pid(1, 1)]  # Skill keeps him in the cohort.
+    assert pd.isna(skill["expected_points"])
+    assert skill["reason"] == "no lag1_share_bps"
     gap = forecasts.loc[pid(12, 1)]  # Form only, with no skill season.
     assert pd.isna(gap["expected_points"])
-    assert isinstance(gap["reason"], str) and gap["reason"].strip()
+    assert gap["reason"] == "no season-2027 feature row: not in that season's cohort"
 
 
 def test_target_season_labels_cannot_change_draft_forecasts(tmp_path):
@@ -562,6 +566,45 @@ def test_offline_replay_reproduces_hashes(work, tmp_path):
     assert again["outputs"] == first["outputs"]
     assert again["hashes"] == first["hashes"]
     assert tree(first_out / RUN_ID) == registered
+
+
+def test_registered_research_requires_complete_earnings_and_reference_reproduces(work, tmp_path):
+    path = work / "inputs" / "raw" / "analytics-schedules" / "2026.json"
+    schedule = json.loads(path.read_text(encoding="utf-8"))
+    schedule["data"].append(
+        schedule_entry(
+            "R2026002", "Synthetic Invitational", 2026, "Feb 5 - 8", 8_000_000, "500 pts"
+        )
+    )
+    write_json(path, schedule)
+    spec = write_spec(work)
+
+    # The fictional frozen report used the lone reconciled board as the entire 2026 budget.
+    player = pid(1, 3)
+    name = name_of(1, 3)
+    share = 1e4 * MONEY[2026][player] / PURSE[2026]
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    (reference / "kfgl_form_player_forecasts.csv").write_text(
+        "year,group,entry_name,player_id,lag1_share_bps_forecast_purse_bps\n"
+        f"2027,1,{name},{player},{share}\n",
+        encoding="utf-8",
+    )
+    (reference / "kfgl_form_picks.csv").write_text(
+        f"year,group,method,pick\n2027,1,lag1_share_bps,{name}\n", encoding="utf-8"
+    )
+    frozen, ledger = tmp_path / "frozen", tmp_path / "ledger"
+    summary = research.reproduce(spec, frozen, reference, ledger, offline=True)
+    assert summary["forecast_rows"] == summary["pick_rows"] == 1
+    assert summary["discrepancies"] == 0
+
+    out = tmp_path / "research"
+    assert predict(spec, out) == 0
+    forecasts = pd.read_csv(out / RUN_ID / "forecasts.csv").set_index("player_id")
+    for candidate in (player, pid(12, 1)):
+        assert pd.isna(forecasts.at[candidate, "expected_points"]), candidate
+        assert isinstance(forecasts.at[candidate, "reason"], str)
+    assert manifest_of(out)["hashes"]["model"] != manifest_of(frozen)["hashes"]["model"]
 
 
 def edit_purse(work: Path) -> None:
