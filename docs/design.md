@@ -1742,19 +1742,23 @@ draw's finishes.
 
 ### Results
 
-`EventDraws.results` columns: `draw_id`, `event_id`, `player_id` (`week` when given), `status`
+`EventDraws.results` has `draw_id`, `event_id`, `player_id` (`week` when given), `status`
 (`finished` | `cut` | `withdrawn`), `order` (NaN when withdrawn), `position` (finished players
-only, else NaN), `official_usd`, `eligible_usd`, `points` (each summed over the kernel's rows for
-the player, NaN when any of them is unknown), `available` (all of the player's kernel rows),
-`reason` (the kernel's), `rule_version` (the kernel's), `mechanism_version` and
-`ordering_version`. A withdrawn entrant earns 0 official and eligible dollars and 0 points (NaN
-when the kernel cannot score the event). Rows keep the order of `fields`.
+only, else NaN), `official_usd`, `bonus_usd`, `eligible_usd`, `points`, `available` (all of the
+player's kernel rows), `reason`, `rule_version`, `mechanism_version` and `ordering_version`.
+Rows keep the order of `fields`, and empty results retain these columns.
 
-An event the kernel cannot score (an unsupported format such as match play, an event class
-without a weight) keeps a row per entrant with `available` False, NaN money or points and the
-kernel's own `reason`, so the challenger and every other model settled by the kernel report it
-alike; it is never a fabricated result or a dropped row. A `team` event is unavailable too, with
-a reason naming `ORDERING_VERSION`: PL orders individuals, and partners must share one finish.
+`official_usd` sums finish payouts and missed-cut payments. `bonus_usd` sums bonus payments and
+is zero for a supported player with no bonus. `eligible_usd` and `points` sum their respective
+values over the player's kernel rows. Each total is NaN if any of its contributing values is
+unknown. For a withdrawn entrant, known dollar and point totals are zero and unknown totals
+remain NaN.
+
+Unsupported formats such as match play keep a row per entrant with `available` False, NaN for
+all dollar and point totals, and the kernel's reason. PL also reports `team` events as
+unavailable with a reason naming `ORDERING_VERSION`, since partners must share one finish. An
+unresolved scoring rule, such as a missing event-class weight, preserves known dollars along
+with the kernel's `available` flag, reason and unknown values.
 
 ### Not a round-score simulator
 
