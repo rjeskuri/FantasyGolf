@@ -1024,6 +1024,88 @@ def test_pooled_method_registers_reproducibly(tmp_path):
     assert forecasts["expected_starts"].isna().all()
 
 
+def test_challengers_register_under_matched_scope(tmp_path):
+    root = build_inputs(tmp_path / "inputs", seasons=(2023, 2024, 2025, 2026, 2027))
+    # Give the 2025 incumbent selection fold an established player with earlier labels.
+    returning = pid(1, 1)
+    with duckdb.connect(str(root / "fantasygolf.duckdb")) as con:
+        con.execute(
+            'UPDATE pga_archive.tournament_results SET player_id = ?, "Player" = ? '
+            "WHERE season = 2023",
+            [returning, NAME[returning]],
+        )
+        con.execute("UPDATE season_stats SET player_id = ? WHERE season_label = 2023", [returning])
+
+    methods = ("incumbent-v1", "pooled-share-v1", "boosted-share-v1", "blend-share-v1")
+    event = {**SCOPE_2027[0], "purse": 12_000_000.0, "weight": 0.75}
+    labels = {"timing": "preseason", "evidence": "real"}
+    scope = {"events": [event]}
+    specs = [
+        spec_of(
+            run_id=method,
+            method=method,
+            cutoff=DRAFT_EARLY,
+            target_season=2027,
+            scope=scope,
+            **labels,
+        )
+        for method in methods
+    ]
+    manifest = tmp_path / "comparison.json"
+    write_json(manifest, specs)
+    out, report = tmp_path / "registry", tmp_path / "report"
+    evaluation = research.evaluate_runs(manifest, out, report, offline=True)
+
+    assert evaluation["season_blocks"] == [dict(labels, seasons=[2027])]
+    assert {run["method"]: run["scored"] for run in evaluation["runs"]} == dict.fromkeys(
+        methods, True
+    )
+    records = {method: manifest_of(out, method) for method in methods}
+    assert len({record["comparison_key"] for record in records.values()}) == 1
+    assert len({record["hashes"]["model"] for record in records.values()}) == len(methods)
+    assert len({record["hashes"]["rules"] for record in records.values()}) == 1
+    for method, record in records.items():
+        assert (record["method"], record["cutoff"], record["seed"]) == (method, DRAFT_EARLY, 11)
+        assert record["scope"] == scope
+        assert {key: record[key] for key in labels} == labels
+        forecasts = pd.read_csv(out / method / "forecasts.csv").set_index("player_id")
+        assert forecasts.index.tolist() == sorted(NAME)
+        assert pd.notna(forecasts.loc[returning, "expected_points"])
+
+    common = pd.read_csv(report / "common_set.csv").set_index("player_id")
+    assert bool(common.loc[returning, "included"])
+    new_winner = pid(12, 2)  # First appears on a paid board after the decision.
+    assert not bool(common.loc[new_winner, "included"])
+    assert "blend-share-v1" in common.loc[new_winner, "reason"]
+    assert common[list(labels)].drop_duplicates().to_dict("records") == [labels]
+
+    decisions = pd.read_csv(report / "decisions.csv")
+    # Group 14's best candidate earned $1m at the one event, scored at its declared weight.
+    group_14 = decisions.loc[decisions["group"].eq(14)]
+    assert set(group_14["method"]) == set(methods)
+    assert group_14["best"].eq(750_000).all()
+    assert group_14["regret"].eq(750_000 - group_14["points"]).all()
+
+    cohorts = pd.read_csv(report / "cohort_scores.csv")
+    limited = cohorts.loc[cohorts["cohort"].eq("limited history") & cohorts["metric"].eq("mae")]
+    assert set(limited["method"]) == set(methods)
+    assert limited["status"].eq("scored").all()
+    assert limited["n"].nunique() == 1 and limited["n"].gt(0).all()
+
+    replay_out, replay_report = tmp_path / "replay", tmp_path / "replay-report"
+    assert research.evaluate_runs(manifest, replay_out, replay_report, offline=True) == evaluation
+    assert tree(replay_out) == tree(out)
+    assert tree(replay_report) == tree(report)
+
+    for run_id, change in (
+        ("different-weight", {"scope": {"events": [{**event, "weight": 1.0}]}}),
+        ("different-cutoff", {"cutoff": "2027-01-13T17:00:00Z"}),
+    ):
+        altered = {**specs[-1], **change, "run_id": run_id, "input_root": str(root)}
+        research.register_run(altered, out)
+        assert manifest_of(out, run_id)["comparison_key"] != records[methods[-1]]["comparison_key"]
+
+
 def test_evaluate_runs_omits_cohort_scores_when_a_method_has_no_projections(tmp_path):
     # 2025 has payouts for lag1 to read, but no preseason cohort to train the pooled fit.
     build_inputs(tmp_path / "inputs", seasons=(2025, 2026))

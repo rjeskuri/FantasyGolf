@@ -49,6 +49,11 @@ PICKS = "picks.csv"
 DRAWS = "draws.csv"
 COVERAGE = "coverage.csv"
 POOLED_EVIDENCE = "pooled-evidence.json"
+SHARE_EVIDENCE = {
+    baseline_models.POOLED: POOLED_EVIDENCE,
+    baseline_models.BOOSTED: "boosted-evidence.json",
+    baseline_models.BLEND: "blend-evidence.json",
+}
 EVENT_FORECASTS = "event_forecasts.csv"
 WEEKLY_CHOICES = "weekly_choices.csv"
 DRAW_KEY = ("seed", *KEY)  # what picks and policies join draws on
@@ -235,7 +240,6 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
     outcomes_by_season = {}
     audits = []
     cohorts = []
-    scored_pooled = False
     for spec in _specs(path):
         run_manifest, record, bundle = _run(spec, path.parent, Path(output_dir))
         season, evidence = record["season"], record["evidence"]
@@ -287,15 +291,15 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         ours = pd.read_csv(
             Path(output_dir) / record["run_id"] / FORECASTS, dtype={"player_id": str}
         )
-        if POOLED_EVIDENCE in run_manifest["outputs"]:
-            scored_pooled = True
-            evidence_file = Path(output_dir) / record["run_id"] / POOLED_EVIDENCE
+        diagnostics = SHARE_EVIDENCE.get(record["method"])
+        if diagnostics is not None and diagnostics in run_manifest["outputs"]:
+            evidence_file = Path(output_dir) / record["run_id"] / diagnostics
             membership = json.loads(evidence_file.read_text(encoding="utf-8"))["evaluation_cohorts"]
             labels = {key: record[key] for key in LABELS}
             cohorts.extend(
                 dict(cohort=cohort, player_id=player, season=season, **labels)
                 for cohort, players in membership.items()
-                for player in players
+                for player in players or [None]
             )
         forecasts.append(
             ours[["player_id", "expected_points"]].assign(
@@ -325,7 +329,7 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         protocol=PROTOCOL,
         cohorts=(
             pd.DataFrame(cohorts, columns=[*LABELS, "season", "player_id", "cohort"])
-            if scored_pooled
+            if cohorts
             else None
         ),
     )
@@ -464,7 +468,7 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE):
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
     modules = MODEL_MODULES
-    if spec["method"] == baseline_models.POOLED:
+    if spec["method"] in baseline_models.SHARE_METHODS:
         from fantasygolf import circuit_transfer, pooled_share, round_skill
 
         modules += (pooled_share, round_skill, circuit_transfer)
@@ -513,6 +517,7 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE):
     form = bundle.groups.dropna(subset=["player_id"])
     comparison = {
         "season": season,
+        "cutoff": spec["cutoff"],
         "events": sorted(scope["events"], key=lambda event: event["event_id"]),
         "groups": sorted(
             {(int(g), p) for g, p in zip(form["group"], form["player_id"], strict=True)}
@@ -520,8 +525,6 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE):
         "scoring": SCORING,
         "availability": AVAILABILITY,
     }
-    if target_season is not None:
-        comparison["cutoff"] = spec["cutoff"]
     if evidence is not None:
         comparison["access"] = access_rows.to_dict("records")
         comparison["dispositions"] = scope["dispositions"]
@@ -755,7 +758,7 @@ def _outputs(record: dict, bundle: InputBundle, access_rows) -> dict[str, bytes]
     players = result.players[["player_id", "expected_points", "expected_starts", "reason"]]
     files = {FORECASTS: _csv(players), PICKS: _csv(_picks(groups, players))}
     if result.diagnostics is not None:
-        files[POOLED_EVIDENCE] = _json(result.diagnostics).encode("utf-8")
+        files[SHARE_EVIDENCE[record["method"]]] = _json(result.diagnostics).encode("utf-8")
     if record["method"] not in baseline_models.SEASONAL:
         files[EVENT_FORECASTS] = _csv(result.events)
     if result.weekly_choices is not None:
