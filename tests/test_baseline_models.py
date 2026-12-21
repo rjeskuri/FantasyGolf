@@ -870,6 +870,133 @@ def test_pooled_share_forecasts_through_public_contract():
     )
 
 
+def challenger_forecast(method, panel, data, *, scope="decision"):
+    candidates, events = SCOPES[scope]
+    return forecast(
+        panel,
+        method=method,
+        fit_before=FIT_BEFORE[scope],
+        seed=11,
+        inputs=data,
+        scope=ForecastScope(tuple(candidates), events_frame(events)),
+    )
+
+
+def test_boosted_and_blended_forecast_contract():
+    supported = ["p01", "p02", "p12", "p18", "p20"]
+    points = {}
+    for method in ("pooled-share-v1", "boosted-share-v1", "blend-share-v1"):
+        result = challenger_forecast(method, complete_features(), inputs())
+        assert (result.method, result.season) == (method, 2024)
+        assert result.players["player_id"].tolist() == CANDIDATES
+        assert by_event(result).index.tolist() == sorted(
+            (player, event[0]) for player in CANDIDATES for event in SCOPE_2024
+        )
+        assert result.players["expected_starts"].isna().all()
+        assert result.events[EVENT_VALUES].isna().all().all()
+        assert_explained(result)
+        points[method] = by_player(result)["expected_points"]
+        assert np.isfinite(points[method].loc[supported]).all()
+        assert points[method].dropna().ge(0).all()
+
+    pooled_points, boosted, blend = points.values()
+    assert boosted.loc[supported].nunique() > 1
+    assert not np.allclose(boosted.loc[supported], pooled_points.loc[supported])
+    both = pooled_points.notna() & boosted.notna()
+    np.testing.assert_allclose(blend[both], (pooled_points[both] + boosted[both]) / 2, rtol=1e-14)
+
+    # A higher major purse and one fewer event reprice the same shares.
+    for method in ("boosted-share-v1", "blend-share-v1"):
+        repriced = challenger_forecast(method, complete_features(), inputs(), scope="priced")
+        np.testing.assert_allclose(
+            by_player(repriced).loc[supported, "expected_points"],
+            points[method].loc[supported] * 6210 / 5935,
+        )
+
+
+def test_blend_reports_missing_component():
+    data = inputs()
+    panel = complete_features()
+    assert (2024, NEWCOMER) in panel.features.set_index(KEY).index
+    no_payouts = replace(data, labels={name: rows.iloc[:0] for name, rows in data.labels.items()})
+    no_labels = build_features(no_payouts, decision_at=DECIDE, mode="complete-coverage")
+    for fold, source, missing in (
+        (panel, data, [NEWCOMER, GHOST]),
+        (no_labels, no_payouts, CANDIDATES),
+    ):
+        result = challenger_forecast("blend-share-v1", fold, source)
+        components = [
+            by_player(challenger_forecast(method, fold, source))["expected_points"]
+            for method in ("pooled-share-v1", "boosted-share-v1")
+        ]
+        supported = components[0].notna() & components[1].notna()
+        assert not supported.loc[missing].any()
+        players = by_player(result)
+        pd.testing.assert_series_equal(players["expected_points"].notna(), supported)
+        assert all(
+            has_text(reason) or has_text(result.unavailable.get("players.expected_points"))
+            for reason in players.loc[~supported, "reason"]
+        )
+
+
+def test_boosted_folds_ignore_future_labels_and_scaling():
+    base = complete_features()
+    later = complete_features(2023)
+    original_labels, changed_labels = (p.labels.set_index(KEY) for p in (base, later))
+    assert (
+        original_labels.loc[(2023, "p18"), "share_bps"]
+        != changed_labels.loc[(2023, "p18"), "share_bps"]
+    )
+    future_features = later.features.copy()
+    future_rows = future_features["year"].gt(2023)
+    assert future_rows.any()
+    future_features.loc[future_rows, ["recent_share", "age_centered"]] = 1e9
+    future = replace(later, features=future_features)
+
+    data = inputs()
+    partial = replace(
+        data,
+        labels={
+            name: rows.loc[rows["event_id"].ne("R2019004")] for name, rows in data.labels.items()
+        },
+    )
+    incomplete = build_features(partial, decision_at=DECIDE, mode="complete-coverage")
+    incomplete_labels = incomplete.labels.loc[incomplete.labels["year"].eq(2019), "share_bps"]
+    assert original_labels.loc[2019, "share_bps"].notna().any()
+    assert not incomplete_labels.empty and incomplete_labels.isna().all()
+    without_2019 = replace(
+        incomplete,
+        **{
+            name: rows.loc[rows["year"].ne(2019)]
+            for name, rows in (
+                ("features", incomplete.features),
+                ("labels", incomplete.labels),
+                ("evidence", incomplete.evidence),
+            )
+        },
+    )
+    extreme_incomplete = incomplete.features.copy()
+    extreme_incomplete.loc[extreme_incomplete["year"].eq(2019), "recent_share"] = 1e9
+    incomplete = replace(incomplete, features=extreme_incomplete)
+
+    for method in ("boosted-share-v1", "blend-share-v1"):
+        original = challenger_forecast(method, base, data, scope="backtest")
+        changed = challenger_forecast(method, future, inputs(2023), scope="backtest")
+        assert original.season == changed.season == 2023
+        pd.testing.assert_frame_equal(original.players, changed.players, check_exact=True)
+        labeled = challenger_forecast(method, without_2019, partial, scope="backtest")
+        unlabeled = challenger_forecast(method, incomplete, partial, scope="backtest")
+        pd.testing.assert_frame_equal(labeled.players, unlabeled.players, check_exact=True)
+
+        # An earlier audited outcome change must affect the fit.
+        revised = challenger_forecast(
+            method, complete_features(2019), inputs(2019), scope="backtest"
+        )
+        assert not np.allclose(
+            original.players["expected_points"], revised.players["expected_points"], equal_nan=True
+        )
+
+
 def matched_panel(training, candidates, *, built=None) -> FeatureBundle:
     """Identical baseline inputs isolate pathway and round-skill evidence from earnings lags."""
     if built is None:
