@@ -457,6 +457,14 @@ def board(event_id: str, first_id: int) -> dict:
     return {"id": event_id, "players": players, "checked_leaderboard": True}
 
 
+def write_overrides(root: Path, rows) -> None:
+    write_csv(
+        root / "manual" / "identity_overrides.csv",
+        ["name", "player_id", "effective_from", "effective_to", "evidence_url"],
+        [(*row, f"{URL}/players/{numeric_id(row[1])}") for row in rows],
+    )
+
+
 def build_root(root: Path, *, omit=(), drop=(), empty=()) -> Path:
     """The complete synthetic input root, less the files in `omit` and the tables in `drop`."""
     root.mkdir(parents=True)
@@ -496,11 +504,7 @@ def build_root(root: Path, *, omit=(), drop=(), empty=()) -> Path:
         ["year", "event_id", "event_name", "player_id", "name", "pos", "money", "source_url"],
         [(*row[:6], f"{row[6]:.2f}", f"{URL}/R2016030") for row in BOARD],
     )
-    write_csv(
-        manual / "identity_overrides.csv",
-        ["name", "player_id", "effective_from", "effective_to", "evidence_url"],
-        [(*row, f"{URL}/players/{numeric_id(row[1])}") for row in OVERRIDES],
-    )
+    write_overrides(root, OVERRIDES)
     write_workbook(manual / "entry_form.xlsx")
     for rel, entries in SCHEDULES.items():
         data = [schedule_entry(*entry) for entry in entries]
@@ -1090,6 +1094,84 @@ def test_identity_overrides_apply_only_within_their_dated_window(tmp_path):
     unresolved = unresolved_names(bundle)
     assert {"Jon Avery", "Kai Moreno", "Wren Halvorsen"} <= unresolved
     assert (set(GENERIC_IDS) | {"Bryn Castellan", "Ólafur Brekke"}) & unresolved == set()
+
+
+def test_form_identity_uses_decision_window(tmp_path):
+    root = build_root(tmp_path / "data")
+    write_overrides(
+        root,
+        [
+            *OVERRIDES,
+            ("Jon Avery", JON_OLD, "2024-01-17", "2024-06-28"),
+            ("Jon Avery", JON_OLD, "2024-05-01", "2024-06-28"),
+            ("Bryn Castellan", BRYN, "2024-04-01", "2024-06-28"),
+            ("Bryn Castellan", LIOR, "2024-04-02", "2024-06-28"),
+        ],
+    )
+
+    for decision, avery, castellan in [
+        ("2024-01-17", JON_OLD, None),  # inclusive start; no covering override for Bryn
+        ("2024-04-01", JON_OLD, BRYN),
+        ("2024-06-28", JON_OLD, None),  # inclusive end; two distinct ids for Bryn
+        ("2024-06-29", None, None),  # expired and future windows leave a gap
+        ("2024-07-01", JON_NEW, None),  # same form spelling now means the other Jon
+    ]:
+        bundle = load_inputs(root, decision_date=decision)
+        form = {row["entry_name"]: row for row in groups_of(bundle)}
+        unresolved = {
+            row["source"]: row["rows"]
+            for row in coverage(bundle)
+            if row["kind"] == "identity"
+            and row["status"] == "unresolved"
+            and row["detail"].startswith("entry form")
+        }
+        for name, expected in [("Jon Avery", avery), ("Bryn Castellan", castellan)]:
+            row = form[name]
+            if expected is None:
+                assert missing(row["player_id"]) and missing(row["resolution"]), (decision, name)
+                assert unresolved[name] == 1, (decision, name)
+            else:
+                assert (row["player_id"], row["resolution"]) == (expected, "override"), (
+                    decision,
+                    name,
+                )
+                assert name not in unresolved
+
+
+def test_dated_form_preserves_event_identity_and_legacy_calls(tmp_path):
+    root = build_root(tmp_path / "data")
+    write_overrides(root, [*OVERRIDES, ("Jon Avery", JON_OLD, "2011-01-01", "2011-03-01")])
+    # With no schedule, this event's names must resolve across all of 2011.
+    with duckdb.connect(str(root / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            """INSERT INTO pga_archive.tournament_results
+            (season, event_id, "Player", "Position", player_id, money_usd, check_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (2011, "R2011010", "Kai Moreno", "1", None, 520_000.0, OK),
+                (2011, "R2011010", "Jon Avery", "2", None, 300_000.0, OK),
+            ],
+        )
+
+    for options, jon, kai in [
+        ({}, JON_NEW, None),
+        ({"decision_date": "2011-02-01"}, JON_OLD, KAI_OLD),
+    ]:
+        bundle = load_inputs(root, **options)
+        ids = form_ids(bundle)
+        assert (ids["Jon Avery"], ids["Kai Moreno"]) == (jon, kai)
+        payouts = {
+            (row["event_id"], row["name"]): (
+                None if missing(row["player_id"]) else row["player_id"],
+                None if missing(row["resolution"]) else row["resolution"],
+            )
+            for row in label(bundle, "payouts")
+        }
+        assert payouts["R2015010", "Jon Avery"] == (JON_OLD, "field_correction")
+        assert payouts["R2025010", "Jon Avery"] == (JON_NEW, "override")
+        assert payouts["R2025020", "Kai Moreno"] == (None, None)
+        assert payouts["R2011010", "Kai Moreno"] == (KAI_OLD, "override")
+        assert payouts["R2011010", "Jon Avery"] == (None, None)
 
 
 @pytest.mark.parametrize("inside", [".", "export", "manual/export", "manual/../export"])
