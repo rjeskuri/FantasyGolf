@@ -105,7 +105,9 @@ def fit_transfer(rounds: pd.DataFrame, *, fit_before: str, held_out_cohorts=()) 
         & frame["circuit"].notna()
         & (frame["round_date"] < pd.Timestamp(fit_before))
     )
-    eligible = frame.loc[use]
+    eligible = frame.loc[use].sort_values(
+        "circuit", kind="stable", key=lambda values: values.astype(str)
+    )
     held_out = eligible["cohort"].isin(held)
     if {"event_id", "round"} <= set(eligible):
         keys = eligible[["player_id", "event_id", "round"]]
@@ -113,7 +115,8 @@ def fit_transfer(rounds: pd.DataFrame, *, fit_before: str, held_out_cohorts=()) 
         # Overlapping cohorts can share a round. Exclude it everywhere if held out anywhere.
         ids = pd.MultiIndex.from_frame(keys)
         held_out |= complete & ids.isin(ids[held_out & complete])
-        held_out |= complete & keys.duplicated()
+        score_counts = eligible.groupby(list(keys))["score"].transform("nunique")
+        held_out |= complete & (keys.duplicated() | score_counts.gt(1))
     fit = eligible.loc[~held_out, ["player_id", "circuit", "score"]].astype(
         {"player_id": str, "circuit": str, "score": float}
     )

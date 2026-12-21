@@ -573,7 +573,7 @@ snapshot this run stored), `evidence_hash` (the snapshot the view reads) and `re
 | disposition | when | snapshot stored |
 |---|---|---|
 | `acquired` | the fetch returns a payload that parses for its kind | the minimized response, state `observed`; `value` `{"disposition", "raw_sha256"}` |
-| `unavailable` | a recording cannot be read or decoded, or the fetch fails (`FetchError`: 404, a 5xx after retries, a transport error, GraphQL `errors`) | no body or remote error text, state `unavailable`, HTTP status in `value` when available |
+| `unavailable` | a recording cannot be read or decoded, a request fails, or a response carries GraphQL `errors` | no body or remote error text, state `unavailable`, HTTP status in `value` when available |
 | `malformed` | the fetch returns a payload that does not parse for its kind | no body (`response` null), state `unavailable`; `value` holds `raw_sha256` and the parse error |
 | `unsupported` | the kind has no adapter | none: never fetched; `status` and `hash` null |
 
@@ -591,8 +591,10 @@ only the body, so snapshots leave `published_at` null.
 ### Where it lands
 
 - `snapshot_root`: the snapshot store (docs/design.md) with every retrieval, each response
-  minimized as above: no field the parsers do not read is stored. Snapshot keys are
-  `cohorts/<kind>/<url>`, or `cohorts/pgatour_past_results/<tournament_id>/<year>`. With no
+  minimized as above. Snapshot keys include the manifest source `id` before the kind and URL
+  (or tournament ID and year for past results). Keep each source's `id` stable across updates,
+  including when renaming its recording. Use distinct IDs for recordings from one published
+  page. Replay reads legacy URL-keyed snapshots when they can be attributed to one source. With no
   `client`, the default `PoliteClient`s keep no raw cache at all (no full body is written
   anywhere) and ask the server again on every run. Keep it under `data/raw/`, which git ignores.
 - `output_root`: `members.json` (names, IDs and links: an identity review file), `rounds.json` and
