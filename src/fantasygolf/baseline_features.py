@@ -18,7 +18,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-from fantasygolf.research_inputs import InputBundle
+from fantasygolf.research_inputs import BACKFILL_SOURCE, RECONCILED, InputBundle
 
 INCUMBENT = "incumbent-v1"
 STRICT = "strict-as-of"
@@ -34,7 +34,6 @@ HISTORICAL_SERIES = {"R2021535": "026", "R2021536": "014", "R2021534": "522"}
 PLAYOFF = "027"  # the season's first event of this series ends its counted events
 UNPOINTED = {"027", "028", "060"}  # kept although no FedEx points are published
 MAJOR_WEIGHT, SIGNATURE_WEIGHT = 0.75, 0.6
-RECONCILED = (0.97, 1.03)  # paid total over purse
 UNAUDITED_SEASON = 2026  # the reference counted this season's boards without the purse check
 VERIFIED_SOURCE = "reviewed board"  # reconciled to the cent against its edition on loading
 MISSED_CUT = {"CUT", "MC", "MISSED CUT"}
@@ -207,7 +206,8 @@ def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFr
         unpaid=payouts["money"].isna(),
         duplicate=payouts["player_id"].notna()
         & payouts.duplicated(["event_id", "player_id"], keep=False),
-        verified=payouts["source"].eq(VERIFIED_SOURCE),
+        verified=payouts["source"].isin([VERIFIED_SOURCE, BACKFILL_SOURCE]),
+        backfill=payouts["source"].eq(BACKFILL_SOURCE),
     )
     audit = paid.groupby("event_id").agg(
         paid=("money", "sum"),
@@ -215,11 +215,12 @@ def _counted_events(schedules: pd.DataFrame, payouts: pd.DataFrame) -> pd.DataFr
         unpaid=("unpaid", "sum"),
         duplicate=("duplicate", "sum"),
         verified=("verified", "all"),
+        backfill=("backfill", "any"),
     )
     s = s.join(audit, on="event_id")
     reconciled = (
         s["verified"].eq(True)
-        | s["year"].eq(UNAUDITED_SEASON)
+        | (s["year"].eq(UNAUDITED_SEASON) & s["backfill"].eq(False))
         | (s["paid"] / s["purse"]).between(*RECONCILED)
     )
     clean = s[["unmapped", "unpaid", "duplicate"]].eq(0).all(axis=1)
