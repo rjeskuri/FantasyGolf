@@ -19,6 +19,28 @@ def test_readme_has_commands_table():
     assert "fantasygolf" in text
 
 
+def test_design_documents_season_simulation_contract():
+    text = (ROOT / "docs" / "design.md").read_text()
+    match = re.search(
+        r"^## [^\n]*`fantasygolf\.season_simulation`[^\n]*\n(.*?)(?=^## |\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match, "docs/design.md has no section for fantasygolf.season_simulation"
+    section = match.group(1)
+    names = (
+        "simulate_season",
+        "finish_event",
+        "EventDraws",
+        "EventSpec",
+        "Cut",
+        "unsupported_format",
+        "actual_field",
+    )
+    for name in names:
+        assert name in section, f"season simulation section does not document {name}"
+
+
 def test_design_documents_roster_contract():
     text = (ROOT / "docs" / "design.md").read_text()
     match = re.search(
