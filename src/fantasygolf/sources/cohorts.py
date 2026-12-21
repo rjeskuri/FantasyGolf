@@ -25,7 +25,7 @@ import pandas as pd
 
 from fantasygolf.fetch import FetchError, PoliteClient, RawCache, _graphql_errors
 from fantasygolf.sources.pgatour.endpoints import ENDPOINTS
-from fantasygolf.sources.snapshots import capture, load_records, select_as_of
+from fantasygolf.sources.snapshots import _availability, capture, load_records, select_as_of
 
 PAST_RESULTS = "pgatour_past_results"
 # The fields each kind's parser reads; a stored response keeps these and nothing else. A dict is
@@ -214,9 +214,7 @@ def cohort_rounds(
         view = _read_manifest(Path(source_manifest))
     else:
         hashes = {row.get("view_hash") for row in (*members, *rounds)}
-        views = [
-            r["value"]["view"] for r in records if r["hash"] in hashes and "view" in r["value"]
-        ]
+        views = [view for r in records if r["hash"] in hashes and (view := _snapshot_view(r))]
         if len(hashes) != 1 or len(views) != 1:
             raise ValueError("cohort view is missing or mixed; supply the original source_manifest")
         view = views[0]
@@ -330,6 +328,15 @@ def _acquire(source: dict, fetch, root: Path, retrieved_at: str, view: dict | No
     return entry
 
 
+def _snapshot_view(record: dict) -> dict:
+    value = record["value"]
+    if record["key"].startswith("cohorts/") and isinstance(value, dict):
+        view = value.get("view")
+        if isinstance(view, dict):
+            return view
+    return {}
+
+
 def _evidence(
     sources: list[dict], records: list[dict], retrieved_at: str, as_of: str
 ) -> tuple[dict[str, tuple[str, dict]], set[str]]:
@@ -346,13 +353,17 @@ def _evidence(
     for source in sources:
         if source["kind"] in SHAPES:
             owners[_key(source, legacy=True)].add(source["id"])
+    cutoff = datetime.fromisoformat(retrieved_at)
     for record in records:
         key = record["key"]
+        # A stream discovered later cannot change who could claim a legacy snapshot at the cutoff.
+        if not key.startswith("cohorts/") or _availability(record, cutoff) is None:
+            continue
         by_key[key].append(record)
         if key.startswith(SOURCE_KEY_PREFIX):
             source_id, locator = key.removeprefix(SOURCE_KEY_PREFIX).split("/", 1)
             owners[f"cohorts/{locator}"].add(unquote(source_id))
-        for source in record["value"].get("view", {}).get("sources", ()):
+        for source in _snapshot_view(record).get("sources", ()):
             legacy_key = _key(source, legacy=True)
             owners[legacy_key].add(source["id"])
             if not key.startswith(SOURCE_KEY_PREFIX):
@@ -376,8 +387,13 @@ def _evidence(
                 continue
             try:
                 version = source
-                if source["kind"] == PAST_RESULTS and "known_on" in record["value"]:
-                    day = _iso_date(record["value"]["known_on"], "known_on")
+                metadata = record["value"]
+                if (
+                    source["kind"] == PAST_RESULTS
+                    and isinstance(metadata, dict)
+                    and "known_on" in metadata
+                ):
+                    day = _iso_date(metadata["known_on"], "known_on")
                     version = {**source, "known_on": day}
                 parsed[record["hash"]] = _parse(version, record["response"])
             except _Malformed:
@@ -489,6 +505,11 @@ def _round_key(row: dict) -> tuple:
     return row["event_id"], row["round"]
 
 
+def _conflicting_scores(rows: list[dict]) -> bool:
+    scores = {row["score"] for row in rows if row["state"] == "observed"}
+    return len(scores) > 1 or any(row["state"] == "conflict" for row in rows)
+
+
 def _merge_rounds(rows: list[dict]) -> dict:
     """Prefer a scored listing and preserve discordant scores through their snapshot hashes."""
     observed = [row for row in rows if row["state"] == "observed"]
@@ -496,7 +517,7 @@ def _merge_rounds(rows: list[dict]) -> dict:
     representative = min(observed or rows, key=lambda row: (row["circuit"] is None, row["date"]))
     hashes = tuple(sorted({digest for row in rows for digest in row["snapshot_hashes"]}))
     merged = {**representative, "snapshot_hashes": hashes}
-    if len({row["score"] for row in observed}) > 1 or any(r["state"] == "conflict" for r in rows):
+    if _conflicting_scores(rows):
         merged.update(score=None, state="conflict")
     return merged
 
@@ -507,6 +528,7 @@ def _cohort_results(members: list[dict], rounds: list[dict]) -> dict[str, list[d
     for row in rounds:
         by_player[row["source_player_id"]].append(row)
 
+    by_member = {(m["cohort"], m["source_player_id"]): m for m in members}
     groups = defaultdict(lambda: defaultdict(list))
     for member in members:
         cohort = member["cohort"]
@@ -516,10 +538,9 @@ def _cohort_results(members: list[dict], rounds: list[dict]) -> dict[str, list[d
             for row in by_player.get(pid, ()):
                 joined[_round_key(row)].append(row)
 
-        member["observed_rounds"] = 0
+        member.update(observed_rounds=0, missing_rounds=0)
         for key, copies in joined.items():
             row = _merge_rounds(copies)
-            member["observed_rounds"] += row["state"] == "observed"
             hashes = tuple(sorted(set(member["snapshot_hashes"]).union(row["snapshot_hashes"])))
             # An unresolved ID stays separate from a confirmed identity with the same spelling.
             groups[canonical, None if canonical else player, *key][cohort].append(
@@ -531,32 +552,41 @@ def _cohort_results(members: list[dict], rounds: list[dict]) -> dict[str, list[d
                     "snapshot_hashes": hashes,
                 }
             )
-        member["missing_rounds"] = len(joined) - member["observed_rounds"]
 
     results = defaultdict(list)
     for cohorts in groups.values():
         per_cohort = [_merge_rounds(rows) for rows in cohorts.values()]
         combined = _merge_rounds(per_cohort)
-        for row in per_cohort:
+        for copies, row in zip(cohorts.values(), per_cohort, strict=True):
             if combined["state"] == "conflict":
                 row.update(
                     score=None, state="conflict", snapshot_hashes=combined["snapshot_hashes"]
                 )
-            results[row["cohort"]].append(row)
+            cohort = row["cohort"]
+            count = "observed_rounds" if row["state"] == "observed" else "missing_rounds"
+            for copy in copies:
+                by_member[cohort, copy["source_player_id"]][count] += 1
+            results[cohort].append(row)
     return results
 
 
 def _previous(root: Path, members: list[dict]) -> tuple[dict[tuple, str | None], set[tuple]]:
-    """Read prior coverage, applying the same alias resolution to earlier observations."""
+    """Reconcile earlier observations before mapping usable rounds to current identities."""
     previous = {
         (row["cohort"], row["source_player_id"]): row.get("pgatour_id")
         for row in _load(root / "members.json")
     }
-    aliases = {player: canonical for (_, player), canonical in previous.items()}
-    aliases.update({row["source_player_id"]: row["pgatour_id"] for row in members})
+    prior_aliases = {player: canonical for (_, player), canonical in previous.items()}
+    aliases = prior_aliases | {row["source_player_id"]: row["pgatour_id"] for row in members}
+    grouped = defaultdict(list)
+    for row in _load(root / "rounds.json"):
+        player = row["source_player_id"]
+        grouped[prior_aliases.get(player) or player, _round_key(row)].append(row)
     rounds = {
         (aliases.get(row["source_player_id"]) or row["source_player_id"], *_round_key(row))
-        for row in _load(root / "rounds.json")
+        for copies in grouped.values()
+        if not _conflicting_scores(copies)
+        for row in copies
         if row["state"] == "observed"
     }
     return previous, rounds
