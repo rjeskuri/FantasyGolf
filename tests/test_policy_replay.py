@@ -1110,6 +1110,93 @@ def test_future_action_and_return_do_not_change_earlier_choice(
         ), name
 
 
+PENDING_SWAP = swap_of(2, pid(2, 2), "2026-02-05", "2026-01-10")
+LATER_DECISION_ONLY = {**UNDATED, "decision_at": "2026-02-04T12:00:00-05:00"}
+
+
+@pytest.mark.parametrize(
+    ("recorded", "allowed", "remaining", "label"),
+    [
+        pytest.param(PENDING_SWAP, 1, None, None, id="reserved-last-swap"),
+        pytest.param(PENDING_SWAP, 2, 0, "documented", id="one-unreserved-swap"),
+        pytest.param(LATER_DECISION_ONLY, 1, 0, "sensitivity", id="future-decision-only"),
+    ],
+)
+def test_trade_check_counts_only_declared_swap_commitments(
+    work, dated_policy, tmp_path, capsys, recorded, allowed, remaining, label
+):
+    case = {
+        **dated_policy,
+        "rules": {**TRADE_RULES, "regular_swaps": allowed},
+        "roster": {**dated_policy["roster"], "actions": [recorded]},
+        "trade": swap_of(4, pid(4, 2), "2026-01-21", "2026-01-20"),
+    }
+    path, report = work / "pending-trade.json", tmp_path / "report"
+    write_json(path, case)
+    code = main([
+        "trade-check", "--manifest", str(path), "--output-dir", str(tmp_path / "out"),
+        "--offline", "--report", str(report),
+    ])  # fmt: skip
+    written = report / "trade_check.json"
+    if remaining is None:
+        assert code == 1, "a Jan 10 declaration already reserved the only swap by Jan 20"
+        assert "no swap left" in capsys.readouterr().err
+        assert not written.exists()
+    else:
+        assert code == 0, capsys.readouterr().err
+        checked = json.loads(written.read_text(encoding="utf-8"))
+        assert checked["remaining"] == {"swap": remaining, "wildcard": 0}
+        assert checked["label"] == label
+
+
+@pytest.mark.parametrize(("allowed", "wait_gain"), [(1, 0), (2, -600_000)])
+def test_wait_reserves_pending_swap_but_scores_by_effective_time(
+    work, dated_policy, tmp_path, capsys, allowed, wait_gain
+):
+    case = {
+        **dated_policy,
+        "rules": {**TRADE_RULES, "regular_swaps": allowed},
+        "roster": {**dated_policy["roster"], "actions": [PENDING_SWAP]},
+        "availability": [notice(pid(4, 1), "injury", "2026-01-13")],
+    }
+    rows = run_policy(work, "pending-replay", case, tmp_path / "out", capsys)
+    # Slot 2 keeps the incumbent's $800k at the Jan 15 event. On Feb 5 the incoming
+    # player earns $10k in place of $40k, reducing the $4.808M fixed-entry total by $30k.
+    assert rows[(2026, "hold", "regular")]["realized"] == 4_778_000
+    # Wait can replace the injured slot 4 incumbent only if it has a second swap. This
+    # costs $600k in January and changes nothing in February, when both earn $30k.
+    wait = rows[(2026, "wait", "regular")]
+    assert wait["realized_vs_hold"] == wait_gain
+    assert wait["realized"] == 4_778_000 + wait_gain
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        pytest.param(LATER_DECISION_ONLY, id="decision-only"),
+        pytest.param(
+            {**UNDATED, "effective_at": PENDING_SWAP["effective_at"]}, id="effective-only"
+        ),
+    ],
+)
+@pytest.mark.parametrize("label", ["sensitivity", "points-only"])
+def test_partial_swap_date_preserves_earlier_event_points(
+    work, dated_policy, tmp_path, capsys, recorded, label
+):
+    case = {
+        **dated_policy,
+        "roster": {**dated_policy["roster"], "actions": [recorded]},
+    }
+    if label == "points-only":
+        del case["rules"]
+    rows = run_policy(work, "partial-swap", case, tmp_path / "out", capsys)
+    hold = rows[(2026, "hold", "regular")]
+    assert hold["label"] == label
+    # Only the Feb 5 event uses the new holder. Retroactive dating would also lose $700k
+    # from slot 2 at the Jan 15 event.
+    assert hold["realized"] == 4_778_000
+
+
 @pytest.fixture
 def frozen_events(tmp_path):
     work = tmp_path / "weekly"
@@ -1248,6 +1335,32 @@ def test_trade_gap_is_limited_to_remaining_events(frozen_events, capsys):
     gain = supported["expected_gain"]
     assert isinstance(gain, (int, float)) and gain > 0
     assert gain == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("priced", [False, True], ids=["unpriced", "priced-control"])
+def test_season_allocation_reports_unpriced_event_as_unavailable(frozen_events, capsys, priced):
+    work, out, case, _ = frozen_events
+    run = case["run"]
+    # The frozen selection has no purse or historical major fallback for this event.
+    gap = {"event_id": "R2027014", "start_date": "2027-01-25", "weight": 1, "event_class": "major"}
+    event = run["scope"]["events"][1] if priced else gap
+    case = {**case, "run": {
+        **run, "run_id": "season-gap", "method": "earnings-lag1", "scope": {"events": [event]},
+    }}  # fmt: skip
+    incoming = pid(1, 3)  # $900k last year, versus $300k for the incumbent.
+    trade = swap_of(1, incoming, event["start_date"], "2027-01-24")
+    checked = run_trade(work, "season-forecast", {**case, "trade": trade}, out, capsys)
+    gain = checked["expected_gain"]
+    alternatives = {row["incoming"]: row["expected_gain"] for row in checked["alternatives"]}
+    if priced:
+        assert gain is not None and math.isfinite(gain) and gain > 0
+        assert alternatives[incoming] == pytest.approx(gain)
+    else:
+        assert gain is None
+        assert checked["gain_sd"] is None
+        assert checked["expected_gain_by_phase"]["regular"] is None
+        assert alternatives[incoming] is None
+        assert any(gap["event_id"] in limit for limit in checked["limits"])
 
 
 def test_run_scenarios_recovery_preserves_seeded_event_draws():
