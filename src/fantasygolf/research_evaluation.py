@@ -38,10 +38,16 @@ class EvaluationReport:
     common_set: pd.DataFrame
     summary: pd.DataFrame
     pairs: pd.DataFrame
+    cohort_scores: pd.DataFrame | None = None
 
 
 def evaluate(
-    forecasts: pd.DataFrame, outcomes: pd.DataFrame, groups: pd.DataFrame, *, protocol: dict
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    groups: pd.DataFrame,
+    *,
+    protocol: dict,
+    cohorts: pd.DataFrame | None = None,
 ) -> EvaluationReport:
     """Score `forecasts` against `outcomes` and their picks among `groups` under `protocol`.
     ValueError on an unknown tie rule, kind or probability, a forecast targeting another tie
@@ -84,7 +90,20 @@ def evaluate(
         common_set=common_set,
         summary=_summary(totals),
         pairs=_pairs(totals),
+        cohort_scores=_cohort_scores(paired, cohorts) if cohorts is not None else None,
     )
+
+
+def _cohort_scores(paired: pd.DataFrame, cohorts: pd.DataFrame) -> pd.DataFrame:
+    """Season-point errors for overlapping preseason cohorts on the same paired candidates."""
+    rows = []
+    members = paired.merge(cohorts.drop_duplicates(), on=[*LABELS, "season", "player_id"])
+    for (*key, cohort), group in members.groupby([*METHOD, "cohort"]):
+        error = group["expected_points"] - group["realized"]
+        rows.append(dict(cohort=cohort, **_metric(key, "points", "mae", error.abs())))
+        rows.append(dict(cohort=cohort, **_metric(key, "points", "rmse", error**2, np.sqrt)))
+    columns = [*METHOD, "cohort", "target", "metric", "value", "n", "status"]
+    return pd.DataFrame(rows, columns=columns)
 
 
 def _probabilities(events: pd.DataFrame, outcomes: pd.DataFrame, rule: str) -> pd.DataFrame:

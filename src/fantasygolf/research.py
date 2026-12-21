@@ -38,6 +38,7 @@ FORECASTS = "forecasts.csv"
 PICKS = "picks.csv"
 DRAWS = "draws.csv"
 COVERAGE = "coverage.csv"
+POOLED_EVIDENCE = "pooled-evidence.json"
 DRAW_KEY = ("seed", *KEY)  # what picks and policies join draws on
 STATUSES = ("exploratory", "prospective")
 REQUIRED = ("run_id", "input_root", "method", "cutoff", "seed", "scope")
@@ -196,6 +197,8 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         raise ValueError("research runs read only their input root: run them offline")
     path = Path(manifest)
     forecasts, outcomes, groups, runs, seen, scopes, forms = [], [], [], [], set(), {}, {}
+    cohorts = []
+    scored_pooled = False
     for spec in _specs(path):
         run_manifest, record, bundle = _run(spec, path.parent, Path(output_dir))
         season, evidence = record["season"], record["evidence"]
@@ -246,6 +249,16 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         ours = pd.read_csv(
             Path(output_dir) / record["run_id"] / FORECASTS, dtype={"player_id": str}
         )
+        if POOLED_EVIDENCE in run_manifest["outputs"]:
+            scored_pooled = True
+            evidence_file = Path(output_dir) / record["run_id"] / POOLED_EVIDENCE
+            membership = json.loads(evidence_file.read_text(encoding="utf-8"))["evaluation_cohorts"]
+            labels = {key: record[key] for key in LABELS}
+            cohorts.extend(
+                dict(cohort=cohort, player_id=player, season=season, **labels)
+                for cohort, players in membership.items()
+                for player in players
+            )
         forecasts.append(
             ours[["player_id", "expected_points"]].assign(
                 method=record["method"],
@@ -264,6 +277,11 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         outcomes,
         pd.concat(groups, ignore_index=True),
         protocol=PROTOCOL,
+        cohorts=(
+            pd.DataFrame(cohorts, columns=[*LABELS, "season", "player_id", "cohort"])
+            if scored_pooled
+            else None
+        ),
     )
     blocks = result.decisions.groupby(list(LABELS))["season"].agg(lambda s: sorted(set(s)))
     summary = {
@@ -275,6 +293,8 @@ def evaluate_runs(manifest: Path, output_dir: Path, report: Path, *, offline: bo
         ],
     }
     files = {f"{name}.csv": _csv(getattr(result, name)) for name in TABLES}
+    if result.cohort_scores is not None:
+        files["cohort_scores.csv"] = _csv(result.cohort_scores)
     _write(Path(report), {**files, "evaluation.json": _json(summary)})
     return summary
 
@@ -388,7 +408,12 @@ def _prepare(spec: dict, base: Path | None, *, mode=FEATURE_MODE) -> tuple[dict,
     )
     if bundle.groups.empty:
         raise ValueError(f"input root {root} has no entry form to pick from")
-    sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in MODEL_MODULES}
+    modules = MODEL_MODULES
+    if spec["method"] == baseline_models.POOLED:
+        from fantasygolf import circuit_transfer, pooled_share, round_skill
+
+        modules += (pooled_share, round_skill, circuit_transfer)
+    sources = {m.__name__: _sha(Path(m.__file__).read_bytes()) for m in modules}
     package = Path(fantasygolf.__file__).parent
     code = {p.relative_to(package).as_posix(): _sha(p.read_bytes()) for p in package.rglob("*.py")}
     environment = {
@@ -529,7 +554,10 @@ def _outputs(record: dict, bundle: InputBundle) -> dict[str, bytes]:
         scope=ForecastScope(candidates=candidates, events=events),
     )
     players = result.players[["player_id", "expected_points", "expected_starts", "reason"]]
-    return {FORECASTS: _csv(players), PICKS: _csv(_picks(groups, players))}
+    files = {FORECASTS: _csv(players), PICKS: _csv(_picks(groups, players))}
+    if result.diagnostics is not None:
+        files[POOLED_EVIDENCE] = _json(result.diagnostics).encode("utf-8")
+    return files
 
 
 def _picks(groups: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:

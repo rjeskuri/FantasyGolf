@@ -8,8 +8,8 @@ models with the `career_analysis` selection), `event-base-v1` (the reference
 `opportunity.simultaneous_events` cap), `earnings-lag1` and `earnings-rolling`. docs/design.md
 (Baseline models) documents the models, the fit cutoffs and the input and output contracts.
 
-This module imports nothing local beyond `fantasygolf.baseline_features` and
-`fantasygolf.research_inputs`: the standard library, numpy, pandas and scikit-learn.
+The frozen benchmarks import no other local modules beyond the feature and input bundles.
+`pooled-share-v1` loads its challenger implementation on demand.
 """
 
 from __future__ import annotations
@@ -43,9 +43,10 @@ from fantasygolf.research_inputs import InputBundle
 INCUMBENT = "incumbent-v1"
 EVENT_BASE = "event-base-v1"
 CAPPED = "opportunity-capped-v1"
+POOLED = "pooled-share-v1"
 EARNINGS = {"earnings-lag1": "lag1_share_bps", "earnings-rolling": "rolling_share_bps"}
-METHODS = (INCUMBENT, EVENT_BASE, *EARNINGS, CAPPED)
-SEASONAL = (INCUMBENT, *EARNINGS)
+METHODS = (INCUMBENT, EVENT_BASE, *EARNINGS, CAPPED, POOLED)
+SEASONAL = (INCUMBENT, *EARNINGS, POOLED)
 
 # incumbent-v1, frozen from the reference `pathways.compare` and `career_analysis.run`.
 SUBMODELS = ("shared_core", "shared_pathways", "interactions", "separate")
@@ -95,7 +96,8 @@ class ForecastBundle:
     (`player_id`, `event_id`, `purse`, `weight`, `p_start`, `conditional_share`,
     `points_if_started`, `expected_points`, `reason`). `unavailable` maps `<table>.<column>` for
     every value column the method never fills, and `draws`, to why; a row's `reason` explains its
-    other missing values. `selected` is incumbent-v1's season model, None for other methods."""
+    other missing values. `selected` is incumbent-v1's season model, None for other methods.
+    `diagnostics` carries the pooled fit's training and pathway evidence when available."""
 
     method: str
     season: int
@@ -103,6 +105,7 @@ class ForecastBundle:
     players: pd.DataFrame
     events: pd.DataFrame
     unavailable: dict[str, str]
+    diagnostics: dict | None = None
 
 
 def event_points(p_start, conditional_share, purse, weight):
@@ -150,6 +153,7 @@ def forecast(
     events["reason"] = np.where(events["player_id"].isin(current.index), "", absent)
     budget = float((scope_events["purse"] * scope_events["weight"]).sum())
     selected = None
+    diagnostics = None
     if method in SEASONAL:
         if method == INCUMBENT:
             selected = _select(data, season, complete=complete)
@@ -161,6 +165,14 @@ def forecast(
             players.loc[known & players["player_id"].map(share).isna(), "reason"] = (
                 "insufficient complete seasons to fit the season model"
             )
+        elif method == POOLED:
+            from fantasygolf.pooled_share import fit_shares
+
+            share, diagnostics = fit_shares(
+                data, features, inputs, season, cutoff, scope.candidates
+            )
+            gap = known & players["player_id"].map(share).isna()
+            players.loc[gap, "reason"] = diagnostics["unavailable"] or "no preseason evidence"
         else:
             column = EARNINGS[method]
             share = current[column].mask(current["last_status"].eq("deceased"), 0.0)
@@ -211,6 +223,8 @@ def forecast(
         "no benchmark draws joint outcomes: its event probabilities are marginal, "
         "and the capped benchmark only caps them per week"
     )
+    if method == POOLED:
+        unavailable["draws"] = f"{method} forecasts only season expectations"
     return ForecastBundle(
         method=method,
         season=season,
@@ -218,6 +232,7 @@ def forecast(
         players=players[["player_id", *PLAYER_VALUES, "reason"]],
         events=events[["player_id", "event_id", "purse", "weight", *EVENT_VALUES, "reason"]],
         unavailable=unavailable,
+        diagnostics=diagnostics,
     )
 
 

@@ -1127,8 +1127,8 @@ forecasts through one interface, from the same candidates, events, weights and p
 `pathways.compare` (`purse_estimator`), the selection in `career_analysis.run`, the base event
 model of `event_forecast.event_frames` and `run_events`, and the weekly cap of
 `opportunity.simultaneous_events`. Reporting, backtest tables, intervals, dashboards and the
-attempt model stay behind. The module imports nothing local beyond `fantasygolf.baseline_features`
-and `fantasygolf.research_inputs`: the standard library, numpy, pandas and scikit-learn.
+attempt model stay behind. The frozen benchmarks import only the feature and input bundles
+from the package. The opt-in pooled challenger loads its own model on demand.
 
 ### Public interface
 
@@ -1149,6 +1149,7 @@ and `fantasygolf.research_inputs`: the standard library, numpy, pandas and sciki
 | `opportunity-capped-v1` | event-base-v1's fit; its `p_start` through `cap_week` | the same sum with the capped p_start |
 | `earnings-lag1` | none: last season's `lag1_share_bps` | lag1 share x budget / 1e4 |
 | `earnings-rolling` | none: `rolling_share_bps`, (4 x lag1 + 2 x lag2 + lag3) / 7 | rolling share x budget / 1e4 |
+| `pooled-share-v1` | shared ridge on complete earlier-season `share_bps`, plus shrunken pathway deviations | share x budget / 1e4 |
 
 The budget is sum(purse x weight) over `scope.events`, the same for every method.
 
@@ -1278,6 +1279,45 @@ Its expected points and starts are sums of marginals; it gives no variance or qu
   `separate`; the reference's order on a tie was unspecified.
 - The event models count past events with `baseline_features`' counted-event rules, so the
   benchmarks and the features read the same events.
+
+### Pooled earnings shares
+
+`pooled-share-v1` fits on the finite, nonnegative labels of earlier seasons in a
+`complete-coverage` bundle. The shared ridge has an unpenalized intercept and alpha 20.
+It reads `CORE` and `FEEDER`, masks unobserved inputs using the bundle's evidence, and learns
+median fills, missingness indicators and standardization from labeled training rows. For each
+`features.cohort`, add the sum of shared-fit residuals divided by the group's count plus 20.
+A sparse pathway is pulled toward the shared prediction. An unseen pathway gets the shared
+prediction. Floor the share at zero before pricing it with the weighted scope purse.
+
+An eligible candidate needs a season row and prior activity, recent feeder or graduate evidence,
+or observed round skill. A known death forces zero when the fit is available. Missing earnings
+training or candidate evidence leaves an explained gap. The model supplies season points only.
+
+Optional `InputBundle.features["rounds"]` uses the normalized Circuit transfer and Round skill
+schema. Refit both models for each row season and take the last player posterior, with drift
+variance through the decision. The decision is the earlier of January 1 and the forecast cutoff
+for historical and legacy rows, and the explicit timestamp for the target row. Round dates are
+calendar days strictly before the decision day. Availability stamps (`available_at`, `published_at`,
+`known_on`) must be at or before the decision when supplied. Offset-bearing dates use the decision
+zone and naive dates use that zone (UTC for legacy dates). With an in-season decision, rounds from
+January 1 onward for known graduates or the `graduates-YYYY` class of that fold are excluded
+before transfer and skill fitting. Their eligible earlier rounds still inform their predictions.
+
+Optional `round_skill` rows carry `player_id`, `season`, `mean`, `sd` and `evidence_cutoff`.
+Use the latest valid version by that row's decision, ahead of a raw-round estimate. The provider
+must use the common stroke scale and attest that its inputs, including fitted adjustments, were
+available by its evidence cutoff and excluded held-out outcomes. Date normalized inputs with
+their verified availability when it differs from the round date. Give a skill contrast weight
+`1 / (1 + (sd / 2)²)` around a center learned from training with those weights. Missing skill
+has neutral contrast and its own observation flag.
+
+The forecast's `diagnostics` and the registered `pooled-evidence.json` show training seasons and
+counts, the shared fit and pathway counts, weights and deviations. Backtests with a scored pooled
+run report season-point MAE and RMSE on paired candidates in `cohort_scores.csv`. The overlapping
+groups use preseason inputs. Limited history means fewer than two ranked seasons. Feeder means
+recent feeder or known graduate evidence. Extreme input means prior share at least 500 bps or
+age below 20 or at least 50. Cohort membership comes from the pooled run's decision evidence.
 
 ## Research runs (`fantasygolf.research`)
 
