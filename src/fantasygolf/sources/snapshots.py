@@ -95,7 +95,7 @@ def freeze_selection(root: Path, decision_at: str, selected) -> Path:
     try:
         _write_exclusive(path, content)
     except FileExistsError:
-        if path.read_text(encoding="utf-8") != content:
+        if not _same_manifest(path, content):
             raise
     return path
 
@@ -107,9 +107,22 @@ def freeze_provisional_selection(root: Path, decision_at: str, selected) -> Path
     if _instant(decision_at, "decision_at") <= datetime.now(UTC):
         return freeze_selection(root, decision_at, selected)
     path, content = _manifest(Path(root), decision_at, selected)
-    if not (path.is_file() and path.read_text(encoding="utf-8") == content):
+    if not _same_manifest(path, content):
         _write_replace(path, content)
     return path
+
+
+def _same_manifest(path: Path, content: str) -> bool:
+    """The same cutoff can be supplied in another offset without rewriting the manifest."""
+    if not path.is_file():
+        return False
+    current = path.read_text(encoding="utf-8")
+    if current == content:
+        return True
+    previous, proposed = json.loads(current), json.loads(content)
+    return _stamp(previous["decision_at"]) == _stamp(proposed["decision_at"]) and _canonical(
+        previous["selected"]
+    ) == _canonical(proposed["selected"])
 
 
 def _manifest(root: Path, decision_at: str, selected) -> tuple[Path, str]:

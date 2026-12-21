@@ -218,9 +218,24 @@ ranking page.
 | `membership` | `/players/priority-rankings` | `priorityRankings` | `tourCode`, `year`, `throughText`, ordered `categories[].players[].playerId` |
 | `purse` | `/schedule/{season}` | `schedule` | `tournaments[].purse`: `"$0"` until announced, which is `absent`, never 0 |
 
-Qualification routes and hard exclusions have no page to parse: they are documented by hand as
-recorded responses (`replay`) naming the rule and its source URL. A routes source configured with
-`"replay": []` reports `missing` until an official publication is recorded.
+Record qualification routes and hard exclusions by hand from edition-specific public publications.
+Use the actual document URL. Capture the published rule with `players` when their IDs are known,
+or with `players: []` when the rule is published and the qualifying players are still unknown.
+Use `membership` only for a route that applies to the entire selected tour ranking. Record an
+exclusion only for players explicitly ineligible for that event. For example, a recorded body is
+`{"routes": [{"rule": "Coastal Amateur champion exemption", "players": ["99101"]}], "exclusions": []}`.
+
+Record public injury absences, withdrawals and returns as `availability` sources with a source
+name, the notice URL and a `replay` list. Add one response per observation with a body such as
+`{"player_id": "99101", "kind": "return", "effective_from": "2027-01-12T15:00:00Z"}`.
+Use the actual retrieval timestamp in `retrieved_at` and the source's publication timestamp in
+`published_at` when known. Set `publication_verified` only with independent corroboration of that
+timestamp. Keep public playing status, player ID and effective time. Omit medical details, contact
+information, page HTML and unrelated metadata from the local inputs.
+
+Use `"replay": []` for an unchecked or unrecorded source. For a checked page that is inaccessible
+or supplies no edition-specific fact, record its actual retrieval timestamp and HTTP status with
+`body: null`. Coverage then shows `not_found` for a 404 and `unavailable` for other such checks.
 
 **Politeness.** One request at a time, at least 2 s apart, each URL fetched once per run (the 36
 purse sources share one schedule page), up to 3 tries with 2 and 4 s backoff on 429 and 5xx, and
@@ -257,13 +272,19 @@ file's `downloaded` as `retrieved_at` (else its mtime); never the event date.
 
 ### Refresh procedure
 
+Copy the tracked draft manifest into `data/evidence/inputs/draft.json` (ignored). Keep the live
+field, purse and ranking entries. Fill in the routes' `replay` lists and add availability sources
+with the public observations above. If the configured route URL differs from the publication,
+add a source with the publication's actual URL and retain the configured source's disposition.
+Keep source names, event or tour identifiers and URLs stable when adding versions of a source.
+
 ```sh
 # Local captures, labelled at each season's draft cutoff (all retrospective: captured in 2026).
 uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/local_captures.json \
     --decision-at 2026-01-17T12:00:00-05:00 --output-root data/evidence   # and 2018 ... 2025
 
-# The draft refresh: the same command now and on the day, only the cutoff changes.
-uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+# Run the draft refresh now and again before the draft with the same cutoff.
+uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/draft.json \
     --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
 ```
 
@@ -273,10 +294,13 @@ each rerun captures newer evidence before it and replaces the selection and the 
 before the draft (on the morning of the day, after a late withdrawal or a newly published purse),
 always with the draft's start as the cutoff (2027-01-17T12:00:00-05:00 unless the draft time
 changes): the last run before the cutoff is the decision record. Once the cutoff has passed the
-selection is final. Rerunning it is safe (new captures are retrospective) unless a verified
-backdated publication would change it; then the run exits 1, keeps the frozen file and its
-reports, and a later cutoff is needed. To rehearse it without touching the real store, point
-`--output-root` at a scratch folder.
+selection and existing reports are final. A run with a verified backdated publication that
+changes the selection exits 1. Use a later cutoff to inspect the revised evidence.
+
+For offline replay, save a copy of the populated manifest beside it, keep all source identities,
+and add `"replay": []` to each live entry. Existing replay lists can stay as they are. Run the
+same command with that copy and the same store. The empty lists reuse the captured records by
+key and URL. For a rehearsal, use a scratch copy of the store instead of the decision store.
 
 ### First run (2026-12-11)
 
@@ -288,6 +312,13 @@ access report at that cutoff holds 42,972 rows from the archived 2018 to 2026 fi
 sources are `retrospective`. Not acquired: any event's qualification criteria or exclusions,
 and any field version from before an event (no pre-decision archive such as the Wayback Machine
 was searched).
+
+### Draft refresh (2026-12-21)
+
+The initial pass against the 109 configured entries (08:56–08:57 UTC) found 31 published purses
+and 5 still unknown. All 36 fields and the 2027 priority ranking were `absent`. All 36 route
+entries started `missing`, pending review of their public sources. The ignored local manifest and
+coverage report hold the subsequent qualification and availability checks.
 
 ## Fixtures
 
@@ -393,7 +424,29 @@ id, the public page that ties them together, and when that page was retrieved or
 published. Good evidence names both identities, such as a tour profile linking the PGA Tour
 profile or an OWGR player page. A link is never inferred from a name.
 
-### Real sources
+### Public acquisition and repair
+
+Use permitted public pages and preserve the access dispositions below. For a JGTO edition,
+record the official leaderboard with circuit-local player IDs, round numbers and strokes. Use
+dated official round recaps to establish the played date only when the recap identifies the
+player and the same event, round and individual score. Keep an unknown date explicit as `null`.
+Suspended rounds need evidence for the individual round, independent of the published schedule,
+the event start date or the dates established for other players.
+
+An archived public English Wikipedia player page can supply an identity link when its external
+links explicitly contain both the matching JGTO and PGA Tour profile IDs. Save the supporting
+page and record its URL and retrieval time in the link file. Keep an ambiguous or unsupported
+link unresolved. Save the leaderboard, recaps, pages and their raw hashes alongside the normalized
+recording, links and manifest under ignored `data/raw/international/`.
+
+The date evidence answers when a round was played. Availability answers when the exact result,
+date and link could have been known. Date a repaired recording by the latest retrieval needed to
+support its contents. A recap's newsroom timestamp alone does not verify earlier availability of
+the combined evidence. Use `publication_verified` only when the archived evidence verifies that
+the exact contents were publicly available by `published_at`. Otherwise the repair and links
+enter from retrieval and remain retrospective for earlier decisions.
+
+### Source dispositions as of 2026-12-11
 
 Checked 2026-12-11 in two passes of read-only GET requests under a generic User-Agent
 (`fantasygolf-research/0.1`). The first requested each site's `robots.txt` and nothing else (ten
@@ -401,18 +454,18 @@ requests). The second made seven, about five seconds apart: two to the Wikipedia
 pga.org.au `robots.txt`, and four pages on jgto.org. "Not attempted" below means no results page
 was ever requested, so whether that source can be read is unknown.
 
-One event is recorded: the ISPS HANDA Championship 2024 (25-28 April 2024, co-sanctioned by the
-JGTO and the DP World Tour), from jgto.org's server-rendered leaderboards. The recording,
+That pass recorded the ISPS HANDA Championship 2024 (25-28 April 2024, co-sanctioned by the
+JGTO and the DP World Tour) from jgto.org's server-rendered leaderboards. The recording,
 `data/raw/international/jgto_2024_isps_handa_championship.json`, holds 155 players and 442 scored
 rounds with JGTO player ids, plus the saved pages and their hashes under
 `data/raw/international/responses/`. Both are ignored, so a clean checkout reports the entry as
-having no recorded response until it is re-recorded. What it leaves out is explicit in the
-coverage report: no per-player round dates are published (round 2 was suspended for darkness and
+having no recorded response. The coverage report showed the gaps in the original recording.
+The leaderboard supplied no per-player round dates (round 2 was suspended for darkness and
 finished the next morning), so every date is empty; two withdrawals and one disqualification carry
 no score; the DP World Tour's id for the event is unknown, so `co_sanctioned_with` is empty. It has
-no verified publication date, so a decision sees it only from its retrieval on 2026-12-11. No
-identity-links file exists: no page that names both a JGTO id and a PGA Tour id has been recorded,
-so every round stays unresolved and the report flags JGTO as weakly connected (0 shared players).
+no verified publication date, so a decision sees it only from its retrieval on 2026-12-11. That
+pass captured no identity links, so every round was unresolved and the report flagged JGTO as
+weakly connected (0 shared players).
 
 | circuit | source | status | what was requested on 2026-12-11, and what was seen |
 |---|---|---|---|
@@ -431,13 +484,24 @@ so every round stays unresolved and the report flags JGTO as weakly connected (0
 
 ```sh
 uv run fantasygolf collect-international [--manifest data/manual/international_sources.json] \
-    [--snapshots data/raw/snapshots] [--out reports/international]
+    [--snapshots data/raw/snapshots] [--out reports/international] \
+    [--decision-at 2026-12-21T23:00:00+09:00]
 ```
 
 Snapshots default to `<FANTASYGOLF_CACHE>/snapshots` and the report to
 `<FANTASYGOLF_REPORTS>/international/international_coverage.json`. Collecting again is safe:
-the same recordings capture the same snapshots. The command is manual, like the pgatour.com
-scrape; tests and CI never run it against real sources.
+the same recordings capture the same snapshots. `--decision-at` also writes
+`international_usable_rounds.json` in the output directory with cutoff-specific circuit counts,
+weak-overlap warnings and model-ready rows with provenance. The command reads local recordings.
+Tests and CI use fictional fixtures.
+
+For a before-and-after comparison, run the original and expanded private manifests at the same
+cutoff with separate snapshot and report directories. Each report selects evidence from its
+snapshot directory and the manifest's links file. Compare per-circuit coverage, distinct linked
+players and unique `(player_id, event_id, round)` keys in the usable tables. Record removed or
+changed rounds separately. Use separate output directories when repeating at an earlier cutoff
+to measure what was knowable then.
+See [Added-input audit](design.md#added-input-audit) for the reference-round comparison.
 
 ## Cohort sources
 

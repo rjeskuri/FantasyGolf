@@ -1,0 +1,14 @@
+{
+  "event": {
+    "id": "SO-24",
+    "name": "Spring Open",
+    "start_date": "2024-03-28",
+    "co_sanctioned_with": []
+  },
+  "rounds": [
+    {"player": {"id": "jg-1", "name": "Arlo Fennimore"}, "round": 1, "date": "2024-03-28", "score": 70},
+    {"player": {"id": "jg-1", "name": "Arlo Fennimore"}, "round": 2, "date": null, "score": 68},
+    {"player": {"id": "jg-2", "name": "Sam Lee"}, "round": 1, "date": "2024-03-28", "score": 71},
+    {"player": {"id": "jg-3", "name": "Taro Akiyama"}, "round": 2, "date": "2024-03-30", "score": 69}
+  ]
+}

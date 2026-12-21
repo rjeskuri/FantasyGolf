@@ -30,6 +30,9 @@ def _configure_collect_international(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--out", type=Path, help="report directory (default: reports/international)"
     )
+    parser.add_argument(
+        "--decision-at", help="write usable rounds at this ISO 8601 cutoff with offset"
+    )
 
 
 def _collect_international(args: argparse.Namespace) -> int:
@@ -38,6 +41,7 @@ def _collect_international(args: argparse.Namespace) -> int:
         args.manifest,
         args.snapshots or paths.cache / "snapshots",
         args.out or paths.reports / "international",
+        decision_at=args.decision_at,
     )
     print(
         f"acquired {len(report.acquired_sources)} sources, "
