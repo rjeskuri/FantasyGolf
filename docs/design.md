@@ -891,6 +891,11 @@ what was observed apart from what the incumbent imputed. The module imports noth
   or unsupported evidence, including unfinished and undated editions. A documented cancellation
   in a supported calendar drops out of the default scope, as do wraparound starts from another
   calendar year and events at or after the playoff boundary.
+- The loader retains the first schedule row, with analytics schedules ahead of public schedules.
+  It reports conflicts before deduplication. A name difference is a calendar conflict when it
+  changes whether an otherwise unpointed 2027 edition qualifies as an `Additional Event`.
+  `event_coverage` applies the same check to direct schedule rows and keeps the disputed edition
+  ineligible even when its board reconciles. The frozen calculation uses the retained row.
 - `event_ids` defines the scope directly, including fall or playoff editions if requested.
   Unknown and canceled editions get their own ineligible rows. The edition must still appear in
   the requested season's supported calendar with valid dates and completed status.
@@ -1096,8 +1101,12 @@ their weight from the counted-event rules of Baseline features; scope events fro
 - In `complete-coverage`, event-base-v1 and the capped event benchmark use eligible past
   editions with `field_complete` and an end date by the cutoff. These editions can supply
   participation and conditional payout observations even if other boards in their season are
-  missing. A player absent from a complete field is a known non-starter for that edition.
-  Frozen fits use the reference's counted events with ids for every non-`DNS` entrant.
+  missing. For season `Y`, a verified start in such an edition or a strokes-gained season in
+  `Y-3..Y-1` qualifies a player for the event training cohort. Graduates of `Y` known by the
+  preseason cutoff also qualify. The fit treats an absent cohort member as a non-starter at a
+  complete edition. Payout-complete editions with incomplete fields can still supply earnings
+  evidence to the preseason feature panel. Frozen fits use the reference's preseason cohort
+  and counted events with ids for every non-`DNS` entrant.
 - Each `complete-coverage` regression or classifier fits its own median fills and missingness
   indicators on its training rows before scaling. Each season validation fold fits preprocessing
   afresh, and the event payout fit uses only training starters. An entirely missing training

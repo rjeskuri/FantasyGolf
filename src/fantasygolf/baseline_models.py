@@ -415,6 +415,18 @@ def _event_model(
         held = history.loc[history["year"].eq(year)]
         if held.empty:
             continue
+        if cutoff is not None:
+            past = history.loc[history["year"].between(year - HISTORY, year - 1), "event_id"]
+            starters = entries.loc[entries["event_id"].isin(past), "player_id"]
+            # The earnings cohort can include players known only from incomplete fields.
+            # Skill seasons contribute evidence_rounds even when their round counts are absent.
+            members = members.loc[
+                members["player_id"].isin(starters)
+                | members["evidence_rounds"].notna()
+                | members["known_graduate"].eq(1)
+            ]
+            if members.empty:
+                continue
         rows = _event_rows(members, held, history, entries, year)
         merged = rows.merge(
             entries[["event_id", "player_id", "money"]],

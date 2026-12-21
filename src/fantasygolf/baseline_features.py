@@ -17,7 +17,12 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-from fantasygolf.research_inputs import InputBundle
+from fantasygolf.research_inputs import (
+    UNPOINTED,
+    InputBundle,
+    _additional_event_exemption,
+    _schedule_conflicts,
+)
 
 INCUMBENT = "incumbent-v1"
 STRICT = "strict-as-of"
@@ -32,7 +37,6 @@ DESIGNATED_2023 = {"003", "007", "009", "012", "016", "023", "034", "470", "480"
 # The TOUR assigned separate edition ids to the second staging in its 2020-21 season.
 HISTORICAL_SERIES = {"R2021535": "026", "R2021536": "014", "R2021534": "522"}
 PLAYOFF = "027"  # the season's first event of this series ends its counted events
-UNPOINTED = {"027", "028", "060"}  # kept although no FedEx points are published
 MAJOR_WEIGHT, SIGNATURE_WEIGHT = 0.75, 0.6
 RECONCILED = (0.97, 1.03)  # paid total over purse
 UNAUDITED_SEASON = 2026  # the reference counted this season's boards without the purse check
@@ -185,14 +189,8 @@ def _event_rules(schedules: pd.DataFrame) -> pd.DataFrame:
     s = schedules.assign(
         series=[HISTORICAL_SERIES.get(e, str(e)[-3:]) for e in schedules["event_id"]],
         fedex=schedules["fedex_points"].fillna("").astype(str),
-        additional=schedules["name"]
-        .fillna("")
-        .astype(str)
-        .str.contains("Additional Event", regex=False),
     )
-    pointed = (
-        s["fedex"].ne("") | s["series"].isin(UNPOINTED) | (s["year"].eq(2027) & s["additional"])
-    )
+    pointed = s["fedex"].ne("") | s["series"].isin(UNPOINTED) | _additional_event_exemption(s)
     signature = (
         s["series"].eq(THE_PLAYERS)
         | (s["year"].eq(2023) & s["series"].isin(DESIGNATED_2023))
@@ -244,8 +242,7 @@ def event_coverage(bundle: InputBundle, *, season: int, event_ids=None) -> pd.Da
     """One audit row per expected regular edition, or per explicitly requested edition."""
     schedules = bundle.features["schedules"]
     s = _event_rules(schedules.loc[schedules["year"].eq(season)])
-    conflicts = schedules.drop(columns=["name", "source", "purse_source"]).drop_duplicates()
-    conflicts = set(conflicts.loc[conflicts["event_id"].duplicated(False), "event_id"])
+    conflicts = set(_schedule_conflicts(schedules))
     conflicts.update(bundle.coverage.loc[bundle.coverage["kind"].eq("schedule conflict"), "source"])
     supported = s["source"].isin(
         [f"raw/analytics-schedules/{season}.json", f"raw/pgatour-public/{season}/schedule.json"]
