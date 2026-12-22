@@ -130,6 +130,8 @@ def _load_set(item, inputs, variants, *, cutoff_dates=None):
                 frame = frame.assign(event_id=None)
             elif not frame["event_id"].isin(events).all():
                 raise ValueError("event forecasts must belong to the registered scope")
+            elif "p_entry" not in frame and "p_start" in frame:
+                frame = frame.rename(columns={"p_start": "p_entry"})
             tables.append(
                 frame.assign(
                     method=method,
@@ -169,6 +171,14 @@ def _evaluate(item, loaded, outcomes, cohorts, protocol, variants):
         # Unavailable variants need metric rows without declaring any season candidates.
         unsupported = pd.DataFrame({"method": missing}).assign(**labels, comparison_key=key)
         forecasts = pd.concat([forecasts, unsupported], ignore_index=True)
+    form_players = groups["player_id"].dropna()
+    metric_rows = forecasts["event_id"].notna() | forecasts["player_id"].isin(form_players)
+    metric_forecasts = forecasts.loc[metric_rows]
+    # Keep method declarations when filtering removes every usable row for a method.
+    declarations = forecasts.loc[
+        ~forecasts["method"].isin(metric_forecasts["method"]), ["method"]
+    ].drop_duplicates()
+    metric_forecasts = pd.concat([metric_forecasts, declarations], ignore_index=True)
     for cohort, members in cohorts.items():
         players = (
             None if members is None else set(members.loc[members["season"].eq(season), "player_id"])
@@ -184,7 +194,7 @@ def _evaluate(item, loaded, outcomes, cohorts, protocol, variants):
             result.decisions.assign(**tags, cohort=cohort, form_groups=form["group"].nunique()),
         )
         metrics = evaluate_comparison_metrics(
-            forecasts,
+            metric_forecasts,
             outcomes,
             interval_level=protocol.get("interval_level"),
             timing=labels["timing"],
