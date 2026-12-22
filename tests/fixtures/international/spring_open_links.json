@@ -1,0 +1,25 @@
+{
+  "links": [
+    {
+      "circuit": "JGTO",
+      "source_player_id": "jg-1",
+      "player_id": "pga:52001",
+      "evidence_url": "https://rankings.example.test/players/arlo-fennimore",
+      "retrieved_at": "2025-02-01T00:00:00Z"
+    },
+    {
+      "circuit": "JGTO",
+      "source_player_id": "jg-2",
+      "player_id": "pga:50001",
+      "evidence_url": "https://rankings.example.test/players/sam-lee-50001",
+      "retrieved_at": "2025-06-01T00:00:00Z"
+    },
+    {
+      "circuit": "JGTO",
+      "source_player_id": "jg-3",
+      "player_id": "pga:53001",
+      "evidence_url": "https://rankings.example.test/players/taro-akiyama",
+      "retrieved_at": "2025-02-01T00:00:00Z"
+    }
+  ]
+}

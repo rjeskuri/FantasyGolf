@@ -668,3 +668,73 @@ def test_payout_errors_use_the_common_candidate_set():
         row = score(report, method, "points", metric)
         assert (row["status"], int(row["n"])) == ("scored", 5), (method, metric, int(row["n"]))
         assert float(row["value"]) == pytest.approx(value), (method, metric, row["value"])
+
+
+def test_rookie_diagnostics_keep_training_defined_groups():
+    season = 2024
+    pooled, boosted, blend = "pooled-share-v1", "boosted-share-v1", "blend-share-v1"
+    groups = pd.DataFrame(group_rows(season, {1: ["p:a", "p:b", "p:c"], 2: ["p:d"]}))
+    outcomes = pd.DataFrame(realized(season, {"p:a": 10, "p:b": 30, "p:c": 80, "p:d": 90}))
+    forecasts = pd.DataFrame(
+        season_rows(pooled, season, {"p:a": 8, "p:b": 34, "p:c": 500, "p:d": 900})
+        + season_rows(boosted, season, {"p:a": 16, "p:b": 26, "p:c": math.nan, "p:d": 90})
+        + season_rows(blend, season, {"p:a": 12, "p:b": 30, "p:c": math.nan, "p:d": 495})
+    )
+    # Preseason membership overlaps. The biggest realized earner is outside all three cohorts.
+    membership = {
+        "limited history": ["p:a", "p:b", "p:c"],
+        "extreme input": ["p:a", "p:c"],
+        "feeder": ["p:c"],
+    }
+    block = {"season": season, "timing": "preseason"}
+    cohorts = pd.DataFrame(
+        [
+            dict(block, evidence="real", cohort=cohort, player_id=player)
+            for cohort, players in membership.items()
+            for player in players
+        ]
+        + [dict(block, evidence="proxy", cohort="feeder", player_id="p:a")]
+    )
+
+    report = evaluate(forecasts, outcomes, groups, protocol=PROTOCOL, cohorts=cohorts)
+
+    excluded = one(report.common_set, season=season, player_id="p:c")
+    assert not bool(excluded["included"])
+    assert all(method in excluded["reason"] for method in (boosted, blend))
+    cohort_scores = report.cohort_scores
+    assert cohort_scores is not None
+    cohort_scores = cohort_scores.loc[cohort_scores["evidence"].eq("real")]
+    # The limited-history errors are (-2, +4), (+6, -4) and (+2, 0) after matching.
+    for method, (mae, mse, tail_error) in {
+        pooled: (3, 10, 2),
+        boosted: (5, 26, 6),
+        blend: (1, 2, 2),
+    }.items():
+        for cohort, metric, n, expected in (
+            ("limited history", "mae", 2, mae),
+            ("limited history", "rmse", 2, math.sqrt(mse)),
+            ("extreme input", "mae", 1, tail_error),
+        ):
+            row = one(cohort_scores, method=method, cohort=cohort, metric=metric)
+            assert (row["status"], int(row["n"])) == ("scored", n)
+            assert float(row["value"]) == pytest.approx(expected)
+        calibration = score(report, method, "points", "coverage")
+        assert (calibration["status"], int(calibration["n"])) == ("unsupported", 0)
+        assert pd.isna(calibration["value"])
+    assert report.reliability.empty
+
+    # On the common extreme-input cohort only p:a survives. Boosted overshoots and pooled
+    # undershoots. The much larger errors of the excluded p:c and nonmember p:d cannot count.
+    tail = cohort_scores.loc[
+        cohort_scores["cohort"].eq("extreme input")
+        & cohort_scores["metric"].str.contains("overpredict", case=False)
+    ]
+    assert set(tail["method"]) == {pooled, boosted, blend}, "missing tail overprediction by method"
+    assert tail["n"].eq(1).all()
+    assert tail.loc[tail["method"].eq(pooled), "value"].le(0).all()
+    assert tail.loc[tail["method"].isin([boosted, blend]), "value"].gt(0).all()
+
+    feeder = cohort_scores.loc[cohort_scores["cohort"].eq("feeder")]
+    assert set(feeder["method"]) == {pooled, boosted, blend}
+    assert feeder["status"].eq("unsupported").all()
+    assert feeder["n"].eq(0).all() and feeder["value"].isna().all()

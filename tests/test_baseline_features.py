@@ -60,6 +60,7 @@ from __future__ import annotations  # noqa: I001
 
 import math
 import re
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -456,6 +457,9 @@ def check(values: pd.Series, expected: dict, where: str) -> None:
         got = values[column]
         if want is None:
             assert missing(got), f"{where} {column}: {got!r} should be unknown"
+        elif pd.api.types.is_bool(want):
+            assert pd.api.types.is_bool(got), f"{where} {column}: expected a boolean, got {got!r}"
+            assert bool(got) is bool(want), f"{where} {column}: {got!r} != {want!r}"
         elif isinstance(want, str):
             assert got == want, f"{where} {column}: {got!r} != {want!r}"
         else:
@@ -836,6 +840,223 @@ def test_keep_nonreturner_without_zero_filling_missing_coverage():
         check(row(blind, "labels", 2023, "cal"), unknown, f"{mode}: cal 2023, no coverage")
         check(row(blind, "labels", 2023, "ben"), unknown, f"{mode}: ben 2023, no coverage")
         check(row(blind, "labels", 2022, "cal"), {"share_bps": 150}, f"{mode}: cal 2022")
+
+
+# --- complete coverage --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def complete_2023():
+    data = fixture()
+    gaps = {"R2023003", "R2023004"}
+    schedules = data.features["schedules"]
+    return replace(
+        data,
+        features={**data.features, "schedules": schedules.loc[~schedules["event_id"].isin(gaps)]},
+        labels={
+            key: table.loc[~table["event_id"].isin(gaps)] for key, table in data.labels.items()
+        },
+    )
+
+
+def test_event_coverage_reconciles_expected_calendar():
+    from fantasygolf.baseline_features import event_coverage
+
+    data = fixture(later=True)
+    schedules = data.features["schedules"].replace({"event_id": {"R2021014": "R2021536"}})
+    payouts = data.labels["payouts"].replace({"event_id": {"R2021014": "R2021536"}})
+    fields = data.labels["fields"].replace({"event_id": {"R2021014": "R2021536"}})
+    reviewed = payouts["event_id"].eq("R2023011")
+    payouts.loc[reviewed, "source"] = "reviewed board"
+    # The Desert Open has no board. The wraparound edition started in 2022.
+    wraparound = season(2023, [("046", "Synthetic Wraparound", "02-12", 1200, "500 pts")])[0]
+    wraparound.update(start_date=pd.Timestamp("2022-10-13"), end_date=pd.Timestamp("2022-10-16"))
+    schedules = pd.concat([schedules, pd.DataFrame([wraparound])], ignore_index=True)
+    schedules.loc[schedules["event_id"].eq("R2024001"), "fedex_points"] = "700 pts"
+    data = replace(
+        data,
+        features={**data.features, "schedules": schedules},
+        labels={
+            "payouts": payouts.loc[payouts["event_id"].ne("R2023004")],
+            "fields": fields,
+        },
+    )
+
+    report = event_coverage(data, season=2023).set_index("event_id", verify_integrity=True)
+    expected = {
+        "R2023001": (1.0, 1000, "archive", True),
+        "R2023003": (0.6, 1000, "archive", False),  # designated, only $30 on a $1,000 purse
+        "R2023004": (1.0, 1000, None, False),
+        "R2023011": (0.6, 2500, "reviewed board", True),
+        "R2023014": (0.75, 2000, "archive", True),
+    }
+    assert set(report.index) == set(expected)
+    for event, (weight, purse, source, complete) in expected.items():
+        values = {"year": 2023, "weight": weight, "purse": purse, "payout_complete": complete}
+        if source is not None:
+            values.update(source=source, reconciled=complete)
+        if complete:
+            values.update(field_complete=True, eligible=True)
+        check(report.loc[event], values, event)
+    no_board = report.loc["R2023004"]
+    check(no_board, {"field_complete": False}, "no board")
+    assert missing(no_board["source"]) or no_board["source"] not in (
+        "archive",
+        "reviewed board",
+        "results",
+    )
+    reasons = report.loc[["R2023003", "R2023004"], "reason"]
+    assert all(isinstance(value, str) and value.strip() for value in reasons)
+    assert reasons.nunique() == 2, "a missing board and a short purse need distinct reasons"
+
+    historical = event_coverage(data, season=2021).set_index("event_id", verify_integrity=True)
+    check(historical.loc["R2021536"], {"weight": 0.75, "payout_complete": True}, "alias")
+    future = event_coverage(data, season=2024).set_index("event_id", verify_integrity=True)
+    check(future.loc["R2024001"], {"weight": 0.6, "payout_complete": True}, "700 pts")
+
+    # The caller can request a post-playoff edition and an edition absent from the schedule.
+    scope = ["R2023045", "R2023099"]
+    explicit = event_coverage(data, season=2023, event_ids=scope).set_index(
+        "event_id", verify_integrity=True
+    )
+    assert set(explicit.index) == set(scope)
+    check(explicit.loc["R2023045"], {"payout_complete": True, "eligible": True}, "explicit fall")
+    check(
+        explicit.loc["R2023099"], {"payout_complete": False, "eligible": False}, "unknown edition"
+    )
+    assert isinstance(explicit.at["R2023099", "reason"], str) and explicit.at["R2023099", "reason"]
+
+
+def test_incomplete_season_has_no_exact_labels_or_observed_zero_lags(complete_2023):
+    # The Masters is still on the schedule, but its board and field are unavailable.
+    partial = replace(
+        complete_2023,
+        labels={
+            key: table.loc[table["event_id"].ne("R2023014")]
+            for key, table in complete_2023.labels.items()
+        },
+    )
+    unknown = build(partial, mode="complete-coverage")
+    complete = build(complete_2023, mode="complete-coverage")
+    lag1 = [f"lag1_{name}" for name in LAGGED]
+    dependent = [*lag1, "rolling_share_bps", "recent_share"]
+    for player in ("ava", "cal"):
+        check(row(unknown, "labels", 2023, player), dict.fromkeys(LABELS), player)
+        check(row(unknown, "features", 2024, player), dict.fromkeys(dependent), player)
+        marks = row(unknown, "evidence", 2024, player)
+        assert not marks[dependent].any(), player
+        assert marks["lag2_share_bps"], player
+        assert row(complete, "evidence", 2024, player)[dependent].all(), player
+
+    # Ava earned $28 at the Open. Cal kept his cohort row but started no event in 2023.
+    check(row(complete, "labels", 2023, "ava"), {"share_bps": 70, "points": 28, "starts": 1}, "ava")
+    check(
+        row(complete, "features", 2024, "ava"), {"lag1_share_bps": 70, "lag2_share_bps": 35}, "ava"
+    )
+    zero = dict.fromkeys(LABELS, 0)
+    check(row(complete, "labels", 2023, "cal"), {**zero, "conditional_bps": None}, "cal")
+    check(row(complete, "features", 2024, "cal"), dict.fromkeys(lag1, 0), "cal")
+    check(row(unknown, "labels", 2023, "ben"), {"share_bps": None, "target_sg": 0.5}, "ben")
+
+
+@pytest.mark.parametrize("payment", [0, 5], ids=["unpaid-entrant", "paid-missed-cut"])
+def test_paid_and_unpaid_identity_gaps_have_distinct_coverage(complete_2023, payment):
+    from fantasygolf.baseline_features import event_coverage
+
+    payouts = complete_2023.labels["payouts"].copy()
+    opened = payouts["event_id"].eq("R2023001")
+    eli = opened & payouts["player_id"].eq("eli")
+    payouts.loc[eli, ["player_id", "money", "resolution"]] = [None, payment, None]
+    # Return any unpaid balance to the winner so both identity cases reconcile to the purse.
+    payouts.loc[opened & payouts["player_id"].eq("zed"), "money"] += 5 - payment
+    fields = complete_2023.labels["fields"]
+    data = replace(
+        complete_2023,
+        labels={"payouts": payouts, "fields": fields.loc[fields["event_id"].ne("R2023001")]},
+    )
+
+    report = event_coverage(data, season=2023).set_index("event_id", verify_integrity=True)
+    check(
+        report.loc["R2023001"],
+        {"reconciled": True, "payout_complete": payment == 0, "field_complete": False},
+        "open",
+    )
+    assert isinstance(report.at["R2023001", "reason"], str) and report.at["R2023001", "reason"]
+    check(report.loc["R2023014"], {"payout_complete": True, "field_complete": True}, "major")
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "no-playoff",
+        "undated",
+        "unfinished",
+        "canceled",
+        "null",
+        "negative",
+        "duplicate",
+        "conflicting",
+        "unsupported-board",
+    ],
+)
+def test_unknown_calendar_and_invalid_money_remain_incomplete(complete_2023, gap):
+    schedules = complete_2023.features["schedules"].copy()
+    payouts = complete_2023.labels["payouts"].copy()
+    event = "R2023014"
+    edition = schedules["event_id"].eq(event)
+    board = payouts["event_id"].eq(event)
+    dns = board & payouts["player_id"].eq("fay")
+    winner = board & payouts["player_id"].eq("zed")
+
+    if gap == "no-playoff":
+        schedules = schedules.loc[schedules["event_id"].ne("R2023027")]
+    elif gap == "undated":
+        schedules.loc[edition, ["start_date", "end_date"]] = pd.NaT
+    elif gap in {"unfinished", "canceled"}:
+        schedules.loc[edition, "status"] = "IN_PROGRESS" if gap == "unfinished" else "CANCELED"
+        payouts = payouts.loc[~board]
+    elif gap == "null":
+        payouts.loc[dns, ["pos", "money"]] = ["CUT", float("nan")]
+    elif gap == "negative":
+        payouts.loc[dns, ["pos", "money"]] = ["CUT", -1]
+        payouts.loc[winner, "money"] += 1
+    elif gap == "duplicate":
+        payouts.loc[dns, "pos"] = "CUT"
+        payouts = pd.concat([payouts, payouts.loc[dns]], ignore_index=True)
+    elif gap == "conflicting":
+        second = payouts.loc[winner].assign(money=700.0)
+        payouts.loc[winner, "money"] -= 700
+        payouts = pd.concat([payouts, second], ignore_index=True)
+    elif gap == "unsupported-board":
+        payouts.loc[board, "source"] = "unreviewed"
+
+    data = replace(
+        complete_2023,
+        features={**complete_2023.features, "schedules": schedules},
+        labels={
+            "payouts": payouts,
+            "fields": payouts.loc[payouts["pos"].ne("DNS"), COLUMNS["fields"]],
+        },
+    )
+    result = build(data, mode="complete-coverage")
+    # The known Open pays $28 to Ava. A documented cancellation removes only the major's
+    # weighted purse ($1,500) from the $4,000 budget. Every other gap leaves the total unknown.
+    if gap == "canceled":
+        check(row(result, "labels", 2023, "ava"), {"share_bps": 112, "points": 28}, gap)
+        assert row(result, "evidence", 2024, "ava")["lag1_share_bps"]
+    else:
+        check(row(result, "labels", 2023, "ava"), {"share_bps": None, "points": None}, gap)
+        assert not row(result, "evidence", 2024, "ava")["lag1_share_bps"]
+
+    if gap not in {"no-playoff", "undated"}:
+        from fantasygolf.baseline_features import event_coverage
+
+        scope = [event] if gap == "canceled" else None
+        report = event_coverage(data, season=2023, event_ids=scope).set_index(
+            "event_id", verify_integrity=True
+        )
+        check(report.loc[event], {"payout_complete": False}, gap)
+        assert isinstance(report.at[event, "reason"], str) and report.at[event, "reason"]
 
 
 # --- strict as of and evidence ------------------------------------------------------------------

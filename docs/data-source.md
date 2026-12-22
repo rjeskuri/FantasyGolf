@@ -424,7 +424,29 @@ id, the public page that ties them together, and when that page was retrieved or
 published. Good evidence names both identities, such as a tour profile linking the PGA Tour
 profile or an OWGR player page. A link is never inferred from a name.
 
-### Real sources
+### Public acquisition and repair
+
+Use permitted public pages and preserve the access dispositions below. For a JGTO edition,
+record the official leaderboard with circuit-local player IDs, round numbers and strokes. Use
+dated official round recaps to establish the played date only when the recap identifies the
+player and the same event, round and individual score. Keep an unknown date explicit as `null`.
+Suspended rounds need evidence for the individual round, independent of the published schedule,
+the event start date or the dates established for other players.
+
+An archived public English Wikipedia player page can supply an identity link when its external
+links explicitly contain both the matching JGTO and PGA Tour profile IDs. Save the supporting
+page and record its URL and retrieval time in the link file. Keep an ambiguous or unsupported
+link unresolved. Save the leaderboard, recaps, pages and their raw hashes alongside the normalized
+recording, links and manifest under ignored `data/raw/international/`.
+
+The date evidence answers when a round was played. Availability answers when the exact result,
+date and link could have been known. Date a repaired recording by the latest retrieval needed to
+support its contents. A recap's newsroom timestamp alone does not verify earlier availability of
+the combined evidence. Use `publication_verified` only when the archived evidence verifies that
+the exact contents were publicly available by `published_at`. Otherwise the repair and links
+enter from retrieval and remain retrospective for earlier decisions.
+
+### Source dispositions as of 2026-12-11
 
 Checked 2026-12-11 in two passes of read-only GET requests under a generic User-Agent
 (`fantasygolf-research/0.1`). The first requested each site's `robots.txt` and nothing else (ten
@@ -432,18 +454,18 @@ requests). The second made seven, about five seconds apart: two to the Wikipedia
 pga.org.au `robots.txt`, and four pages on jgto.org. "Not attempted" below means no results page
 was ever requested, so whether that source can be read is unknown.
 
-One event is recorded: the ISPS HANDA Championship 2024 (25-28 April 2024, co-sanctioned by the
-JGTO and the DP World Tour), from jgto.org's server-rendered leaderboards. The recording,
+That pass recorded the ISPS HANDA Championship 2024 (25-28 April 2024, co-sanctioned by the
+JGTO and the DP World Tour) from jgto.org's server-rendered leaderboards. The recording,
 `data/raw/international/jgto_2024_isps_handa_championship.json`, holds 155 players and 442 scored
 rounds with JGTO player ids, plus the saved pages and their hashes under
 `data/raw/international/responses/`. Both are ignored, so a clean checkout reports the entry as
-having no recorded response until it is re-recorded. What it leaves out is explicit in the
-coverage report: no per-player round dates are published (round 2 was suspended for darkness and
+having no recorded response. The coverage report showed the gaps in the original recording.
+The leaderboard supplied no per-player round dates (round 2 was suspended for darkness and
 finished the next morning), so every date is empty; two withdrawals and one disqualification carry
 no score; the DP World Tour's id for the event is unknown, so `co_sanctioned_with` is empty. It has
-no verified publication date, so a decision sees it only from its retrieval on 2026-12-11. No
-identity-links file exists: no page that names both a JGTO id and a PGA Tour id has been recorded,
-so every round stays unresolved and the report flags JGTO as weakly connected (0 shared players).
+no verified publication date, so a decision sees it only from its retrieval on 2026-12-11. That
+pass captured no identity links, so every round was unresolved and the report flagged JGTO as
+weakly connected (0 shared players).
 
 | circuit | source | status | what was requested on 2026-12-11, and what was seen |
 |---|---|---|---|
@@ -462,13 +484,24 @@ so every round stays unresolved and the report flags JGTO as weakly connected (0
 
 ```sh
 uv run fantasygolf collect-international [--manifest data/manual/international_sources.json] \
-    [--snapshots data/raw/snapshots] [--out reports/international]
+    [--snapshots data/raw/snapshots] [--out reports/international] \
+    [--decision-at 2026-12-21T23:00:00+09:00]
 ```
 
 Snapshots default to `<FANTASYGOLF_CACHE>/snapshots` and the report to
 `<FANTASYGOLF_REPORTS>/international/international_coverage.json`. Collecting again is safe:
-the same recordings capture the same snapshots. The command is manual, like the pgatour.com
-scrape; tests and CI never run it against real sources.
+the same recordings capture the same snapshots. `--decision-at` also writes
+`international_usable_rounds.json` in the output directory with cutoff-specific circuit counts,
+weak-overlap warnings and model-ready rows with provenance. The command reads local recordings.
+Tests and CI use fictional fixtures.
+
+For a before-and-after comparison, run the original and expanded private manifests at the same
+cutoff with separate snapshot and report directories. Each report selects evidence from its
+snapshot directory and the manifest's links file. Compare per-circuit coverage, distinct linked
+players and unique `(player_id, event_id, round)` keys in the usable tables. Record removed or
+changed rounds separately. Use separate output directories when repeating at an earlier cutoff
+to measure what was knowable then.
+See [Added-input audit](design.md#added-input-audit) for the reference-round comparison.
 
 ## Cohort sources
 

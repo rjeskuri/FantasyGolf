@@ -26,6 +26,12 @@ from fantasygolf.entry_form import name_key, read_groups
 from fantasygolf.event_scoring import audit_payouts
 
 DATABASE = "fantasygolf.duckdb"
+ARCHIVED = "archived-v1"
+ARCHIVE_SOURCES = "archived-sources.json"
+FEEDER_BOARD = re.compile(r"raw/developmental/[HR][0-9]{7}\.json")
+CARDS = "manual/historical_tour_cards.csv"
+CLASSES = "manual/college_classes.csv"
+CLASS_LINKS = "manual/college_class_matches.csv"
 TABLES = (
     "main.players",
     "main.player_xref",
@@ -52,6 +58,7 @@ NON_FINISHES = {"CUT", "MC", "MISSED CUT", "MDF", "W/D", "WD", "DQ"}
 SG = {"02567": "ott", "02568": "approach", "02569": "around_green", "02564": "putting"}
 SG_TOTAL = "02675"
 QSCHOOL = re.compile(r"q-school|qualifying (school|tournament)", re.I)
+UNPOINTED = {"027", "028", "060"}  # kept although no FedEx points are published
 # With no decision date, only an open-ended override reaches the entry form.
 NOW = pd.Timestamp.max
 
@@ -87,6 +94,7 @@ class InputBundle:
     groups: pd.DataFrame
     coverage: pd.DataFrame
     inventory: pd.DataFrame
+    input_profile: str | None = None
 
     @property
     def verified_archive_editions(self) -> frozenset[str]:
@@ -104,6 +112,7 @@ def load_inputs(
     output_root: Path | None = None,
     decision_date: str | None = None,
     require_evidence_offsets: bool = False,
+    input_profile: str | None = None,
 ) -> InputBundle:
     """Read `input_root` without writing to it; with `output_root` (which must lie outside it)
     also write the bundle there as CSV. Resolve the form on the ISO `decision_date` when given.
@@ -115,7 +124,15 @@ def load_inputs(
         raise ValueError(f"output root {out} is inside the input root {root}")
     form_date = NOW if decision_date is None else pd.Timestamp(date.fromisoformat(decision_date))
     src = _Sources(root)
+    if input_profile == ARCHIVED:
+        src.set_archive_sources()
+    elif input_profile is not None:
+        raise ValueError(f"unknown input_profile {input_profile!r}")
     db = _read_database(src)
+    if src.required is not None:
+        for table in ("main.players", "main.season_stats", "pga_archive.tournament_results"):
+            if db[table] is None:
+                raise ValueError(f"{DATABASE} lacks required table {table}")
     departures = src.csv(DEPARTURES)
     graduates = src.csv(GRADUATES)
     corrections = src.csv(CORRECTIONS)
@@ -125,7 +142,14 @@ def load_inputs(
     schedules = _schedules(src, purses)
     players = _frame(db["main.players"], "players", dates=["birth_date"])
     identity = _Identity(players, overrides)
-    payouts = _payouts(src, db, boards, editions, corrections, schedules, players, identity)
+    payout_identity = identity if src.required is None else _Identity(players, None)
+    payouts = _payouts(src, db, boards, editions, corrections, schedules, players, payout_identity)
+    if src.required is not None:
+        undated = set(payouts["event_id"]) - set(schedules["event_id"]) - src.excluded
+        if undated:
+            raise ValueError(
+                f"missing archive PGA calendar entries for {', '.join(sorted(undated))}"
+            )
     entrants = payouts.loc[payouts["pos"].ne("DNS")]
     incomplete = set(entrants.loc[entrants["player_id"].isna(), "event_id"])
     features = {
@@ -156,14 +180,41 @@ def load_inputs(
         ].reset_index(drop=True),
     }
     groups = _groups(src, identity, form_date)
-    for (table, name), (rows, reasons) in identity.unresolved.items():
-        src.cover("identity", name, "unresolved", rows, f"{table}: {'; '.join(sorted(reasons))}")
+    if src.required is not None:
+        for event_id in src.excluded:
+            src.cover("archive scope", event_id, "excluded", detail="outside retained annual scope")
+        for event_id in src.unlinked_unpaid:
+            src.cover("archive entrants", event_id, "identified only")
+        for event_id, rel in src.paid_totals.items():
+            data = src.json(rel)
+            if not data or data.get("id") != event_id:
+                raise ValueError(f"{ARCHIVE_SOURCES} lacks a paid-total source for {event_id}")
+            column = data["additionalDataHeaders"].index("Official Money")
+            amounts = pd.Series([_money(p["additionalData"][column]) for p in data["players"]])
+            total = amounts.sum(min_count=1)
+            board = payouts.loc[payouts["event_id"].eq(event_id), "money"]
+            if board.empty or board.isna().any() or not abs(board.sum() - total) < 0.005:
+                raise ValueError(f"{ARCHIVE_SOURCES} paid total does not match {event_id}")
+            src.cover(ARCHIVE_VERIFICATION, event_id, "verified", len(board), rel)
+        features["graduates"] = pd.concat(
+            [features["graduates"], _archive_links(src, CARDS, identity)], ignore_index=True
+        )
+        classes = CLASSES if CLASSES in src.required else CLASS_LINKS
+        feeder = features["developmental"]
+        features["college"] = _archive_links(src, classes, payout_identity, feeder=feeder)
+        for rel in sorted(src.required - src.hashes.keys()):
+            src.read(rel)
+    for resolver in (identity,) if payout_identity is identity else (identity, payout_identity):
+        for (table, name), (rows, reasons) in resolver.unresolved.items():
+            detail = f"{table}: {'; '.join(sorted(reasons))}"
+            src.cover("identity", name, "unresolved", rows, detail)
     bundle = InputBundle(
         features=features,
         labels=labels,
         groups=groups,
         coverage=pd.DataFrame(src.rows, columns=COLUMNS["coverage"]).astype({"rows": "Int64"}),
         inventory=pd.DataFrame(sorted(src.hashes.items()), columns=COLUMNS["inventory"]),
+        input_profile=input_profile,
     )
     if out is not None:
         _write(out, bundle)
@@ -178,6 +229,51 @@ class _Sources:
         self.hashes: dict[str, str] = {}
         self.rows: list[dict] = []
         self.files: dict[str, dict] = {}
+        self.required: set[str] | None = None
+
+    def set_archive_sources(self):
+        data = self.read(ARCHIVE_SOURCES)
+        if data is None:
+            raise ValueError(f"missing required archive source {ARCHIVE_SOURCES}")
+        spec = json.loads(data)
+        self.required = self._source_paths(spec.get("required"))
+        expected = self._source_paths(spec.get("expected_sources", []))
+        self.excluded = set(spec.get("excluded_editions", []))
+        self.unlinked_unpaid = set(spec.get("unlinked_unpaid_editions", []))
+        self.paid_totals = spec.get("paid_totals", {})
+        self.retrospective_closes = spec.get("retrospective_closes", {})
+        if self.retrospective_closes:
+            if not expected or not {
+                "excluded_editions",
+                "unlinked_unpaid_editions",
+                "paid_totals",
+            }.issubset(spec):
+                raise ValueError(f"{ARCHIVE_SOURCES} needs owner coverage and payout dispositions")
+            for rel, digest in self.retrospective_closes.items():
+                if not FEEDER_BOARD.fullmatch(rel) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValueError(f"{ARCHIVE_SOURCES} has an invalid retrospective board: {rel}")
+        mandatory = {DATABASE, ENTRY_FORM, CARDS}
+        mandatory.add(CLASSES if CLASSES in self.required else CLASS_LINKS)
+        mandatory |= expected | self._source_paths(list(self.paid_totals.values()))
+        mandatory |= self.retrospective_closes.keys()
+        if self.required & {BOARDS, EDITIONS}:
+            mandatory |= {BOARDS, EDITIONS}
+        for rel in sorted(self.required | mandatory):
+            if rel not in self.required or not (self.root / rel).is_file():
+                raise ValueError(f"missing required archive source {rel}")
+
+    @staticmethod
+    def _source_paths(paths):
+        if not isinstance(paths, list) or any(
+            not isinstance(rel, str)
+            or not Path(rel).parts
+            or Path(rel).is_absolute()
+            or ".." in Path(rel).parts
+            or Path(rel).as_posix() != rel
+            for rel in paths
+        ):
+            raise ValueError(f"{ARCHIVE_SOURCES} requires a list of relative source paths")
+        return set(paths)
 
     def cover(self, kind, source, status, rows=None, detail=None) -> dict:
         row = {"kind": kind, "source": source, "status": status, "rows": rows, "detail": detail}
@@ -187,6 +283,8 @@ class _Sources:
     def read(self, rel: str) -> bytes | None:
         """The file's bytes, or None (with a `missing` coverage row) when it does not exist."""
         path = self.root / rel
+        if self.required is not None and rel not in self.required:
+            return None
         if not path.is_file():
             self.cover("file", rel, "missing")
             return None
@@ -208,17 +306,19 @@ class _Sources:
         self.files[rel]["rows"] = len(frame)
         return frame
 
-    def json(self, rel: str):
+    def json(self, rel: str, *, envelope=False):
         """The cached envelope's `data`, or None when the file is missing."""
         data = self.read(rel)
         if data is None:
             return None
-        payload = json.loads(data)["data"]
+        record = json.loads(data)
+        payload = record["data"]
         self.files[rel]["rows"] = len(payload) if isinstance(payload, list) else None
-        return payload
+        return record if envelope else payload
 
     def glob(self, pattern: str) -> list[str]:
-        return [p.relative_to(self.root).as_posix() for p in sorted(self.root.glob(pattern))]
+        paths = [p.relative_to(self.root).as_posix() for p in sorted(self.root.glob(pattern))]
+        return paths if self.required is None else [p for p in paths if p in self.required]
 
 
 def _read_database(src: _Sources) -> dict[str, pd.DataFrame | None]:
@@ -360,6 +460,27 @@ def _reviewed_boards(src, editions, boards) -> tuple[pd.DataFrame | None, pd.Ser
     return rows, purses
 
 
+def _additional_event_exemption(schedules: pd.DataFrame) -> pd.Series:
+    return schedules["year"].eq(2027) & (
+        schedules["name"].fillna("").astype(str).str.contains("Additional Event", regex=False)
+    )
+
+
+def _schedule_conflicts(schedules: pd.DataFrame) -> list[str]:
+    """Edition IDs with conflicting dates, status, purse or points eligibility evidence."""
+    name_exemption = (
+        _additional_event_exemption(schedules)
+        & schedules["fedex_points"].fillna("").astype(str).eq("")
+        & ~schedules["event_id"].astype(str).str[-3:].isin(UNPOINTED)
+    )
+    calendar = (
+        schedules.drop(columns=["source", "name", "purse_source"])
+        .assign(name_exemption=name_exemption)
+        .drop_duplicates()
+    )
+    return calendar.loc[calendar["event_id"].duplicated(keep=False), "event_id"].unique().tolist()
+
+
 def _schedules(src, purses) -> pd.DataFrame:
     """One row per schedule entry; `year` is the season the file was fetched for."""
     files = src.glob("raw/analytics-schedules/[0-9][0-9][0-9][0-9].json")
@@ -389,6 +510,8 @@ def _schedules(src, purses) -> pd.DataFrame:
                 }
             )
     frame = pd.DataFrame(rows, columns=COLUMNS["schedules"])
+    for event in _schedule_conflicts(frame):
+        src.cover("schedule conflict", event, "conflicting")
     frame = frame.drop_duplicates("event_id", keep="first")
     return _frame(frame, "schedules", dates=["start_date", "end_date"])
 
@@ -424,7 +547,9 @@ class _Identity:
             self.windows.setdefault(name_key(row.name), []).append((*window, row.player_id))
         self.unresolved: dict[tuple[str, str], tuple[int, set[str]]] = {}
 
-    def resolve(self, table, name, start, end, *, record=True) -> tuple[str | None, str | None]:
+    def resolve(
+        self, table, name, start, end, *, record=True, additional_ids=()
+    ) -> tuple[str | None, str | None]:
         """The one player `name` can mean on a row spanning `start`..`end`, and how it was
         resolved; a name that has overrides resolves only inside one of their windows."""
         if not isinstance(name, str):
@@ -438,7 +563,7 @@ class _Identity:
             return self._unresolved(table, name, "overrides disagree", record)
         if windows:
             return self._unresolved(table, name, "no identity override covers its date", record)
-        ids = self.directory.get(key, set())
+        ids = self.directory.get(key, set()).union(additional_ids)
         if len(ids) == 1:
             return next(iter(ids)), "name_match"
         reason = f"{len(ids)} players share the name" if ids else "no player has the name"
@@ -741,10 +866,16 @@ def _payouts(src, db, boards, editions, corrections, schedules, players, identit
         covered |= set(archive["event_id"])
         archive_groups = archive.groupby("event_id")
     repairs = set()
-    backfills = _backfills(src, schedules, reviewed, editions)
+    backfills = (
+        _backfills(src, schedules, reviewed, editions)
+        if src.required is None
+        else _archived_backfills(src, schedules, reviewed, archive, identity)
+    )
     for event_id, repair, disposition, cent_reconciled in backfills:
         prior = archive_groups.get_group(event_id) if event_id in covered else None
-        status = _archive_disposition(prior, repair, starts[event_id], identity)
+        status = None
+        if src.required is None:
+            status = _archive_disposition(prior, repair, starts[event_id], identity)
         if status:
             disposition["status"] = status
             disposition["detail"] += " | complete audited archive retained"
@@ -754,7 +885,8 @@ def _payouts(src, db, boards, editions, corrections, schedules, players, identit
                 )
         else:
             repairs.add(event_id)
-            frames.append(repair.assign(source=BACKFILL_SOURCE, resolution="source_id"))
+            source = BACKFILL_SOURCE if src.required is None else "archive"
+            frames.append(repair.assign(source=source, resolution="source_id"))
     if archive is not None:
         audited = archive["check_status"].eq(AUDITED)
         frames.append(archive.loc[audited & ~archive["event_id"].isin(reviewed | repairs)])
@@ -788,6 +920,34 @@ def _payouts(src, db, boards, editions, corrections, schedules, players, identit
     return payouts.reset_index(drop=True)
 
 
+def _archived_backfills(src, schedules, reviewed, archive, identity):
+    """Retain the original archive board when it passes the historical payout audit."""
+    from fantasygolf.baseline_features import _audit_board
+
+    calendar = schedules.set_index("event_id")
+    prior = dict(tuple(archive.loc[archive["check_status"].eq(AUDITED)].groupby("event_id")))
+    for rel in src.glob("raw/payout-backfill/*.json"):
+        data = src.json(rel)
+        event = Path(rel).stem
+        if event in reviewed or event not in calendar.index or data.get("status") != "verified":
+            continue
+        e = calendar.loc[event]
+        board = prior.get(event)
+        if board is not None:
+            ids = board["name"].map(
+                lambda name, start=e.start_date: identity.resolve(
+                    "payouts", name, start, start, record=False
+                )[0]
+            )
+            board = board.assign(player_id=board["player_id"].fillna(ids))
+            if not _audit_board(board, None, e.year, e.purse, False)[0]:
+                continue
+        if data["id"] != event or data["version"] != 2:
+            raise ValueError(f"archive payout recording does not match {rel}")
+        repair = pd.DataFrame(data["rows"]).assign(event_id=event, year=e.year)
+        yield event, repair, src.cover("archive payout", rel, "retained", len(repair)), False
+
+
 def _identity_evidence(xref, overrides, corrections) -> pd.DataFrame:
     """Every identity link the inputs hold: directory cross-references, overrides, corrections."""
     frames = []
@@ -806,33 +966,113 @@ def _identity_evidence(xref, overrides, corrections) -> pd.DataFrame:
     return _frame(frame, "identity", dates=["effective_from", "effective_to"])
 
 
+def _archive_links(src, path, identity, *, feeder=None):
+    rows = src.csv(path)
+    if path == CARDS:
+        rows = _frame(rows.assign(class_rank=np.nan), "graduates", numbers=["season"])
+    else:
+        rows = rows.rename(columns={"known_by": "known_on"})
+        rows = rows.astype({"class_year": int, "rank": int})
+    rows["known_on"] = rows["known_on"].map(pd.Timestamp)
+    if rows["known_on"].isna().any():
+        raise ValueError(f"{path} lacks a required evidence date")
+    if path == CLASSES:
+        for tour in ("korn-ferry-tour", "americas"):
+            for player in src.json(f"raw/developmental/{tour}-players.json") or []:
+                ids = identity.directory.setdefault(name_key(player["name"]), set())
+                ids.add("pgatour:" + str(player["id"]).zfill(5))
+        observations = {}
+        names = feeder.assign(known_on=pd.to_datetime(feeder["known_on"], utc=True))
+        for player, name, stamp in names.sort_values("known_on", kind="stable")[
+            ["player_id", "name", "known_on"]
+        ].itertuples(index=False):
+            observations.setdefault(name_key(name), {}).setdefault(player, stamp)
+        linked = []
+        for name, stamp in rows[["name", "known_on"]].itertuples(index=False):
+            cutoff = pd.to_datetime(stamp, utc=True)
+            timely = {
+                player
+                for player, seen in observations.get(name_key(name), {}).items()
+                if seen <= cutoff
+            }
+            linked.append(identity.resolve(path, name, stamp, stamp, additional_ids=timely)[0])
+        rows["player_id"] = linked
+    known = set().union(*identity.directory.values())
+    broken = sorted(set(rows["player_id"].dropna()) - known)
+    if broken and path != CLASSES:
+        raise ValueError(f"{path} links to unknown player IDs: {', '.join(broken)}")
+    if path == CARDS and rows["player_id"].isna().any():
+        raise ValueError(f"{path} requires a player ID for every award")
+    return rows
+
+
 def _developmental(src) -> pd.DataFrame:
     """Results of completed Korn Ferry Tour events whose cached board names a verified winner."""
     schedules = src.glob("raw/developmental/schedule-[0-9][0-9][0-9][0-9].json")
     if not schedules:
         src.cover("file", "raw/developmental/schedule-<year>.json", "missing", detail="none")
+    if src.required is not None:
+        schedules += src.glob("raw/analytics-schedules/*.json")
+        schedules += src.glob("raw/pgatour-public/[0-9][0-9][0-9][0-9]/schedule.json")
     events = {}
     for rel in schedules:
         for e in src.json(rel):
-            if e.get("status") != "COMPLETED" or not e["tournamentId"].startswith("H"):
+            qschool = QSCHOOL.search(e["name"])
+            final = f"raw/developmental/{e['tournamentId']}.json"
+            pga = src.required is not None and e["tournamentId"].startswith("R") and qschool
+            if not rel.startswith("raw/developmental/") and (not pga or final not in src.required):
+                continue
+            if e.get("status") != "COMPLETED" or not (e["tournamentId"].startswith("H") or pga):
                 continue
             events[e["tournamentId"]] = {
                 "id": e["tournamentId"],
                 "name": e["name"],
                 "known_on": _span(e["year"], e["displayDate"])[1],
-                "route": "kft_qschool" if QSCHOOL.search(e["name"]) else "kft",
+                "route": "pga_qschool" if pga else ("kft_qschool" if qschool else "kft"),
                 "champions": [p["playerId"] for p in e.get("champions") or []],
             }
+    if src.required is not None:
+        orphaned = {rel for rel in src.required if FEEDER_BOARD.fullmatch(rel)} - {
+            f"raw/developmental/{event_id}.json" for event_id in events
+        }
+        if orphaned:
+            raise ValueError(
+                f"missing archive feeder calendar entries for {', '.join(sorted(orphaned))}"
+            )
     rows = []
+    closes = {}
     for event_id, event in sorted(events.items()):
         rel = f"raw/developmental/{event_id}.json"
-        board = src.json(rel)
-        if board is None:
+        record = src.json(rel, envelope=src.required is not None)
+        if record is None:
+            if src.required is not None:
+                raise ValueError(f"missing required archive source {rel}")
             continue
+        board = record
+        if src.required is not None:
+            board = record["data"]
+            capture = pd.Timestamp(_provenance(record["url"], record["downloaded"]))
+            end = pd.Timestamp(event["known_on"])
+            _require(pd.notna(end), f"missing archive feeder close date for {rel}")
+            closes[event_id] = end
+            if rel in src.retrospective_closes:
+                _require(
+                    capture.year > end.year and src.hashes[rel] == src.retrospective_closes[rel],
+                    f"retrospective close requires the declared later-year recording for {rel}",
+                )
+                src.cover(
+                    "archive feeder timing", rel, "assumed close", detail=end.date().isoformat()
+                )
+            elif capture.date() >= end.date():
+                event["known_on"] = capture
         results, reason = _event_results(event, board)
         src.files[rel].update(rows=len(results), detail=None if results else reason)
         rows.extend(results)
-    return _frame(pd.DataFrame(rows) if rows else None, "developmental", dates=["known_on"])
+    data = pd.DataFrame(rows) if rows else None
+    if src.required is None:
+        return _frame(data, "developmental", dates=["known_on"])
+    results = _frame(data, "developmental", timestamps=["known_on"])
+    return results.assign(closed_on=pd.to_datetime(results["event_id"].map(closes)))
 
 
 def _event_results(event, board) -> tuple[list[dict], str]:
