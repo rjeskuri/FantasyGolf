@@ -14,14 +14,18 @@ import hashlib
 import json
 import os
 import tempfile
+from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from urllib.parse import quote, unquote
 
-from fantasygolf.fetch import FetchError, PoliteClient, RawCache
+import pandas as pd
+
+from fantasygolf.fetch import FetchError, PoliteClient, RawCache, _graphql_errors
 from fantasygolf.sources.pgatour.endpoints import ENDPOINTS
-from fantasygolf.sources.snapshots import capture, load_records, select_as_of
+from fantasygolf.sources.snapshots import _availability, capture, load_records, select_as_of
 
 PAST_RESULTS = "pgatour_past_results"
 # The fields each kind's parser reads; a stored response keeps these and nothing else. A dict is
@@ -46,10 +50,13 @@ SHAPES = {
     },
 }
 ROUND_KINDS = ("rounds", PAST_RESULTS)
+VIEW_KINDS = ("entries", "identity", *ROUND_KINDS)
+VIEW_FIELDS = ("id", "kind", "url", "cohort", "circuit", "tournament_id", "year", "known_on")
 LINK_STATUSES = ("confirmed", "candidate")
 # A score counts only inside this range; anything else (null, "WD", 0) is missing, never zero.
 MIN_SCORE, MAX_SCORE = 45, 110
-PARSER_VERSION = "cohorts/2"
+PARSER_VERSION = "cohorts/3"
+SOURCE_KEY_PREFIX = "cohorts/by-id/"
 
 
 class _Malformed(ValueError):
@@ -94,43 +101,56 @@ def collect_cohorts(
         raise ValueError(f"retrieved_at needs an offset: {retrieved_at!r}")
     sources = manifest["sources"]
     as_of = manifest["as_of"]
+    view = {
+        "as_of": as_of,
+        "sources": [
+            {k: s[k] for k in VIEW_FIELDS if k in s} for s in sources if s["kind"] in VIEW_KINDS
+        ],
+    }
+    live = [s for s in sources if s["kind"] in SHAPES and "recorded_file" not in s]
+    view_source = view["sources"][0]["id"] if view["sources"] else None
     with ExitStack() as stack:
-        if client is None:
-            plain = stack.enter_context(PoliteClient("cohorts", _NoBodies()))
-            pgatour = None
-            if any(source["kind"] == PAST_RESULTS for source in sources):
+        plain = pgatour = client
+        if client is None and live:
+            if any(s["kind"] != PAST_RESULTS for s in live):
+                plain = stack.enter_context(PoliteClient("cohorts", _NoBodies()))
+            if any(s["kind"] == PAST_RESULTS for s in live):
                 pgatour = stack.enter_context(
                     PoliteClient("cohorts-pgatour", _NoBodies(), headers=_pgatour_headers())
                 )
-        else:
-            plain = pgatour = client
         fetch = _fetcher(plain, pgatour)
-        acquired = [_acquire(source, fetch, snapshot_root, retrieved_at) for source in sources]
-    evidence, observed_sources = _evidence(sources, snapshot_root, retrieved_at, as_of)
-    for entry in acquired:
+        acquired = [
+            _acquire(
+                s, fetch, snapshot_root, retrieved_at, view if s["id"] == view_source else None
+            )
+            for s in sources
+        ]
+    evidence, observed_sources = _evidence(
+        sources, load_records(snapshot_root), retrieved_at, as_of
+    )
+    for source, entry in zip(sources, acquired, strict=True):
         entry["evidence_hash"] = evidence[entry["id"]][0] if entry["id"] in evidence else None
+        if "expected_players" in source:
+            parsed = evidence.get(entry["id"], (None, {}))[1]
+            count = len({p["id"] for p in parsed.get("players", [])})
+            entry.update(expected_players=source["expected_players"], roster_players=count)
+            entry["roster_complete"] = count == source["expected_players"]
 
     members = _members(sources, evidence, as_of)
     rounds = _rounds(sources, evidence, as_of)
-    by_player: dict[str, list[dict]] = {}
-    for row in rounds:
-        by_player.setdefault(row["source_player_id"], []).append(row)
-    for member in members:
-        mine = by_player.get(member["source_player_id"], [])
-        member["observed_rounds"] = sum(row["state"] == "observed" for row in mine)
-        member["missing_rounds"] = len(mine) - member["observed_rounds"]
+    results = _cohort_results(members, rounds)
 
-    old_members, old_rounds = _previous(output_root)
+    old_members, old_rounds = _previous(output_root, members)
     cohorts = {}
     for source in sources:
         if source["kind"] != "entries" or source["cohort"] in cohorts:
             continue
         cohort = source["cohort"]
         rows = [m for m in members if m["cohort"] == cohort]
+        listed = results.get(cohort, [])
         observed = [
-            (row["source_player_id"], row["event_id"], row["round"])
-            for m in rows
-            for row in by_player.get(m["source_player_id"], [])
+            (row["player_id"] or row["source_player_id"], *_round_key(row))
+            for row in listed
             if row["state"] == "observed"
         ]
         cohorts[cohort] = {
@@ -140,9 +160,15 @@ def collect_cohorts(
             "unlinked": sum(m["link_state"] == "unlinked" for m in rows),
             "members_with_rounds": sum(m["observed_rounds"] > 0 for m in rows),
             "observed_rounds": len(observed),
-            "missing_rounds": sum(m["missing_rounds"] for m in rows),
+            "missing_rounds": len(listed) - len(observed),
+            "conflicting_rounds": sum(row["state"] == "conflict" for row in listed),
             "new_players": sum((cohort, m["source_player_id"]) not in old_members for m in rows),
             "new_rounds": sum(key not in old_rounds for key in observed),
+            "new_links": sum(
+                m["pgatour_id"] is not None
+                and m["pgatour_id"] != old_members.get((cohort, m["source_player_id"]))
+                for m in rows
+            ),
             "extreme_rookies": sum(
                 m["link_state"] == "linked" and m["pgatour_id"] in manifest["extreme_rookies"]
                 for m in rows
@@ -159,6 +185,9 @@ def collect_cohorts(
         }
 
     report = CoverageReport(as_of, retrieved_at, acquired, cohorts)
+    view_hash = next((entry["hash"] for entry in acquired if entry["id"] == view_source), None)
+    for row in (*members, *rounds):
+        row["view_hash"] = view_hash
     output_root.mkdir(parents=True, exist_ok=True)
     _write_json(output_root / "members.json", members)
     _write_json(output_root / "rounds.json", rounds)
@@ -167,6 +196,52 @@ def collect_cohorts(
         {"as_of": as_of, "retrieved_at": retrieved_at, "sources": acquired, "cohorts": cohorts},
     )
     return report
+
+
+def cohort_rounds(
+    members: list[dict],
+    rounds: list[dict],
+    *,
+    decision_at: str,
+    records: list[dict],
+    source_manifest: Path | None = None,
+) -> pd.DataFrame:
+    """Rebuild cohort rounds from available snapshots, for direct use with `fit_transfer`."""
+    decision = datetime.fromisoformat(decision_at)
+    if decision.tzinfo is None:
+        raise ValueError("decision_at needs an offset")
+    if source_manifest is not None:
+        view = _read_manifest(Path(source_manifest))
+    else:
+        hashes = {row.get("view_hash") for row in (*members, *rounds)}
+        views = [view for r in records if r["hash"] in hashes and (view := _snapshot_view(r))]
+        if len(hashes) != 1 or len(views) != 1:
+            raise ValueError("cohort view is missing or mixed; supply the original source_manifest")
+        view = views[0]
+    as_of = min(view["as_of"], decision.astimezone(UTC).date().isoformat())
+    sources = [s for s in view["sources"] if s["kind"] in VIEW_KINDS]
+    evidence, _ = _evidence(sources, records, decision_at, as_of)
+    members = _members(sources, evidence, as_of)
+    results = _cohort_results(members, _rounds(sources, evidence, as_of))
+    columns = (
+        "cohort",
+        "source_player_id",
+        "player_id",
+        "resolved",
+        "circuit",
+        "event_id",
+        "course",
+        "round",
+        "score",
+        "state",
+        "round_date",
+        "snapshot_hashes",
+    )
+    rows = [row for listed in results.values() for row in listed]
+    frame = pd.DataFrame(rows).rename(columns={"date": "round_date"}).reindex(columns=columns)
+    frame["resolved"] = frame["player_id"].notna()
+    frame["round_date"] = pd.to_datetime(frame["round_date"])
+    return frame
 
 
 def _pgatour_headers() -> dict:
@@ -188,7 +263,7 @@ def _fetcher(plain, pgatour):
     return fetch
 
 
-def _acquire(source: dict, fetch, root: Path, retrieved_at: str) -> dict:
+def _acquire(source: dict, fetch, root: Path, retrieved_at: str, view: dict | None) -> dict:
     """Fetch one source and store the retrieval as a snapshot; return its acquisition entry.
 
     An acquired payload is stored `observed`, minimized to the fields its parser reads; a failed
@@ -212,7 +287,7 @@ def _acquire(source: dict, fetch, root: Path, retrieved_at: str) -> dict:
         "source_url": request["url"],
         "request": request,
         "response": None,
-        "value": None,
+        "value": {},
         "state": "unavailable",
         "published_at": None,
         "publication_verified": False,
@@ -221,18 +296,24 @@ def _acquire(source: dict, fetch, root: Path, retrieved_at: str) -> dict:
         "effective_to": None,
         "parser_version": PARSER_VERSION,
     }
+    if view is not None:
+        record["value"]["view"] = view
+    if source["kind"] == PAST_RESULTS:
+        record["value"]["known_on"] = source["known_on"]
     try:
-        payload = fetch(request)
-    except FetchError as error:
-        entry["disposition"], entry["status"] = "unavailable", error.status
-        record["value"] = {
-            "disposition": "unavailable",
-            "status": error.status,
-            "detail": str(error),
-        }
+        if "recorded_file" in source:
+            payload = json.loads(source["recorded_file"].read_text(encoding="utf-8"))
+        else:
+            payload = fetch(request)
+        record["value"]["raw_sha256"] = _raw_sha256(payload)
+        if _graphql_errors(payload):
+            raise FetchError(request["url"], None, "GraphQL errors")
+    except (FetchError, OSError, UnicodeError, json.JSONDecodeError) as error:
+        entry["disposition"] = "unavailable"
+        entry["status"] = error.status if isinstance(error, FetchError) else None
+        record["value"].update(disposition="unavailable", status=entry["status"])
     else:
         minimal = _minimal(payload, SHAPES[source["kind"]])
-        record["value"] = {"raw_sha256": _raw_sha256(payload)}
         try:
             _parse(source, minimal)
         except _Malformed as error:
@@ -247,8 +328,29 @@ def _acquire(source: dict, fetch, root: Path, retrieved_at: str) -> dict:
     return entry
 
 
+def _snapshot_view(record: dict) -> dict:
+    value = record["value"]
+    if record["key"].startswith("cohorts/") and isinstance(value, dict):
+        view = value.get("view")
+        if isinstance(view, dict):
+            return view
+    return {}
+
+
+def _observed_event_id(record: dict) -> str | None:
+    """Read only the event identity from a rounds snapshot for legacy ownership."""
+    if record["state"] != "observed":
+        return None
+    try:
+        payload = _mapping(record["response"], "payload")
+        event = _mapping(payload.get("event"), "event")
+        return _id(event.get("id"), "event.id")
+    except _Malformed:
+        return None
+
+
 def _evidence(
-    sources: list[dict], root: Path, retrieved_at: str, as_of: str
+    sources: list[dict], records: list[dict], retrieved_at: str, as_of: str
 ) -> tuple[dict[str, tuple[str, dict]], set[str]]:
     """Per source id, the snapshot the view reads as (hash, parsed); and the ids of the sources
     with any observed snapshot known at `retrieved_at`.
@@ -257,19 +359,70 @@ def _evidence(
     entries source, the latest whose roster is dated on or before `as_of`, so a roster re-dated
     after the cutoff never erases the membership an earlier snapshot showed.
     """
-    by_key: dict[str, list[dict]] = {}
-    for record in load_records(root):
-        by_key.setdefault(record["key"], []).append(record)
+    by_key = defaultdict(list)
+    locator_owners = defaultdict(set)
+    legacy_view_owners = defaultdict(set)
+    round_events = defaultdict(lambda: defaultdict(set))
+    for source in sources:
+        if source["kind"] in SHAPES:
+            locator_owners[_key(source, legacy=True)].add(source["id"])
+    cutoff = datetime.fromisoformat(retrieved_at)
+    for record in records:
+        key = record["key"]
+        if not key.startswith("cohorts/"):
+            continue
+        available = _availability(record, cutoff) is not None
+        if key.startswith(SOURCE_KEY_PREFIX):
+            encoded_id, locator = key.removeprefix(SOURCE_KEY_PREFIX).split("/", 1)
+            source_id, legacy_key = unquote(encoded_id), f"cohorts/{locator}"
+            # Stable captures can identify a legacy event even after the evidence cutoff.
+            if locator.startswith("rounds/") and (event_id := _observed_event_id(record)):
+                round_events[legacy_key][source_id].add(event_id)
+            if available:
+                locator_owners[legacy_key].add(source_id)
+        if not available:
+            continue
+        by_key[key].append(record)
+        for source in _snapshot_view(record).get("sources", ()):
+            legacy_key = _key(source, legacy=True)
+            locator_owners[legacy_key].add(source["id"])
+            if not key.startswith(SOURCE_KEY_PREFIX):
+                legacy_view_owners[legacy_key, record["retrieved_at"]].add(source["id"])
     evidence, observed = {}, set()
     for source in sources:
         if source["kind"] not in SHAPES:
             continue
+        key, legacy_key = _key(source), _key(source, legacy=True)
+        # Only borrow an old URL-keyed snapshot if one source can claim it. Rekey it in
+        # memory so the same availability comparison applies across both formats.
+        legacy = []
+        events_by_source = round_events.get(legacy_key, {})
+        for record in by_key[legacy_key]:
+            owners = legacy_view_owners.get((legacy_key, record["retrieved_at"]))
+            if owners is None:
+                owners = locator_owners[legacy_key]
+                if events_by_source and (event_id := _observed_event_id(record)):
+                    matching = {
+                        sid for sid, events in events_by_source.items() if event_id in events
+                    }
+                    owners = matching or (owners - events_by_source.keys())
+            if owners == {source["id"]}:
+                legacy.append({**record, "key": key})
         parsed, candidates = {}, []
-        for record in by_key.get(_key(source), []):
+        for record in (*by_key[key], *legacy):
             if record["state"] != "observed":
                 continue
             try:
-                parsed[record["hash"]] = _parse(source, record["response"])
+                version = source
+                metadata = record["value"]
+                if (
+                    source["kind"] == PAST_RESULTS
+                    and isinstance(metadata, dict)
+                    and "known_on" in metadata
+                ):
+                    day = _iso_date(metadata["known_on"], "known_on")
+                    version = {**source, "known_on": day}
+                parsed[record["hash"]] = _parse(version, record["response"])
             except _Malformed:
                 continue  # stored under an earlier parser that read it differently: no evidence
             candidates.append(record)
@@ -296,7 +449,7 @@ def _members(sources: list[dict], evidence: dict, as_of: str) -> list[dict]:
     for source in sources:
         if source["kind"] != "entries" or source["id"] not in evidence:
             continue
-        parsed = evidence[source["id"]][1]
+        digest, parsed = evidence[source["id"]]
         for player in parsed["players"]:
             key = (source["cohort"], player["id"])
             if key in members and members[key]["known_on"] <= parsed["known_on"]:
@@ -307,21 +460,27 @@ def _members(sources: list[dict], evidence: dict, as_of: str) -> list[dict]:
                 "name": player["name"],
                 "circuit": source.get("circuit"),
                 "known_on": parsed["known_on"],
+                "roster_hash": digest,
             }
-    confirmed: dict[str, set[str]] = {}
-    candidates: dict[str, set[str]] = {}
+    confirmed: dict[str, dict[str, set[str]]] = {}
+    candidates = set()
     for source in sources:
         if source["kind"] != "identity" or source["id"] not in evidence:
             continue
-        for link in evidence[source["id"]][1]["links"]:
-            if link["known_on"] <= as_of:
-                found = confirmed if link["status"] == "confirmed" else candidates
-                found.setdefault(link["source_player_id"], set()).add(link["pgatour_id"])
+        digest, parsed = evidence[source["id"]]
+        for link in parsed["links"]:
+            if link["known_on"] > as_of:
+                continue
+            player = link["source_player_id"]
+            if link["status"] == "confirmed":
+                confirmed.setdefault(player, {}).setdefault(link["pgatour_id"], set()).add(digest)
+            else:
+                candidates.add(player)
     rows = []
     for key in sorted(members):
         member = members[key]
         player_id = member["source_player_id"]
-        links = confirmed.get(player_id, set())
+        links = confirmed.get(player_id, {})
         if len(links) == 1:
             state, pgatour_id = "linked", next(iter(links))
         elif links or player_id in candidates:
@@ -331,49 +490,133 @@ def _members(sources: list[dict], evidence: dict, as_of: str) -> list[dict]:
             state, pgatour_id = "linked", player_id
         else:
             state, pgatour_id = "unlinked", None
-        rows.append({**member, "link_state": state, "pgatour_id": pgatour_id})
+        hashes = sorted({member.pop("roster_hash"), *links.get(pgatour_id, ())})
+        rows.append(
+            {**member, "link_state": state, "pgatour_id": pgatour_id, "snapshot_hashes": hashes}
+        )
     return rows
 
 
 def _rounds(sources: list[dict], evidence: dict, as_of: str) -> list[dict]:
     """One row per player, event and round dated on or before `as_of`, members or not."""
-    rows: dict[tuple, dict] = {}
+    groups = defaultdict(list)
     for source in sources:
         if source["kind"] not in ROUND_KINDS or source["id"] not in evidence:
             continue
         digest, parsed = evidence[source["id"]]
         event = parsed["event"]
         for item in parsed["rounds"]:
-            key = (item["player"], event["id"], item["round"])
-            held = rows.get(key)
-            # A round listed twice keeps its first observed score, else its first listing.
-            if item["date"] > as_of or (
-                held is not None and (held["state"] == "observed" or item["state"] != "observed")
-            ):
+            if item["date"] > as_of:
                 continue
-            rows[key] = {
-                "source_player_id": item["player"],
-                "circuit": source.get("circuit"),
-                "event_id": event["id"],
-                "round": item["round"],
-                "course": event["course"],
-                "date": item["date"],
-                "score": item["score"],
-                "state": item["state"],
-                "source_hash": digest,
-            }
-    return [rows[key] for key in sorted(rows, key=lambda k: (rows[k]["date"], *k))]
+            groups[item["player"], event["id"], item["round"]].append(
+                {
+                    "source_player_id": item["player"],
+                    "circuit": source.get("circuit"),
+                    "event_id": event["id"],
+                    "round": item["round"],
+                    "course": event["course"],
+                    "date": item["date"],
+                    "score": item["score"],
+                    "state": item["state"],
+                    "source_hash": digest,
+                    "snapshot_hashes": (digest,),
+                }
+            )
+    return sorted(
+        (_merge_rounds(rows) for rows in groups.values()),
+        key=lambda row: (row["date"], row["source_player_id"], *_round_key(row)),
+    )
 
 
-def _previous(root: Path) -> tuple[set[tuple], set[tuple]]:
-    """The members and observed rounds the previous outputs in `root` hold."""
-    members = {(row["cohort"], row["source_player_id"]) for row in _load(root / "members.json")}
+def _round_key(row: dict) -> tuple:
+    return row["event_id"], row["round"]
+
+
+def _conflicting_scores(rows: list[dict]) -> bool:
+    scores = {row["score"] for row in rows if row["state"] == "observed"}
+    return len(scores) > 1 or any(row["state"] == "conflict" for row in rows)
+
+
+def _merge_rounds(rows: list[dict]) -> dict:
+    """Prefer a scored listing and preserve discordant scores through their snapshot hashes."""
+    observed = [row for row in rows if row["state"] == "observed"]
+    # A scored copy with a circuit and an earlier date preserves eligibility when copies agree.
+    representative = min(observed or rows, key=lambda row: (row["circuit"] is None, row["date"]))
+    hashes = tuple(sorted({digest for row in rows for digest in row["snapshot_hashes"]}))
+    merged = {**representative, "snapshot_hashes": hashes}
+    if _conflicting_scores(rows):
+        merged.update(score=None, state="conflict")
+    return merged
+
+
+def _cohort_results(members: list[dict], rounds: list[dict]) -> dict[str, list[dict]]:
+    """Join roster rows to results, keeping one physical round per cohort for the transfer."""
+    by_player = defaultdict(list)
+    for row in rounds:
+        by_player[row["source_player_id"]].append(row)
+
+    by_member = {(m["cohort"], m["source_player_id"]): m for m in members}
+    groups = defaultdict(lambda: defaultdict(list))
+    for member in members:
+        cohort = member["cohort"]
+        player, canonical = member["source_player_id"], member["pgatour_id"]
+        joined = defaultdict(list)
+        for pid in dict.fromkeys((canonical, player)):
+            for row in by_player.get(pid, ()):
+                joined[_round_key(row)].append(row)
+
+        member.update(observed_rounds=0, missing_rounds=0)
+        for key, copies in joined.items():
+            row = _merge_rounds(copies)
+            hashes = tuple(sorted(set(member["snapshot_hashes"]).union(row["snapshot_hashes"])))
+            # An unresolved ID stays separate from a confirmed identity with the same spelling.
+            groups[canonical, None if canonical else player, *key][cohort].append(
+                {
+                    **row,
+                    "source_player_id": player,
+                    "player_id": canonical,
+                    "cohort": cohort,
+                    "snapshot_hashes": hashes,
+                }
+            )
+
+    results = defaultdict(list)
+    for cohorts in groups.values():
+        per_cohort = [_merge_rounds(rows) for rows in cohorts.values()]
+        combined = _merge_rounds(per_cohort)
+        for copies, row in zip(cohorts.values(), per_cohort, strict=True):
+            if combined["state"] == "conflict":
+                row.update(
+                    score=None, state="conflict", snapshot_hashes=combined["snapshot_hashes"]
+                )
+            cohort = row["cohort"]
+            count = "observed_rounds" if row["state"] == "observed" else "missing_rounds"
+            for copy in copies:
+                by_member[cohort, copy["source_player_id"]][count] += 1
+            results[cohort].append(row)
+    return results
+
+
+def _previous(root: Path, members: list[dict]) -> tuple[dict[tuple, str | None], set[tuple]]:
+    """Reconcile earlier observations before mapping usable rounds to current identities."""
+    previous = {
+        (row["cohort"], row["source_player_id"]): row.get("pgatour_id")
+        for row in _load(root / "members.json")
+    }
+    prior_aliases = {player: canonical for (_, player), canonical in previous.items()}
+    aliases = prior_aliases | {row["source_player_id"]: row["pgatour_id"] for row in members}
+    grouped = defaultdict(list)
+    for row in _load(root / "rounds.json"):
+        player = row["source_player_id"]
+        grouped[prior_aliases.get(player) or player, _round_key(row)].append(row)
     rounds = {
-        (row["source_player_id"], row["event_id"], row["round"])
-        for row in _load(root / "rounds.json")
+        (aliases.get(row["source_player_id"]) or row["source_player_id"], *_round_key(row))
+        for copies in grouped.values()
+        if not _conflicting_scores(copies)
+        for row in copies
         if row["state"] == "observed"
     }
-    return members, rounds
+    return previous, rounds
 
 
 def _request(source: dict) -> dict:
@@ -395,7 +638,9 @@ def _minimal(value, shape):
     maps its items, and anything else survives only as a scalar, so nothing unnamed is stored."""
     if isinstance(shape, dict) and isinstance(value, dict):
         return {
-            name: _minimal(value[name], inner) for name, inner in shape.items() if name in value
+            name: _score(value[name]) if name == "score" else _minimal(value[name], inner)
+            for name, inner in shape.items()
+            if name in value
         }
     if isinstance(shape, list) and isinstance(value, list):
         return [_minimal(item, shape[0]) for item in value]
@@ -525,6 +770,17 @@ def _read_manifest(path: Path) -> dict:
         for name in required:
             if not isinstance(source.get(name), str) or not source[name]:
                 raise ValueError(f"{where}: needs a {name}")
+        if "recorded_file" in source and kind in SHAPES:
+            file = source["recorded_file"]
+            if not isinstance(file, str) or not file:
+                raise ValueError(f"{where}: recorded_file must be a path")
+            source = {**source, "recorded_file": path.parent / file}
+        if "expected_players" in source and (
+            kind != "entries"
+            or type(source["expected_players"]) is not int
+            or source["expected_players"] < 1
+        ):
+            raise ValueError(f"{where}: expected_players needs a positive integer on entries")
         if kind == PAST_RESULTS:
             if type(source.get("year")) is not int:
                 raise ValueError(f"{where}: year must be the API's integer season, e.g. 20240")
@@ -543,10 +799,11 @@ def _read_manifest(path: Path) -> dict:
     }
 
 
-def _key(source: dict) -> str:
+def _key(source: dict, *, legacy: bool = False) -> str:
+    prefix = "cohorts" if legacy else f"{SOURCE_KEY_PREFIX}{quote(source['id'], safe='')}"
     if source["kind"] == PAST_RESULTS:
-        return f"cohorts/{PAST_RESULTS}/{source['tournament_id']}/{source['year']}"
-    return f"cohorts/{source['kind']}/{source['url']}"
+        return f"{prefix}/{PAST_RESULTS}/{source['tournament_id']}/{source['year']}"
+    return f"{prefix}/{source['kind']}/{source['url']}"
 
 
 def _mapping(value, where: str) -> dict:
