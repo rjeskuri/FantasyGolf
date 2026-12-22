@@ -1781,6 +1781,11 @@ season forecasts and optional `event_forecasts.csv` for event forecasts. Use nul
 unavailable run. Groups contain `group,player_id`. Cohorts contain `season,player_id`, with
 `all` implicit. Outcomes use the evaluation columns above plus ISO `outcome_date`.
 
+Runs in a comparison set share a comparison key, scope and decision cutoff. For explicit
+`target_season` runs, the cutoff must carry a UTC offset and is compared as an instant. Legacy
+runs use date-only cutoffs. For a reserved set, the cutoff's calendar date in its stated offset
+must be strictly before the first scoped event date.
+
 Dated outcomes mark completed events. Event targets match event/player keys across methods
 that forecast that target. Season points use the supplied KFGL-weighted event points and wait
 for every scoped event. Picks within each cohort use the common legal candidates in each
@@ -1788,11 +1793,21 @@ group. `event_coverage.csv` lists pending events, and `common_set.csv` explains 
 candidates. Season summaries and paired standard errors use complete group totals, one block
 per season. Timing, form evidence, population and validation define separate strata.
 
-Run once with a header-only ledger for reserved seasons. `trial.json` pins the definition and
-registered inputs. Later dated outcomes can be appended without fitting. The registration
-documents what the local ledger contained and relies on the declared inspection history.
+Register a reserved-only trial with a header-only ledger. Its events start pending and contribute
+no scored picks or adoption evidence. `trial.json` pins the definition and registered inputs.
+Later dated outcomes can be appended without fitting. The registration documents what the local
+ledger contained and relies on the declared inspection history.
 `adoption.json` records the criteria, complete paired inspected and reserved seasons, reserved
 points gain and eligibility. The incumbent remains the production default pending a decision.
+
+An optional `sensitivity` object names an existing `comparison_set`, `simulator` (`plackett-luce-v1`),
+`seed`, `draws`, `no_start_weight`, `choice_weights` (`player_id,event_id,weight`) and `strengths`
+(`player_id,strength`). Each base `events` entry supplies `event_id`, `week`, `capacity`,
+`purse_usd`, `rules` and `paid_schedule`.
+Its `scenarios` include `"base": {}` and can override an event's `week` or `purse_usd` by event ID.
+Both CSV inputs are hashed in `trial.json`. `sensitivity_draws.csv` records simulated starts and
+payouts on aligned draw IDs. `sensitivity_picks.csv` compares each scenario's legal picks with
+holding the base picks. Historical scores and adoption use realized outcomes only.
 
 ## League intake (`fantasygolf.league_intake`)
 

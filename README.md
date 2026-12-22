@@ -175,8 +175,10 @@ change it), byte for byte the same on every replay:
 
 `backtest --offline` accepts a version 1 `model_comparison` manifest to score existing
 hashed forecasts against a separate outcome CSV. Use `--report` for a directory outside the
-registry. The report records the frozen trial in `trial.json` and the reserved-evidence decision
-in `adoption.json`. [Example manifest and evidence rules](docs/design.md#registered-model-comparison)
+registry. A reserved-only trial can start with a header-only outcome CSV. Append dated outcomes
+and rerun against the frozen `trial.json` to update `adoption.json`. An optional `sensitivity`
+spec writes scenario draws and modeled legal picks to `sensitivity_draws.csv` and
+`sensitivity_picks.csv`. [Example manifest and evidence rules](docs/design.md#registered-model-comparison)
 
 ### Trade check and policy replay
 

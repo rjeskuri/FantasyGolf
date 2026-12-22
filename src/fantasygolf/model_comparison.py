@@ -1,7 +1,7 @@
 """Score immutable run artifacts against a separately supplied outcome ledger."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from io import BytesIO
 from math import isfinite
@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from fantasygolf import research
+from fantasygolf.baseline_features import _decision_cutoff
+from fantasygolf.comparison_sensitivity import replay_sensitivity
 from fantasygolf.research_evaluation import TIES, EvaluationReport, _se, evaluate_registered_fold
 
 ANALYSIS = "model_comparison"
@@ -22,6 +24,8 @@ EVENT_KEY = ["event_id", "player_id"]
 class ComparisonReport(EvaluationReport):
     adoption: dict
     event_coverage: pd.DataFrame
+    sensitivity_draws: pd.DataFrame = field(default_factory=pd.DataFrame)
+    sensitivity_picks: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 class TrialInputs:
@@ -89,7 +93,7 @@ def _load_set(item, inputs, variants):
         ):
             raise ValueError(f"registered labels differ in {item['id']}")
         events = {event["event_id"]: event for event in run["scope"]["events"]}
-        cutoff = date.fromisoformat(run["cutoff"])
+        cutoff = _decision_cutoff(run["cutoff"], run.get("spec", {}).get("target_season"))
         key = run["comparison_key"]
         if not key or not events or len(events) != len(run["scope"]["events"]):
             raise ValueError("a registration needs a comparison key and distinct scope events")
@@ -98,7 +102,8 @@ def _load_set(item, inputs, variants):
         identity = (key, cutoff, events)
         if labels["validation"] == "reserved" and (
             run["status"] != "prospective"
-            or cutoff >= min(date.fromisoformat(event["start_date"]) for event in events.values())
+            or cutoff.date()
+            >= min(date.fromisoformat(event["start_date"]) for event in events.values())
         ):
             raise ValueError("reserved forecasts must be prospective and predate their scope")
         for name, digest in run["outputs"].items():
@@ -245,8 +250,8 @@ def _compare(manifest, output):
     spec = json.loads(inputs.read(manifest))
     if spec["analysis"] != ANALYSIS or spec["version"] != 1:
         raise ValueError("expected a version 1 model_comparison manifest")
-    if spec.get("sensitivity") or spec.get("source_ablations"):
-        raise ValueError("this build supports historical comparisons only")
+    if spec.get("source_ablations"):
+        raise ValueError("this build does not support source ablations")
     protocol, variants, items = spec["protocol"], spec["variants"], spec["comparison_sets"]
     if not items or len(set(variants)) != len(variants) or protocol["top_k_ties"] not in TIES:
         raise ValueError("a trial needs comparison sets, distinct variants and a known tie rule")
@@ -272,12 +277,21 @@ def _compare(manifest, output):
     }
     if reserved & inspected:
         raise ValueError("an inspected season cannot be reserved")
-    loaded = [_load_set(item, inputs, variants) for item in items]
+    loaded = {item["id"]: _load_set(item, inputs, variants) for item in items}
     cohorts = {"all": None}
     for name, path in spec["cohorts"].items():
         if name == "all":
             raise ValueError("the all cohort is implicit")
         cohorts[name] = inputs.csv(path, ("season", "player_id"))
+    sensitivity_tables = {}
+    if "sensitivity" in spec:
+        sensitivity = spec["sensitivity"]
+        comparison_set = sensitivity["comparison_set"]
+        if comparison_set not in loaded:
+            raise ValueError(f"unknown sensitivity comparison set: {comparison_set!r}")
+        _, groups, _, _ = loaded[comparison_set]
+        draws, picks = replay_sensitivity(sensitivity, inputs.csv, groups)
+        sensitivity_tables = dict(sensitivity_draws=draws, sensitivity_picks=picks)
     outcome_path = (manifest.parent / spec["outcomes"]).resolve()
     protected = [outcome_path, *(manifest.parent / name for name in inputs.hashes)]
     directories = inputs.registrations | {
@@ -294,6 +308,9 @@ def _compare(manifest, output):
         raise ValueError("trial definition or registered inputs changed")
     required = ("season", *EVENT_KEY, "outcome_date", "entered", "made_cut", "finish", "points")
     outcomes = _csv(outcome_path.read_bytes(), required).dropna(subset=["outcome_date"])
+    if outcomes.empty:
+        # A header-only ledger needs a numeric season key for the evaluator's joins.
+        outcomes = outcomes.astype({"season": "int64"})
     outcomes["outcome_date"].map(date.fromisoformat)
     keys = ["season", *EVENT_KEY]
     if outcomes[keys + ["points"]].isna().any().any() or outcomes.duplicated(keys).any():
@@ -309,12 +326,15 @@ def _compare(manifest, output):
             trial.hardlink_to(record)
             record.unlink()
         tables = {}
-        for item, data in zip(items, loaded, strict=True):
-            for name, table in _evaluate(item, data, outcomes, cohorts, protocol, variants):
+        for item in items:
+            for name, table in _evaluate(
+                item, loaded[item["id"]], outcomes, cohorts, protocol, variants
+            ):
                 tables.setdefault(name, []).append(table)
         tables = {name: pd.concat(frames, ignore_index=True) for name, frames in tables.items()}
         totals, summary, pairs = _paired_seasons(tables["decisions"])
         adoption = _adoption(criteria, pairs, totals)
+        tables.update(sensitivity_tables)
         for name, frame in dict(tables, summary=summary, pairs=pairs).items():
             frame.to_csv(staged / f"{name}.csv", index=False)
         (staged / "adoption.json").write_text(research._json(adoption), encoding="utf-8")
