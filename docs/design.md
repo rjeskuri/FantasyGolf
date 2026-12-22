@@ -1796,6 +1796,52 @@ above for the baseline-only comparison and run the added-rounds comparison in Py
 - Seasons and events without outcome rows are skipped rather than scored as zeros, and a
   candidate without an outcome row in a scored season realized 0.
 
+## Matched payout and interval metrics (`fantasygolf.comparison_metrics`)
+
+`evaluate_comparison_metrics(forecasts, outcomes, *, interval_level, timing, population,
+players=None)` reads one registered comparison set and one eligible cohort. `players=None`
+includes all players in the supplied frames. For #49, the caller supplies the scoped outcome
+ledger, filters season forecasts to eligible entry-form candidates, withholds season forecasts
+while any scoped event is pending, and attaches comparison and cohort labels to the returned
+tables. Event forecasts can still score against the outcomes available so far.
+
+Forecasts use `method`, `season`, `event_id` and `player_id` as their key. A null `event_id`
+identifies a season forecast, and a row with only `method` can declare a missing run. Outcomes
+have one row per `season`, `event_id` and `player_id`. The helper rejects duplicate keys, mixed
+seasons and mixed declared comparison sets. For each metric, it intersects the keys of every
+method with usable forecasts before filtering to the cohort and usable outcomes. A method
+without usable forecasts stays visible and leaves the other methods' shared keys intact. If
+only one method supports a metric, its score is an unpaired result.
+
+- `payout_errors` reports `mae` and `rmse` in dollars for finite `expected_official_usd`
+  forecasts against finite, separately sourced `official_usd` outcomes. Official money here
+  consists of position payouts and missed-cut payments. Bonuses and league weights are excluded.
+  An explicit zero can score. Both the forecast and the outcome must be known for that key.
+- `interval_coverage` reports the fraction of weighted season `points` totals within finite,
+  ordered `points_lo` and `points_hi` bounds, including both endpoints. Supply a sourced
+  `interval_level` strictly between 0 and 1, or `None` when the level is unknown. A row with a
+  declared level must match it. Legacy bounds without a row-level declaration can participate
+  when the caller establishes their level. In a nonempty completed points ledger, a player
+  without a result realizes zero. A missing or nonfinite points value on any of their results
+  leaves their total unknown. Season point MAE and RMSE remain in the existing evaluator.
+
+Both tables carry `timing`, `population`, the number of usable forecast keys per method before
+matching (`support_n`), and the number actually scored (`n`). An empty score has `status`
+`unsupported`, `n` zero, a blank `value` and a `reason` distinguishing unavailable forecasts
+or levels, disjoint support, an empty eligible intersection and unusable outcomes. The score
+counts describe the matched sample and can differ between the two tables.
+
+For #49, use an explicit forecast with known official-purse semantics, or derive
+`expected_official_usd` from matching registered PL or round-score draws whose settlement follows
+the purse-only `official_usd` convention. Average over the complete draw population for the
+event and player under the registered scope and mode. Draw rows describe starts, so use zero for
+an omitted start only when coverage and the simulated field establish a known non-start in that
+draw. Leave the expectation blank if any required draw or its official settlement is unknown or
+unsupported. A draw can have known official dollars even when its weighted points are
+unavailable. Legacy `event-base-v1` fits KFGL-eligible money and emits `expected_points`. Those
+points and the conditional share scaled by the purse do not establish an official-dollar
+expectation. Existing registered files remain valid without the optional metric fields.
+
 ## League intake (`fantasygolf.league_intake`)
 
 The league's own records (entry forms, roster states, dated swaps, playoff rosters, rules, prize
