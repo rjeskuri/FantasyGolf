@@ -69,7 +69,9 @@ def evaluate_prizes(
         [r.modelled.assign(entrant=name)[POINTS] for name, r in policy_results.items()],
         ignore_index=True,
     )
-    theirs = _opponent_points(field_rows, draws)
+    theirs = _opponent_points(
+        field_rows, draws, sparse=all(r.sparse for r in policy_results.values())
+    )
     points = pd.concat([ours, theirs], ignore_index=True) if len(theirs) else ours
     points = points.astype({"draw_id": int, "points": float})
 
@@ -85,6 +87,8 @@ def evaluate_prizes(
         )
         if reason
     }
+    if unavailable := sorted(set(points.loc[points["points"].isna(), "phase"])):
+        missing["forecasts"] = f"unavailable roster forecasts in {', '.join(unavailable)}"
     if missing:
         return PrizeResult(POINTS_ONLY, missing, points)
 
@@ -115,7 +119,10 @@ def evaluate_prizes(
 def _common_draws(policy_results: Mapping[str, PolicyResult]) -> pd.DataFrame:
     if not policy_results:
         raise ValueError("no policy results to evaluate")
-    frames = [_canonical(r.draws) for r in policy_results.values()]
+    frames = [
+        _canonical(r.event_draws if r.event_draws is not None else r.draws)
+        for r in policy_results.values()
+    ]
     if any(not frames[0].equals(f) for f in frames[1:]):
         raise ValueError("policy results must share the same league-wide draws")
     return frames[0]
@@ -145,12 +152,13 @@ def _field(opponents, policy_results, draws: pd.DataFrame) -> pd.DataFrame:
     return rows.loc[rows["event_id"].isin(set(draws["event_id"]))].reset_index(drop=True)
 
 
-def _opponent_points(rows: pd.DataFrame, draws: pd.DataFrame) -> pd.DataFrame:
-    """Per opponent, draw and phase: the drawn points of the players it held (0 when absent)."""
+def _opponent_points(rows: pd.DataFrame, draws: pd.DataFrame, *, sparse: bool) -> pd.DataFrame:
+    """Per opponent, draw and phase: points from the players it held."""
     if rows.empty:
         return pd.DataFrame(columns=POINTS)
     joined = rows.merge(draws, on=["event_id", "player_id"])
-    summed = joined.groupby(["entrant_id", "draw_id", "phase"])["points"].sum()
+    grouped = joined.groupby(["entrant_id", "draw_id", "phase"])["points"]
+    counts = grouped.count()
     pairs = rows[["entrant_id", "phase"]].drop_duplicates()
     index = pd.MultiIndex.from_tuples(
         [
@@ -160,7 +168,13 @@ def _opponent_points(rows: pd.DataFrame, draws: pd.DataFrame) -> pd.DataFrame:
         ],
         names=["entrant_id", "draw_id", "phase"],
     )
-    frame = summed.reindex(index, fill_value=0.0).astype(float).reset_index()
+    if sparse:
+        required = grouped.size().reindex(index, fill_value=0)
+    else:
+        required = rows.groupby(["entrant_id", "phase"]).size().reindex(index.droplevel("draw_id"))
+        required.index = index
+    summed = grouped.sum().reindex(index, fill_value=0.0)
+    frame = summed.where(counts.reindex(index, fill_value=0).eq(required)).reset_index()
     return frame.rename(columns={"entrant_id": "entrant"})[POINTS]
 
 

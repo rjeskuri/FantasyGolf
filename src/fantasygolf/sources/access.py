@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import json
 import os
 import re
@@ -36,7 +37,8 @@ from fantasygolf.sources.snapshots import (
 )
 
 PARSER_VERSION = "access/1"
-KINDS = ("field", "leaderboard", "membership", "routes", "purse")
+KINDS = ("field", "leaderboard", "membership", "routes", "purse", "availability")
+RECORDED_KINDS = ("routes", "availability")
 # The page queries each kind reads. A live page keeps only these, so nothing else on the page
 # (the visitor's IP address in `requestMetadata` above all) reaches the archive.
 QUERIES = {
@@ -44,7 +46,6 @@ QUERIES = {
     "leaderboard": ("leaderboard",),
     "membership": ("priorityRankings",),
     "purse": ("schedule",),
-    "routes": (),
 }
 # The first status that applies wins.
 STATUSES = ("started", "excluded", "listed", "alternate", "possible")
@@ -137,6 +138,7 @@ def run_refresh(sources: list[dict], decision_at: str, root: Path) -> int:
     """Capture, select at the cutoff, freeze and report; 0 unless the cutoff has passed and its
     frozen selection differs from what the store now holds for it. Until the cutoff passes, the
     frozen selection is provisional and each run replaces it."""
+    cutoff = _instant(decision_at, "decision_at")
     root = Path(root)
     pages = _Pages()
     try:
@@ -148,10 +150,20 @@ def run_refresh(sources: list[dict], decision_at: str, root: Path) -> int:
                 capture(root, _record(entry, response))
     finally:
         pages.close()
+
+    # Serialize selection and report publication for refreshes sharing this store.
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".refresh.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _report_refresh(sources, decision_at, cutoff, root)
+
+
+def _report_refresh(sources: list[dict], decision_at: str, cutoff: datetime, root: Path) -> int:
     records = load_records(root)
     selected = select_as_of(records, decision_at)
     # Only what was knowable at the cutoff: later captures never change a frozen selection.
     knowable = selected[selected["state"] != "unobserved"]
+    provisional = cutoff > datetime.now(UTC)
     try:
         frozen = freeze_provisional_selection(root, decision_at, knowable)
     except FileExistsError:
@@ -162,12 +174,18 @@ def run_refresh(sources: list[dict], decision_at: str, root: Path) -> int:
             file=sys.stderr,
         )
         return 1
+    coverage_path = root / "coverage" / f"{frozen.stem}.csv"
+    access_path = root / "access" / f"{frozen.stem}.csv"
+    if not provisional and coverage_path.is_file() and access_path.is_file():
+        print(f"{decision_at}: retained {frozen} and its reports")
+        return 0
+    decision_at = json.loads(frozen.read_text(encoding="utf-8"))["decision_at"]
     by_hash = {record["hash"]: record for record in records}
     names = {(entry["key"], entry["url"]): entry["source"] for entry in sources}
     coverage = _coverage(sources, records, knowable, by_hash, decision_at)
     access = _access(knowable.to_dict("records"), by_hash, names, decision_at)
-    _write_csv(root / "coverage" / f"{frozen.stem}.csv", COVERAGE_COLUMNS, coverage)
-    _write_csv(root / "access" / f"{frozen.stem}.csv", ACCESS_COLUMNS, access)
+    _write_csv(coverage_path, COVERAGE_COLUMNS, coverage, provisional)
+    _write_csv(access_path, ACCESS_COLUMNS, access, provisional)
     counts = Counter(row["disposition"] for row in coverage)
     print(f"{decision_at}: {len(sources)} sources, {len(access)} access rows, frozen {frozen}")
     print("  " + ", ".join(f"{name} {count}" for name, count in sorted(counts.items())))
@@ -197,15 +215,15 @@ def _check_source(entry, names: set) -> None:
     if not isinstance(entry.get("url"), str):
         raise ManifestError('"url" is required')
     needed = "tour" if kind == "membership" else "event"
-    if not isinstance(entry.get(needed), str) or not entry[needed]:
+    if kind != "availability" and (not isinstance(entry.get(needed), str) or not entry[needed]):
         raise ManifestError(f'a {kind} source needs "{needed}"')
     if "year" in entry and not isinstance(entry["year"], int):
         raise ManifestError('"year" must be an integer')
     replay = entry.get("replay")
     if replay is not None and not isinstance(replay, list):
         raise ManifestError('"replay" must be a list')
-    if kind == "routes" and replay is None:
-        raise ManifestError("routes are documented by hand: give a replay list")
+    if kind in RECORDED_KINDS and replay is None:
+        raise ManifestError(f"{kind} is documented by hand: give a replay list")
 
 
 def _recorded(response, folder: Path) -> dict:
@@ -215,7 +233,9 @@ def _recorded(response, folder: Path) -> dict:
     for name in ("retrieved_at", "published_at"):
         if name == "retrieved_at" or response.get(name) is not None:
             _instant(response.get(name), name)
-    verified = bool(response.get("publication_verified", False))
+    verified = response.get("publication_verified", False)
+    if not isinstance(verified, bool):
+        raise ManifestError("publication_verified must be a boolean")
     if verified and response.get("published_at") is None:
         raise ManifestError("publication_verified needs a published_at")
     status = response.get("status", 200)
@@ -247,7 +267,9 @@ def _instant(text, name: str) -> datetime:
 
 
 def _key(entry: dict) -> str:
-    """One evidence key per event and kind (per tour for membership), whatever the source."""
+    """The source's key; valid availability notices add their identity at capture."""
+    if entry["kind"] == "availability":
+        return "availability"
     if entry["kind"] == "membership":
         return f"tour:{entry['tour']}/membership"
     return f"{entry['event']}/{entry['kind']}"
@@ -255,17 +277,31 @@ def _key(entry: dict) -> str:
 
 def _record(entry: dict, response: dict) -> dict:
     status, body = response["status"], response["body"]
+    kind, key = entry["kind"], entry["key"]
+    effective_from, normalized = None, None
     state, value = "unavailable", None
     if status is not None and 200 <= status < 300 and body is not None:
         try:
-            state, value = PARSERS[entry["kind"]](_unwrap(body), entry)
+            if kind == "availability":
+                notice = _availability_notice(_unwrap(body))
+                player, reported_kind = notice["player_id"], notice["kind"]
+                moment = _instant(notice["effective_from"], "effective_from")
+                instant = moment.astimezone(UTC).isoformat()
+                key = f"{key}/{player}/{reported_kind}/{instant}"
+                replay_kind = "return" if reported_kind == "return" else "injury"
+                value = {"player_id": player, "kind": replay_kind}
+                effective_from = notice["effective_from"]
+                state, normalized = "observed", notice
+            else:
+                state, value = PARSERS[kind](_unwrap(body), entry)
+                normalized = value
         except (AttributeError, KeyError, TypeError, ValueError):
             state, value = "unavailable", None
-    stored = {"status": status, "body": body}
+    stored = {"status": status, "body": normalized if kind in RECORDED_KINDS else body}
     if response.get("error"):
         stored["error"] = response["error"]
     return {
-        "key": entry["key"],
+        "key": key,
         "source_url": entry["url"],
         "request": {"method": "GET", "url": entry["url"]},
         "response": stored,
@@ -274,9 +310,9 @@ def _record(entry: dict, response: dict) -> dict:
         "published_at": response.get("published_at"),
         "publication_verified": bool(response.get("publication_verified")),
         "retrieved_at": response["retrieved_at"],
-        "effective_from": None,
+        "effective_from": effective_from,
         "effective_to": None,
-        "parser_version": PARSER_VERSION,
+        "parser_version": "access/2" if kind in RECORDED_KINDS else PARSER_VERSION,
     }
 
 
@@ -376,17 +412,38 @@ def _membership(body, entry: dict) -> tuple[str, dict | None]:
 
 def _routes(body, entry: dict) -> tuple[str, dict]:
     """An event's documented qualification routes and hard exclusions."""
-    routes = []
-    for route in body.get("routes") or []:
-        if route.get("membership") is not None:
-            routes.append({"rule": str(route["rule"]), "membership": str(route["membership"])})
-        else:
-            routes.append({"rule": str(route["rule"]), "players": _ids(route["players"])})
-    exclusions = [
-        {"rule": str(rule["rule"]), "players": _ids(rule["players"])}
-        for rule in body.get("exclusions") or []
-    ]
-    return "observed", {"routes": routes, "exclusions": exclusions}
+    value = {"routes": [], "exclusions": []}
+    for group, rules in value.items():
+        claims = body.get(group, [])
+        if not isinstance(claims, list):
+            raise ParseError(f"{group} must be a list")
+        for claim in claims:
+            rule = claim["rule"]
+            if not isinstance(rule, str) or not rule.strip():
+                raise ParseError("a qualification claim needs a rule")
+            membership = claim.get("membership")
+            if membership is not None:
+                if group != "routes" or not isinstance(membership, str) or not membership.strip():
+                    raise ParseError("only qualification routes can name a tour code")
+                rules.append({"rule": rule.strip(), "membership": membership.strip()})
+                continue
+            players = claim["players"]
+            if not isinstance(players, list) or any(
+                type(player) not in (str, int) or not str(player).strip() for player in players
+            ):
+                raise ParseError("a qualification claim needs player IDs or a tour code")
+            rules.append({"rule": rule.strip(), "players": _ids(players)})
+    if not any(value.values()):
+        raise ParseError("no qualification rules documented")
+    return "observed", value
+
+
+def _availability_notice(body) -> dict:
+    """Keep the public notice's player, reported status and effective time only."""
+    player, kind, effective_from = body["player_id"], body["kind"], body["effective_from"]
+    if not re.fullmatch(r"[0-9]+", str(player)) or kind not in ("injury", "withdrawal", "return"):
+        raise ParseError("an availability notice needs a PGA TOUR player ID and a recognized kind")
+    return {"player_id": str(player).zfill(5), "kind": kind, "effective_from": effective_from}
 
 
 def _purse(body, entry: dict) -> tuple[str, int | None]:
@@ -445,7 +502,9 @@ def _coverage(sources, records, knowable, by_hash, decision_at: str) -> list[dic
     """One row per manifest source: what it contributed at the cutoff."""
     own = defaultdict(list)
     for record in records:
-        own[(record["key"], record["source_url"])].append(record)
+        key = record["key"]
+        source_key = "availability" if key.startswith("availability/") else key
+        own[(source_key, record["source_url"])].append(record)
     unresolved = set(knowable.loc[knowable["state"] == "unresolved", "key"])
     rows = []
     for entry in sources:
@@ -464,21 +523,24 @@ def _coverage(sources, records, knowable, by_hash, decision_at: str) -> list[dic
             rows.append({**row, "disposition": "missing"})
             continue
         # The store's own precedence, applied to this source alone.
-        chosen = select_as_of(versions, decision_at).to_dict("records")[0]
-        if chosen["state"] == "unobserved":
+        choices = select_as_of(versions, decision_at).to_dict("records")
+        available = [choice for choice in choices if choice["state"] != "unobserved"]
+        if not available:
             rows.append({**row, "disposition": "retrospective"})
             continue
+        chosen = max(available, key=lambda choice: _coverage_recency(choice, by_hash))
         record = by_hash[chosen["hash"]]
         status = record["response"].get("status")
         if chosen["state"] == "unavailable":
             disposition = "not_found" if status == 404 else "unavailable"
-        elif entry["key"] in unresolved:
+        elif chosen["key"] in unresolved:
             disposition = "conflict"
         else:
             disposition = chosen["state"]
         rows.append(
             {
                 **row,
+                "key": chosen["key"],
                 "disposition": disposition,
                 "retrieved_at": record["retrieved_at"],
                 "published_at": record["published_at"] or "",
@@ -487,6 +549,16 @@ def _coverage(sources, records, knowable, by_hash, decision_at: str) -> list[dic
             }
         )
     return rows
+
+
+def _coverage_recency(choice: dict, by_hash: dict) -> tuple:
+    """For a source with multiple notices, report its latest available evidence if any."""
+    record = by_hash[choice["hash"]]
+    retrieved = _instant(record["retrieved_at"], "retrieved_at")
+    knowable = retrieved
+    if choice["availability"] == "reconstructed":
+        knowable = _instant(record["published_at"], "published_at")
+    return choice["state"] != "unavailable", knowable, retrieved, choice["hash"]
 
 
 def _access(selected: list[dict], by_hash, names, decision_at: str) -> list[dict]:
@@ -503,7 +575,10 @@ def _access(selected: list[dict], by_hash, names, decision_at: str) -> list[dict
         return names.get((key, url), url)
 
     out = []
-    for event in sorted({key.split("/")[0] for key in rows if not key.startswith("tour:")}):
+    events = {
+        key.split("/")[0] for key in rows if key.endswith(("/field", "/leaderboard", "/routes"))
+    }
+    for event in sorted(events):
         claims: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         for players, status, basis in _claims(event, observed, source):
             for player in players:
@@ -540,8 +615,10 @@ def _claims(event: str, observed, source):
             yield players, "possible", f"{name}: {route['rule']}"
 
 
-def _write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
-    """Replace the report atomically: a temp file in the same folder, then a rename."""
+def _write_csv(path: Path, columns: list[str], rows: list[dict], provisional: bool) -> None:
+    """Publish a complete report; only a provisional report may be replaced."""
+    if not provisional and path.is_file():
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
     try:
@@ -549,10 +626,15 @@ def _write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
             writer = csv.DictWriter(handle, fieldnames=columns, restval="")
             writer.writeheader()
             writer.writerows(rows)
-        os.replace(tmp, path)
-    except BaseException:
+        if provisional:
+            os.replace(tmp, path)
+        else:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                pass
+    finally:
         Path(tmp).unlink(missing_ok=True)
-        raise
 
 
 class _Pages:

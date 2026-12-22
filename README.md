@@ -20,21 +20,35 @@ Run with `uv run fantasygolf ...`.
 
 ## Research runs
 
-A run spec names the input root (relative to the spec's folder), the method, the cutoff, the seed
-and the season's events with purse assumptions and KFGL weights:
+A run spec names the input root (relative to the spec's folder), method, cutoff, seed and scope
+events with purse assumptions and KFGL weights. Save this single-event example as
+`data/private/research/2027/run.json` beside the `inputs/` directory.
+[Data sources](docs/data-source.md#portable-baseline-inputs)
 
 ```json
-{"run_id": "incumbent-2027", "input_root": "../data", "method": "incumbent-v1",
- "cutoff": "2026-12-01", "seed": 0,
- "scope": {"events": [{"event_id": "R2027006", "start_date": "2027-01-15",
+{"run_id": "incumbent-2027-draft", "input_root": "inputs", "method": "incumbent-v1",
+ "cutoff": "2027-01-17T12:00:00-05:00", "target_season": 2027, "seed": 0, "evidence": "real",
+ "scope": {"events": [{"event_id": "R2027002", "start_date": "2027-01-21",
                        "purse": 9200000, "weight": 1.0}]}}
 ```
 
 ```sh
-uv run fantasygolf predict --manifest runs/incumbent-2027.json --output-dir reports/runs --offline
+uv run fantasygolf predict --manifest data/private/research/2027/run.json \
+    --output-dir reports/runs --offline
 ```
 
-The run registers as `reports/runs/incumbent-2027/` with `forecasts.csv`, `picks.csv` (equal
+Noon Eastern on January 17 is the provisional 2027 draft assumption. Supply the remaining-event
+scope explicitly while the league's treatment of events already underway is unconfirmed.
+The explicit target requires a cutoff with a UTC offset. Form identities use the cutoff's calendar
+date, and date-only evidence from the cutoff day is included.
+The annual fit uses seasons before 2027. Legacy specs such as `"cutoff": "2026-12-01"` without
+`target_season` keep the first season starting on or after that date and use the date as `fit_before`.
+An undated `load_inputs` call uses open-ended overrides for form names. Keep private overrides in
+the ignored input root and link its `manual/entry_form.xlsx` to the original workbook.
+The available 2024 workbook was last saved in December 2026, so it records candidates for a
+retrospective check and cannot establish which version was available at that draft.
+
+The run registers as `reports/runs/incumbent-2027-draft/` with `forecasts.csv`, `picks.csv` (equal
 forecasts go to the lower `player_id`) and `manifest.json` (input, model, rule, code and
 environment hashes, output hashes, `exploratory` or `prospective` status, the `timing` and
 `evidence` labels and the `comparison_key`). Running it again replays it and must reproduce the
@@ -43,19 +57,47 @@ the run: `"timing"` is `"preseason"` (the default: forecast at the cutoff) or `"
 (made with hindsight, such as the realized purses), and `"evidence"` is `"proxy"` (the default)
 or `"real"` when the input root's `manual/entry_form.xlsx` is that season's actual form.
 
+For a frozen draft run, set `"method": "weekly-choice-v1"` and add `"draft_evidence"` with the
+selection JSON path relative to the spec. Keep `target_season` and its offset-aware cutoff, and
+supply calendar events with `event_id`, `start_date` and `weight`. An optional `event_class` from
+the decision-time calendar (`major`, `signature_or_players`, `additional` or `regular`) sets the
+class for purse fallback and forecasts. If omitted, the run infers the class using earlier
+editions and the supplied weight. The manifest records events on or before the cutoff date as
+`already_started` and resolves remaining purses from the frozen publication, a prior matching
+edition, or the latest prior class mean. Unavailable points stay blank. Event methods write
+`event_forecasts.csv` with `player_id`, `event_id`, `p_start` and
+`expected_points`. Weekly choice also writes `weekly_choices.csv` with a `NO_START` row in each
+player-week. Replay with the same offline command and inspect `draft_evidence` in the manifest
+for selection, access and purse coverage and unresolved events.
+
 ### Backtest
 
-`backtest` takes a list of specs, runs each one (registering or replaying it) and scores every
-run whose season has payouts in its input root, on that season's scope events:
+For the 2024–2026 archived benchmark, stage the owner’s source snapshots, independent
+coverage lists and reviewed payout dispositions for each form. Use
+`"input_profile": "archived-v1"` and the owner’s prior-purse scope in each run spec.
+The profile records diagnostic timing and has its own comparison key.
+[Archive setup and manifest schema](docs/design.md#archived-training-profile)
+
+```sh
+uv run fantasygolf backtest --manifest data/private/archive-runs.json --offline \
+    --output-dir reports/archive-runs --reference data/private/frozen --ledger reports/archive-ledger
+```
+
+`backtest` registers or replays each run spec and scores it when every edition in its explicit
+scope has complete payout evidence.
 
 ```sh
 uv run fantasygolf backtest --manifest runs/backtest.json --output-dir reports/runs --offline
 ```
 
 It writes `scores.csv`, `probabilities.csv`, `reliability.csv`, `decisions.csv`,
-`common_set.csv`, `summary.csv`, `pairs.csv` and `evaluation.json` to `reports/backtest`
+`common_set.csv`, `summary.csv`, `pairs.csv`, `coverage.csv` and `evaluation.json` to `reports/backtest`
 (`--report` to change it):
 
+- `coverage.csv` records each event's payout and starter-field checks and any gap.
+  Incomplete runs are listed as unscored in `evaluation.json` and add no metric rows or samples.
+  If every run is incomplete, the metric CSVs contain headers only. A documented zero payout
+  still scores zero. DNS and missed cuts earn zero KFGL points in the evaluation.
 - Metrics: Brier score, log loss and a reliability table for every entry, cut, win, top-5 and
   top-10 probability a method gives; a missing probability is `unsupported`, never a zero. The
   registered methods forecast season points only, so their probabilities are all unsupported.
@@ -72,10 +114,10 @@ It writes `scores.csv`, `probabilities.csv`, `reliability.csv`, `decisions.csv`,
   they hold.
 - Matching: methods compared in one season, timing and evidence label must share the comparison
   key (season, events, purse assumptions and weights, entry form, scoring and availability
-  rules), else the command exits 1; a candidate one method cannot forecast is dropped for all and
-  listed in `common_set.csv` with the methods that lack him.
-- Frozen folds: a run is scored only on its own season, the first starting after its cutoff, and
-  its models read only earlier seasons, so each scored season is an expanding-window fold.
+  rules, and cutoff for an explicit target), else the command exits 1. A candidate one method
+  cannot forecast is dropped for all and listed in `common_set.csv` with the methods that lack him.
+- Frozen folds: a run is scored on its forecast season, and its models fit on earlier seasons,
+  so each scored season is an expanding-window fold.
 - Evidence: a season whose payouts were in the inputs is `exploratory`; few seasons have an
   actual entry form (`evidence: real`), so the results describe exploratory evidence, not a
   validated edge.
@@ -84,6 +126,11 @@ With `--reference DIR` (the frozen `kfgl_form_player_forecasts.csv` and `kfgl_fo
 `backtest` checks the runs against those reports instead, and writes `ledger.csv` and
 `summary.json` to `reports/reproduction` (`--ledger` to change it). `docs/design.md` (Research
 runs, Backtest evaluation) has the schemas.
+
+For a local reproduction, use dated season forms where available and label substitute forms
+`proxy`. Keep frozen references read-only and the reference and evaluation registries separate.
+Use fresh run IDs when inputs change. Check event coverage separately, compare prior purses and
+weights, and rerun offline to compare report bytes. [Local reproduction procedure](docs/design.md#local-reproduction).
 
 ### Fixed-team replay
 
@@ -116,10 +163,9 @@ change it), byte for byte the same on every replay:
 
 - Rules: `basis` is `historical` or `harmonized` (anything else exits 1); results of different
   rule versions, bases or evidence labels are never compared with each other.
-- Limits: a calendar event without payouts leaves its phase incomplete (points blank, a lower
-  bound, an infinite upper bound), never a zero or an exact total; no historical rank is given
-  without every opponent's complete total, so the report's ranks are blank; a frozen team holds
-  its slots all season, with no lineup actions.
+- Failed payout coverage or an unfilled slot leaves the phase total blank, with a lower
+  bound from known points and an infinite upper bound. Unfilled slots appear in the group report.
+  Ranks need complete opponent totals. The frozen team holds its slots all season.
 - Reconciliation: `league_replay.reconcile_envelope` checks a replay against an observed total
   and names each exception (`window_mismatch`, `scope_mismatch`, `rule_mismatch`,
   `unexplained_payment`, `actions_missing`, `outside_envelope`); a PGA-only subtotal is never
@@ -140,6 +186,9 @@ rules' groups), the entry with its dated prior actions and one proposed trade:
              "actions": [{"kind": "swap", "slot": 2, "incoming": "pgatour:...",
                           "effective_at": "2027-01-05T00:00:00-05:00",
                           "decision_at": "2027-01-04T12:00:00-05:00"}]},
+  "availability": [{"player_id": "pgatour:00001", "kind": "injury",
+                    "revealed_at": "2027-01-07T12:00:00-05:00",
+                    "effective_from": "2027-01-07T12:00:00-05:00"}],
   "trade": {"kind": "swap", "slot": 1, "incoming": "pgatour:...",
             "effective_at": "2027-01-12T00:00:00-05:00",
             "decision_at": "2027-01-10T12:00:00-05:00"}
@@ -153,22 +202,30 @@ uv run fantasygolf trade-check --manifest runs/trade.json --output-dir reports/r
 It registers (or replays) the run as `predict` does and writes `trade_check.json` to
 `reports/trade-check` (`--report` to change it): the expected gain over holding, its sd and 90%
 interval, the gain of every legal swap of the traded slot, the allowances left and the limits.
-An illegal trade (wrong group, no swap left), a timestamp without a UTC offset, a trade or prior
-action taking effect in the playoffs and a trade decided after the run's last scope event exit 1
+An illegal trade (wrong group, no swap left), a timestamp without a UTC offset, a playoff trade
+and a trade decided after the run's last scope event exit 1
 and write nothing. A `backtest` manifest
 `{"analysis": "policy_replay", "seasons": [...]}`, each season a trade-check manifest whose trade
 is ignored, replays `hold`, `immediate` and `wait` against the season's audited payouts and
 writes `policy_backtest.csv` (per season, policy and phase: realized points, against hold,
-modelled gain, label) and `policy_backtest_summary.csv` (mean and sd across seasons). Its
-recorded actions apply in date order, those dated in the playoffs when the playoffs begin, under
-the playoff allowances.
+modelled gain, label) and `policy_backtest_summary.csv` (mean and sd by policy, phase and label).
+The later of an action's decision and effective times sets its phase and when the holder
+changes. Announcements reserve allowances in that phase. Before the first playoff decision,
+replay applies predeclared playoff commitments under fresh playoff allowances. Each event credits
+the holder at its start.
+Incomplete phases leave realized totals and paired gains blank and contribute no seasons to the
+summary. The limits report names the events with gaps.
 
-Limits: decisions see only what was revealed by then, never a realized future; the scenarios
-are independent draws around the run's frozen forecasts, not a full-field simulation; the trade
-check starts from the regular roster, so playoff trades are not checked; the backtest has no
-injury evidence, so its `wait` equals `hold`; an undated prior action is assumed at the first
-decision point (`sensitivity`), and without rules no swap is evaluated (`points-only`). Neither
-label is a historical recommendation.
+Availability is optional. A revealed and effective `injury` or `withdrawal` can trigger a
+`wait` swap. A later applicable `return` restores the original forecast where one exists.
+Scenarios use independent draws around registered event forecasts or a labelled season-allocation
+approximation. Season allocation requires a known event purse and a positive total weighted
+purse. A changed holding with missing forecast coverage leaves its gain unavailable. Trade checks
+include announced regular commitments and carry that roster through any remaining playoff events.
+The forecast excludes recorded playoff actions, including those already announced.
+For a hypothetical entry, supply `rules.basis` as `harmonized` to get `sensitivity`. That label
+also applies when a missing action timestamp is set to the supplied timestamp, or to the first
+event start when both are missing. Omit rules for `points-only`. Each label has its own summary rows.
 `docs/design.md` (Policy replay) has the contracts.
 
 ### Prize forecasts
@@ -185,14 +242,14 @@ only and never a realized rank. `docs/design.md` (Prize forecasts) has the contr
 
 ## Access evidence
 
-Dated field lists, alternates, the priority ranking, qualification routes and purses are captured into an append-only store, selected at an explicit cutoff and frozen:
+Dated fields, alternates, priority rankings, purses, qualification routes and public player availability notices share an append-only evidence store. Copy `data/manual/access_sources.json` to `data/evidence/inputs/draft.json` and add recorded public evidence there. The tracked manifest can also be used directly for the scheduled PGA TOUR sources.
 
 ```sh
-uv run python -m fantasygolf.sources.access refresh --manifest data/manual/access_sources.json \
+uv run python -m fantasygolf.sources.access refresh --manifest data/evidence/inputs/draft.json \
     --decision-at 2027-01-17T12:00:00-05:00 --output-root data/evidence
 ```
 
-The cutoff needs a UTC offset. Recorded responses replay offline; sources without them are fetched live from pgatour.com, one page at a time and at least 2 s apart. Each run writes `coverage/` and `access/` CSVs next to the store. Until the cutoff has passed its selection is provisional: run the command now and rerun it as often as needed before the draft; the last run before the cutoff is the decision record, and after it the selection is final. `docs/data-source.md` describes acquisition and the January 17 refresh, `docs/design.md` the evidence contracts.
+Sources with `replay` use recorded responses. Other sources fetch public PGA TOUR pages at least 2 s apart. Rerun before the draft to update the provisional selection and its `coverage/` and `access/` reports. Once the cutoff passes, those artifacts are immutable. To replay an existing store offline, use a copy of the same manifest with `"replay": []` on every live entry and keep the source names, keys and URLs. See [acquisition and refresh](docs/data-source.md#refresh-procedure) and [the evidence contract](docs/design.md#access-and-purse-evidence-fantasygolfsourcesaccess).
 
 ## Configuration
 
