@@ -80,6 +80,7 @@ def add_set(
     validation="inspected",
     events=("open",),
     challenger_wins=False,
+    target_cutoff=None,
 ):
     """Write scored-run artifacts, including one method-only player in the archived population."""
     root = manifest.parent
@@ -87,7 +88,7 @@ def add_set(
     form = [(first_group, pid) for pid in (EXTRA, ROOKIE, ACE)] + [(first_group + 1, VETERAN)]
     groups = f"{name}-groups.csv"
     pd.DataFrame(form, columns=["group", "player_id"]).to_csv(root / groups, index=False)
-    cutoff = f"{season - 1}-12-01"
+    cutoff = f"{season - 1}-12-01" if target_cutoff is None else target_cutoff
     scope = {
         "events": [
             {"event_id": event, "start_date": f"{season}-02-{day:02}", "purse": 100, "weight": 1}
@@ -96,7 +97,12 @@ def add_set(
     }
     # The legacy research key deliberately has no population label. Distinct populations still
     # need distinct comparison sets even when their form and historical scope are identical.
-    key = sha256(json.dumps([season, form, scope], sort_keys=True).encode())
+    identity = [season, form, scope]
+    target = {}
+    if target_cutoff is not None:
+        identity.append(cutoff)
+        target["target_season"] = season
+    key = sha256(json.dumps(identity, sort_keys=True).encode())
     runs = {}
     for method in (INCUMBENT, CHALLENGER):
         run_id = f"{name}-{method}"
@@ -144,7 +150,7 @@ def add_set(
             directory / "manifest.json",
             {
                 **run_spec,
-                "spec": run_spec,
+                "spec": {**run_spec, **target},
                 "season": season,
                 "status": "prospective" if validation == "reserved" else "exploratory",
                 "comparison_key": key,
@@ -333,6 +339,101 @@ def test_append_outcomes_does_not_refit_frozen_trial(trial):
     forecast_file.write_bytes(forecast_file.read_bytes().replace(b",70,", b",71,", 1))
     with pytest.raises(ValueError):
         compare(manifest, output)
+
+
+@pytest.fixture
+def prospective_trial(trial):
+    manifest, spec, output = trial
+    add_set(
+        manifest,
+        spec,
+        "prospective",
+        season=RESERVED,
+        validation="reserved",
+        events=("open", "finale"),
+        challenger_wins=True,
+        # This precedes the opener by the cutoff's calendar date, though UTC is already Feb 1.
+        target_cutoff=f"{RESERVED}-01-31T23:30:00-05:00",
+    )
+    write_json(manifest, spec)
+    ledger = manifest.parent / spec["outcomes"]
+    outcomes(RESERVED).iloc[:0].to_csv(ledger, index=False)
+    return manifest, output, ledger
+
+
+def test_prospective_timestamp_trial_scores_appended_outcomes(prospective_trial):
+    manifest, output, ledger = prospective_trial
+    registry = manifest.parent / "registry"
+    original = snapshot(registry)
+
+    first = compare(manifest, output)
+    frozen = (output / "trial.json").read_bytes()
+    assert first.event_coverage.set_index("event_id")["outcome_status"].to_dict() == {
+        "open": "pending",
+        "finale": "pending",
+    }
+    assert first.probabilities.empty and first.decisions.empty and first.pairs.empty
+    assert first.adoption["reserved_seasons"] == []
+    assert first.adoption["reserved_points_gain"] is None
+    assert first.adoption["eligible"] is False
+    assert first.adoption["production_default"] == INCUMBENT
+
+    pd.concat([outcomes(RESERVED), outcomes(RESERVED, "finale", day=2)]).to_csv(
+        ledger, mode="a", header=False, index=False
+    )
+    second = compare(manifest, output)
+    assert second.event_coverage.set_index("event_id")["outcome_status"].to_dict() == {
+        "open": "scored",
+        "finale": "scored",
+    }
+    assert set(second.probabilities["event_id"]) == {"open", "finale"}
+    pair = row(
+        second.pairs, method=CHALLENGER, versus=INCUMBENT, validation="reserved", cohort="all"
+    )
+    # The challenger takes Ace (80 per event) instead of Rookie (20 per event).
+    assert (pair["seasons"], pair["points_diff_mean"], pair["regret_diff_mean"]) == (1, 120, -120)
+    assert second.adoption["reserved_seasons"] == [RESERVED]
+    assert second.adoption["reserved_points_gain"] == 120
+    assert second.adoption["eligible"] is True
+    assert second.adoption["production_default"] == INCUMBENT
+    assert (output / "trial.json").read_bytes() == frozen
+    assert snapshot(registry) == original
+
+
+@pytest.mark.parametrize(
+    ("incumbent_cutoff", "challenger_cutoff"),
+    [
+        pytest.param("01-31T23:30:00", "01-31T23:30:00", id="naive"),
+        pytest.param(None, "01-31T23:45:00-05:00", id="same-date-different-time"),
+        pytest.param("02-01T00:30:00+09:00", "02-01T00:30:00+09:00", id="first-event-day"),
+        pytest.param("02-02T00:30:00+09:00", "02-02T00:30:00+09:00", id="after-first-event"),
+    ],
+)
+def test_prospective_trial_rejects_invalid_cutoffs(
+    prospective_trial, incumbent_cutoff, challenger_cutoff
+):
+    manifest, output, _ = prospective_trial
+    registry = manifest.parent / "registry"
+    original = {}
+    for method, cutoff in ((INCUMBENT, incumbent_cutoff), (CHALLENGER, challenger_cutoff)):
+        if cutoff is None:
+            continue
+        path = registry / f"prospective-{method}" / "manifest.json"
+        original[path] = path.read_bytes()
+        registered = read_json(path)
+        registered["cutoff"] = registered["spec"]["cutoff"] = f"{RESERVED}-{cutoff}"
+        # Keep comparison keys identical to exercise cutoff validation independently.
+        write_json(path, registered)
+
+    with pytest.raises(ValueError):
+        compare(manifest, output)
+    assert not (output / "trial.json").exists()
+
+    # The same trial can be registered once its cutoffs are valid.
+    for path, data in original.items():
+        path.write_bytes(data)
+    report = compare(manifest, output)
+    assert row(report.event_coverage, event_id="open")["outcome_status"] == "pending"
 
 
 def test_mismatched_registered_scopes_cannot_be_paired(trial):
