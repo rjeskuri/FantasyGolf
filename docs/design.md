@@ -1620,17 +1620,22 @@ Run `fantasygolf backtest --manifest demo/comparison.json --output-dir demo/regi
 Each registration supplies `manifest.json` and hashed outputs, including `forecasts.csv` for
 season forecasts and optional `event_forecasts.csv` for event forecasts. Use null for an
 unavailable run. Groups contain `group,player_id`. Cohorts contain `season,player_id`, with
-`all` implicit. Outcomes use the evaluation columns above plus ISO `outcome_date`.
+`all` implicit. The outcome ledger requires `season`, `event_id`, `player_id`, `outcome_date`
+(ISO `YYYY-MM-DD`), `entered`, `made_cut`, `finish` and `points`, with one row per season,
+event and player. Include optional `official_usd` where known for matched payout errors.
 
 Runs in a comparison set share a comparison key, scope and decision cutoff. For explicit
 `target_season` runs, the cutoff must carry a UTC offset and is compared as an instant. Legacy
 runs use date-only cutoffs. For a reserved set, the cutoff's calendar date in its stated offset
 must be strictly before the first scoped event date.
 
-Dated outcomes mark completed events. Event targets match event/player keys across methods
-that forecast that target. Season points use the supplied KFGL-weighted event points and wait
-for every scoped event. Picks within each cohort use the common legal candidates in each
-group. `event_coverage.csv` lists pending events, and `common_set.csv` explains unavailable
+Coverage treats an event as complete as soon as it has a dated row. Supply all results for
+the full field together, and include rows for forecast non-starters with `entered=false`,
+`made_cut=false`, a blank `finish` and zero `points`. Withhold incomplete events by omitting
+their rows or leaving every `outcome_date` blank. Event targets match event/player keys across
+methods that forecast that target. Season points use the supplied KFGL-weighted event points
+and wait for every scoped event. Picks within each cohort use the common legal candidates in
+each group. `event_coverage.csv` lists pending events, and `common_set.csv` explains unavailable
 candidates. Season summaries and paired standard errors use complete group totals, one block
 per season. Timing, form evidence, population and validation define separate strata.
 
@@ -1654,12 +1659,14 @@ Changing the production default requires a documented ruling based on those crit
 Optional `source_ablations` map comparison set IDs to a base history and a file of added rounds.
 Both CSVs are hashed in `trial.json` and use `player_id`, `resolved`, `circuit`, `round_date`,
 `score` and `state`. Usable scores require verified links and the `observed` state. Provide
-`event_id` and `round` to deduplicate verified rounds. The audit uses history strictly before
-the registered cutoff's local calendar date. `source_players.csv` and `source_cohorts.csv` count
-rounds and players gaining usable evidence. `source_circuits.csv` records shared-player counts
-and transfer uncertainty, including weak overlap. For a preregistered extreme-rookie cohort,
-read its calibration in `reliability.csv`. The source tables describe input evidence, while
-historical metrics and adoption score the frozen forecasts.
+`event_id` and `round` to deduplicate verified rounds. Restrict both CSVs to the same training
+window as the registered round models. The loader only enforces the end cutoff, keeping rounds
+strictly before the registered cutoff's local calendar date. Trim earlier rounds to match the
+training start so the audit describes the fitted population. `source_players.csv` and
+`source_cohorts.csv` count rounds and players gaining usable evidence. `source_circuits.csv`
+records shared-player counts and transfer uncertainty, including weak overlap. For a
+preregistered extreme-rookie cohort, read its calibration in `reliability.csv`. The source
+tables describe input evidence, while historical metrics and adoption score the frozen forecasts.
 
 An optional `sensitivity` object names an existing `comparison_set`, `simulator` (`plackett-luce-v1`),
 `seed`, `draws`, `no_start_weight`, `choice_weights` (`player_id,event_id,weight`) and `strengths`
