@@ -196,6 +196,35 @@ def test_shared_players_recover_known_circuit_offset(offsets):
     assert means["KFT"] == pytest.approx(means["PGAT"], abs=TOLERANCE)
 
 
+@pytest.mark.parametrize(
+    "has_conflict",
+    [pytest.param(True, id="conflicting-scores"), pytest.param(False, id="exact-copy")],
+)
+def test_duplicate_physical_rounds_do_not_bias_transfer_fit(has_conflict):
+    rounds = build_rounds({"PGAT": 0.0, "KFT": 2.0, "DPWT": -1.5}, dpwt_shared=3, kft_shared=4)
+    feeder = rounds.loc[rounds["circuit"] == "KFT"].iloc[:2]
+    copies = [rounds, feeder.iloc[[0]]]
+    control = rounds
+    if has_conflict:
+        conflict = feeder.iloc[[1]].assign(score=lambda rows: rows["score"] + 14.0)
+        copies.append(conflict)
+        control = rounds.drop(conflict.index)
+
+    expected = fit_transfer(control, fit_before=FIT_BEFORE)
+    forward = pd.concat(copies, ignore_index=True)
+    reverse = forward.iloc[::-1].reset_index(drop=True)
+    fits = [fit_transfer(frame, fit_before=FIT_BEFORE) for frame in (forward, reverse)]
+
+    assert [fit.circuits.at["KFT", "offset"] for fit in fits] == pytest.approx(
+        [expected.circuits.at["KFT", "offset"]] * 2, abs=1e-10
+    )
+    for fit in fits:
+        assert fit.anchor == expected.anchor
+        pd.testing.assert_frame_equal(fit.circuits, expected.circuits)
+        pd.testing.assert_frame_equal(fit.covariance, expected.covariance)
+        assert fit.round_sd == pytest.approx(expected.round_sd)
+
+
 def test_unresolved_and_unavailable_rows_never_fit_an_offset():
     offsets = {"PGAT": 0.0, "KFT": 2.0, "DPWT": -1.5}
     rounds = build_rounds(offsets)
