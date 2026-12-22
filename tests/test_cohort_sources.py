@@ -96,11 +96,13 @@ from functools import cache
 from pathlib import Path
 
 import httpx
+from pandas.testing import assert_frame_equal
 
+from fantasygolf.circuit_transfer import fit_transfer
 from fantasygolf.fetch import PoliteClient, RawCache
 from fantasygolf.sources.cohorts import CoverageReport, collect_cohorts
 from fantasygolf.sources.pgatour.endpoints import ENDPOINTS, GRAPHQL_URL
-from fantasygolf.sources.snapshots import load_records
+from fantasygolf.sources.snapshots import capture, load_records
 
 FIXTURES = Path(__file__).parent / "fixtures" / "cohorts"
 MANIFEST = FIXTURES / "manifest.json"
@@ -111,6 +113,7 @@ REGIONAL = f"{SITE}/college/results/cr-2024"
 FINAL = f"{SITE}/college/results/cr-2024-b"
 FEEDER_ENTRIES = f"{SITE}/feeder/entries/2025"
 FEEDER_OPEN = f"{SITE}/feeder/results/fd-2025-a"
+IDENTITY = f"{SITE}/identity/links"
 EARNINGS = f"{SITE}/pga/earnings/2026"
 T1 = "2026-12-01T10:00:00+00:00"
 T2 = "2026-12-02T10:00:00+00:00"
@@ -620,6 +623,252 @@ def player_identifiers() -> set[str]:
     return found
 
 
+def transfer_rows(run: Run, decision_at: str = T1):
+    return replay_transfer(run.out, run.snapshots, decision_at)
+
+
+def replay_transfer(out: Path, snapshots: Path, decision_at: str = T1):
+    # Import at the point of use so the existing acquisition cases still run before #80.
+    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
+
+    return transfer_view(
+        load_rows(out / "members.json"),
+        load_rows(out / "rounds.json"),
+        decision_at=decision_at,
+        records=load_records(snapshots),
+    )
+
+
+def test_complete_cohort_exports_transfer_ready_rounds(tmp_path):
+    sources = json.loads(MANIFEST.read_text(encoding="utf-8"))["sources"]
+    supplement = f"{SITE}/amateur/entries/2024-supplement"
+    sources += [
+        {
+            "id": "amateur-supplement",
+            "kind": "entries",
+            "cohort": "amateur-2024",
+            "circuit": "amateur",
+            "url": supplement,
+        },
+        {"id": "unsupported-college-results", "kind": "golfstat_results", "url": UNSUPPORTED_URL},
+    ]
+    run = collect(
+        tmp_path,
+        sources=sources,
+        server=Recorded(
+            {IDENTITY: (200, body("bodies/transfer_identity_2025.json")), supplement: (404, {})}
+        ),
+    )
+
+    assert member_view(run.out) == {
+        **BASE_MEMBERS,
+        ("feeder-2025", "kft:3001"): ("linked", "pgatour:90001"),
+        ("feeder-2025", "kft:3002"): ("ambiguous", None),
+    }
+    coverage = json.loads((run.out / "coverage.json").read_text(encoding="utf-8"))
+    assert {
+        cohort: row["entry_sources_without_evidence"] for cohort, row in coverage["cohorts"].items()
+    } == {"college-2024": [], "amateur-2024": ["amateur-supplement"], "feeder-2025": []}
+    sources_by_id = {source["id"]: source for source in coverage["sources"]}
+    unsupported = sources_by_id["unsupported-college-results"]
+    assert unsupported["disposition"] == "unsupported"
+    assert unsupported["status"] is None and unsupported["hash"] is None
+    assert UNSUPPORTED_URL not in run.server.requested
+
+    rows = transfer_rows(run)
+    feeder = rows.loc[rows["resolved"] & rows["circuit"].eq("feeder")].sort_values("round")
+    assert list(feeder["round"]) == [1, 2, 3, 4]
+    assert list(feeder["score"]) == [68, 67, 70, 69]
+    dates = ["2025-06-27", "2025-06-28", "2025-06-29", "2025-06-30"]
+    assert list(feeder["round_date"].astype(str)) == dates
+    assert set(feeder["player_id"]) == {"pgatour:90001"}
+    assert set(feeder["cohort"]) == {"feeder-2025"}
+    assert set(feeder["event_id"]) == {"fd-2025-a"}
+    assert set(feeder["course"]) == {"Mesa Verde CC"}
+    assert set(feeder["state"]) == {"observed"}
+    feeder_evidence = {
+        sources_by_id[source]["evidence_hash"]
+        for source in ("feeder-entries-2025", "identity-links", "feeder-open-2025")
+    }
+    assert all(feeder_evidence <= set(hashes) for hashes in feeder["snapshot_hashes"])
+    model = fit_transfer(rows, fit_before="2025-07-01")
+    assert model.circuits["shared_players"].to_dict() == {"amateur": 0, "college": 1, "feeder": 1}
+
+
+def test_cohort_membership_survives_removed_future_earnings(tmp_path):
+    baseline = collect(tmp_path / "baseline")
+    assert dispositions(baseline.report)["pga-earnings-2026"] == "acquired"
+    sources = json.loads(MANIFEST.read_text(encoding="utf-8"))["sources"]
+    non_earner = ("college-2024", "ncaa:1002")  # 90002, explicitly zero on the money list
+    unmatched = ("college-2024", "ncaa:1005")  # roster only: no round, link or money-list row
+    without = collect(
+        tmp_path / "no-earnings", sources=[s for s in sources if s["id"] != "pga-earnings-2026"]
+    )
+    assert "pga-earnings-2026" not in dispositions(without.report)
+    restated = {
+        "season": 2026,
+        "players": [
+            {"pgatour_id": "pgatour:90002", "earnings": 2300000},
+            {"pgatour_id": "pgatour:90999", "earnings": 400000},
+        ],
+    }
+    changed = collect(tmp_path / "restated-earnings", server=Recorded({EARNINGS: (200, restated)}))
+    assert dispositions(changed.report)["pga-earnings-2026"] == "acquired"
+    for run in (baseline, without, changed):
+        members = member_view(run.out)
+        assert members == BASE_MEMBERS
+        assert members[non_earner] == ("linked", "pgatour:90002")
+        assert members[unmatched] == ("unlinked", None)
+        assert run.report.cohorts["college-2024"]["members"] == 5
+    for run in (without, changed):
+        # The full views include dates, link states, scores and recorded round provenance.
+        for name in ("members.json", "rounds.json"):
+            assert load_rows(run.out / name) == load_rows(baseline.out / name)
+        assert run.report.cohorts == baseline.report.cohorts
+    expected = transfer_rows(baseline)
+    for run in (without, changed):
+        assert_frame_equal(transfer_rows(run), expected)
+
+
+def test_historical_cohort_view_requires_available_evidence(tmp_path):
+    urls = {CLASS, REGIONAL, FEEDER_ENTRIES, FEEDER_OPEN, IDENTITY}
+    sources = [
+        source
+        for source in json.loads(MANIFEST.read_text(encoding="utf-8"))["sources"]
+        if source["url"] in urls
+    ]
+    links = (200, body("bodies/transfer_identity_2025.json"))
+    # Every listed date is in 2025 or earlier. Vary which evidence was still missing at T2.
+    for late_url, early_circuits, fitted_circuits in (
+        (CLASS, {"feeder"}, {"feeder"}),
+        (IDENTITY, {"college", "feeder"}, set()),
+        (FEEDER_OPEN, {"college"}, {"college"}),
+    ):
+        root = tmp_path / late_url.split("/")[-1]
+        collect(root, sources=sources, server=Recorded({IDENTITY: links, late_url: (404, {})}))
+        run = collect(root, sources=sources, server=Recorded({IDENTITY: links}), retrieved_at=T3)
+
+        early = transfer_rows(run, T2)
+        assert set(early["circuit"]) == early_circuits, late_url
+        if late_url == IDENTITY:
+            assert early["player_id"].isna().all()
+            assert not early["resolved"].any()
+        early_fit = fit_transfer(early, fit_before="2026-12-02")
+        assert set(early_fit.circuits.index) == fitted_circuits, late_url
+        assert early_fit.circuits["shared_players"].sum() == 0, late_url
+
+        # The same stored evidence supports the later decision precisely at retrieval.
+        # Express that instant with a different offset to exercise timestamp comparison.
+        later = transfer_rows(run, "2026-12-03T19:00:00+09:00")
+        assert set(later["circuit"]) == {"college", "feeder"}, late_url
+        later_fit = fit_transfer(later, fit_before="2026-12-03")
+        assert later_fit.circuits["shared_players"].to_dict() == {"college": 1, "feeder": 1}
+
+        if late_url == FEEDER_OPEN:
+            # A source's claim of early publication is insufficient until independently verified.
+            acquired = next(
+                r
+                for r in load_records(run.snapshots)
+                if r["source_url"] == FEEDER_OPEN and r["state"] == "observed"
+            )
+            archive = {
+                key: value
+                for key, value in acquired.items()
+                if key not in {"hash", "request_sha256", "response_sha256"}
+            }
+            archive["published_at"] = T1
+            capture(run.snapshots, archive)
+            assert set(transfer_rows(run, T2)["circuit"]) == {"college"}
+            verified = capture(run.snapshots, {**archive, "publication_verified": True})
+            rebuilt = transfer_rows(run, T2)
+            feeder = rebuilt.loc[rebuilt["circuit"].eq("feeder")]
+            assert len(feeder) == 6
+            assert all(verified in hashes for hashes in feeder["snapshot_hashes"])
+            rebuilt_fit = fit_transfer(rebuilt, fit_before="2026-12-02")
+            assert rebuilt_fit.circuits["shared_players"].to_dict() == {"college": 1, "feeder": 1}
+
+    # Capturing an outcome or link early does not make its future date eligible.
+    captured = collect(
+        tmp_path / "dated-facts",
+        sources=sources,
+        server=Recorded({IDENTITY: links}),
+        retrieved_at="2025-06-29T18:00:00+00:00",
+    )
+    for cutoff, linked, feeder_rounds in (
+        ("2025-06-29T23:59:59+00:00", False, {1, 2, 3}),
+        ("2025-06-30T23:59:59+00:00", True, {1, 2, 3, 4}),
+    ):
+        rows = transfer_rows(captured, cutoff)
+        assert ("pgatour:90002" in set(rows["player_id"].dropna())) == linked
+        assert set(rows.loc[rows["event_id"].eq("fd-2025-a"), "round"]) == feeder_rounds
+
+
+def test_unavailable_rounds_and_ambiguous_links_stay_out_of_fit(tmp_path):
+    roster = recorded_body(FEEDER_ENTRIES)
+    roster["players"].append({"id": "pgatour:90100", "name": "Jules Rennick"})
+    results = recorded_body(FEEDER_OPEN)
+    results["event"].pop("course")
+    results["players"][0]["rounds"][3]["score"] = "WD"
+    results["players"].append(
+        {"id": "pgatour:90100", "rounds": [{"round": 1, "date": "2025-06-27", "score": 73}]}
+    )
+    links = body("bodies/transfer_identity_2025.json")
+    responses = {FEEDER_ENTRIES: (200, roster), FEEDER_OPEN: (200, results), IDENTITY: (200, links)}
+    first = collect(tmp_path, server=Recorded(responses))
+
+    members = member_view(first.out)
+    assert members[("college-2024", "ncaa:1003")] == ("ambiguous", None)  # candidate only
+    assert members[("feeder-2025", "kft:3002")] == ("ambiguous", None)  # conflicting confirmations
+    assert members[("feeder-2025", "pgatour:90100")] == ("linked", "pgatour:90100")  # source ID
+    assert cohort_rounds(first.report, "feeder-2025") == (3, 3, 6, 1)
+
+    # One member gains a confirmation while another loses one. The gain is one even though
+    # the total number linked in this cohort has not changed.
+    revised = {
+        "links": [link for link in links["links"] if link["source_player_id"] != "ncaa:1002"]
+    }
+    revised["links"].append(
+        {
+            "source_player_id": "ncaa:1003",
+            "pgatour_id": "pgatour:90001",
+            "status": "confirmed",
+            "known_on": "2025-06-01",
+        }
+    )
+    followup = {**responses, IDENTITY: (200, revised)}
+    second = collect(tmp_path, retrieved_at=T2, server=Recorded(followup))
+    coverage = json.loads((second.out / "coverage.json").read_text(encoding="utf-8"))["cohorts"]
+    assert coverage["college-2024"]["linked"] == first.report.cohorts["college-2024"]["linked"] == 2
+    assert {cohort: row.get("new_links") for cohort, row in coverage.items()} == {
+        "amateur-2024": 0,
+        "college-2024": 1,
+        "feeder-2025": 0,
+    }
+    repeated = collect(tmp_path, retrieved_at=T3, server=Recorded(followup))
+    assert repeated.report.cohorts["college-2024"]["new_links"] == 0
+
+    # The first decision is reproducible after the confirmations change.
+    rows = transfer_rows(repeated, T1)
+    unresolved_scores = rows.loc[~rows["resolved"] & rows["state"].eq("observed")]
+    assert unresolved_scores["player_id"].isna().all()
+    assert set(zip(unresolved_scores["event_id"], unresolved_scores["score"], strict=True)) == {
+        ("cr-2024", 69),
+        ("cr-2024", 72),
+        ("cr-2024", 73),
+        ("am-2024", 79),
+        ("fd-2025-a", 74),
+        ("fd-2025-a", 75),
+    }
+    missing = rows.loc[rows["state"].eq("unavailable")]
+    assert len(missing) == 5 and missing["score"].isna().all()
+    direct = rows.loc[rows["player_id"].eq("pgatour:90100")]
+    assert len(direct) == 1 and direct["resolved"].all() and direct["course"].isna().all()
+    model = fit_transfer(rows, fit_before="2025-07-01")
+    expected_fit = fit_transfer(rows.loc[rows["score"].notna()], fit_before="2025-07-01")
+    assert model.circuits["shared_players"].to_dict() == {"amateur": 0, "college": 1, "feeder": 1}
+    assert_frame_equal(model.circuits, expected_fit.circuits)
+
+
 def test_cohort_is_selected_before_future_earnings(tmp_path):
     baseline = collect(tmp_path / "baseline")
 
@@ -904,6 +1153,30 @@ def test_outputs_carry_only_minimal_identity_fields(tmp_path):
     assert record["response"] is None
     assert record["value"]["raw_sha256"] == served_sha256(exposed)
 
+    # A remote error can echo private text, and a listed non-score can carry a scorer's note.
+    # Neither text is needed to retain the corresponding unavailable source or round.
+    echoed = "contact avery.quill@example.test (born 2005-02-11)"
+    note = "WD; scorer's internal note: Cedar Falls Synthetic"
+    results = recorded_body(REGIONAL)
+    results["players"][0]["rounds"][0]["score"] = note
+    third = collect(
+        base,
+        retrieved_at=T3,
+        server=Recorded(
+            {CLASS: (200, {"errors": [{"message": echoed}]}), REGIONAL: (200, results)}
+        ),
+    )
+    assert dispositions(third.report)["college-class-2024"] == "unavailable"
+    assert member_view(third.out) == BASE_MEMBERS
+    assert cohort_rounds(third.report, "college-2024") == (5, 3, 7, 4)
+    files = output_files(third.out) | output_files(third.snapshots)
+    assert leaks(files) == {}
+    assert all(
+        echoed.encode() not in value and note.encode() not in value for value in files.values()
+    )
+    transfer = transfer_rows(third, T3).to_json()
+    assert leaks({"transfer view": transfer.encode()}) == {}
+
 
 def test_default_client_keeps_no_full_bodies(tmp_path, monkeypatch):
     # The default client, offline: every httpx client built without a transport gets the
@@ -1096,3 +1369,413 @@ def test_pgatour_rounds_without_a_score_stay_missing(tmp_path):
     assert stored[hashes["masters-2024"]]["value"]["raw_sha256"] == served_sha256(masters)
     assert stored[hashes["genesis-2023"]]["response"] is None
     assert stored[hashes["genesis-2023"]]["value"]["raw_sha256"] == served_sha256(broken)
+
+
+SYN_NCAA = "ncaa:syn-entrant"
+SYN_PGAT = "pgatour:990081"
+SYN_LINK = (
+    {"id": "syn-link", "kind": "identity", "url": f"{SITE}/syn-links"},
+    {
+        "links": [
+            {
+                "source_player_id": SYN_NCAA,
+                "pgatour_id": SYN_PGAT,
+                "status": "confirmed",
+                "known_on": "2024-05-01",
+            }
+        ]
+    },
+)
+
+
+def synthetic_roster(cohort, *player_ids):
+    return (
+        {"id": cohort, "kind": "entries", "cohort": cohort, "url": f"{SITE}/{cohort}"},
+        {"known_on": "2024-05-01", "players": [{"id": pid} for pid in player_ids]},
+    )
+
+
+def synthetic_event(source_id, event_id, player_id, *rounds, url):
+    return (
+        {"id": source_id, "kind": "rounds", "circuit": "college", "url": url},
+        {
+            "event": {"id": event_id},
+            "players": [
+                {
+                    "id": player_id,
+                    "rounds": [
+                        {"round": number, "date": day, "score": score}
+                        for number, day, score in rounds
+                    ],
+                }
+            ],
+        },
+    )
+
+
+def collect_recordings(root: Path, *recordings, retrieved_at=T1) -> CoverageReport:
+    sources = []
+    for source, payload in recordings:
+        filename = f"{source['id']}.json"
+        (root / filename).write_text(json.dumps(payload), encoding="utf-8")
+        sources.append({**source, "recorded_file": filename})
+    manifest = root / "manifest.json"
+    manifest.write_text(json.dumps({"as_of": "2025-06-30", "sources": sources}), encoding="utf-8")
+    return collect_cohorts(manifest, root / "snapshots", root / "out", retrieved_at=retrieved_at)
+
+
+def test_roster_aliases_share_one_observed_round_per_cohort(tmp_path):
+    report = collect_recordings(
+        tmp_path,
+        synthetic_roster("syn-college", SYN_NCAA, SYN_PGAT),
+        synthetic_roster("syn-invitational", SYN_PGAT),
+        SYN_LINK,
+        synthetic_event(
+            "syn-official", "syn-regional", SYN_PGAT, (1, "2024-05-20", 71), url=f"{SITE}/official"
+        ),
+    )
+    out = tmp_path / "out"
+    assert member_view(out) == {
+        ("syn-college", SYN_NCAA): ("linked", SYN_PGAT),
+        ("syn-college", SYN_PGAT): ("linked", SYN_PGAT),
+        ("syn-invitational", SYN_PGAT): ("linked", SYN_PGAT),
+    }
+
+    fields = ["cohort", "player_id", "event_id", "round", "score", "resolved"]
+    rounds = replay_transfer(out, tmp_path / "snapshots")[fields]
+    coverage = {
+        cohort: tuple(row[field] for field in ("members", "observed_rounds", "new_rounds"))
+        for cohort, row in report.cohorts.items()
+    }
+    assert (coverage, sorted(rounds.itertuples(index=False, name=None))) == (
+        {"syn-college": (2, 1, 1), "syn-invitational": (1, 1, 1)},
+        [
+            ("syn-college", SYN_PGAT, "syn-regional", 1, 71, True),
+            ("syn-invitational", SYN_PGAT, "syn-regional", 1, 71, True),
+        ],
+    )
+
+
+def test_official_copy_of_previously_observed_round_gains_nothing(tmp_path):
+    roster = synthetic_roster("syn-college", SYN_NCAA)
+    listed_round = (1, "2024-05-20", 71)
+    original = synthetic_event(
+        "syn-original", "syn-regional", SYN_NCAA, listed_round, url=f"{SITE}/college-results"
+    )
+    official = synthetic_event(
+        "syn-official", "syn-regional", SYN_PGAT, listed_round, url=f"{SITE}/official"
+    )
+    expanded = synthetic_event(
+        "syn-official",
+        "syn-regional",
+        SYN_PGAT,
+        listed_round,
+        (2, "2024-05-21", 69),
+        url=f"{SITE}/official",
+    )
+    baseline = collect_recordings(tmp_path, roster, SYN_LINK, original)
+    with_official = collect_recordings(
+        tmp_path, roster, SYN_LINK, original, official, retrieved_at=T2
+    )
+    with_extra_round = collect_recordings(
+        tmp_path, roster, SYN_LINK, original, expanded, retrieved_at=T3
+    )
+
+    assert [
+        (row["observed_rounds"], row["new_rounds"])
+        for report in (baseline, with_official, with_extra_round)
+        for row in report.cohorts.values()
+    ] == [(1, 1), (1, 0), (2, 1)]
+
+
+def test_recorded_graphql_errors_keep_previous_successful_rounds(tmp_path):
+    source = {
+        "id": "syn-feeder",
+        "kind": "pgatour_past_results",
+        "tournament_id": "R2025901",
+        "year": 20250,
+        "known_on": "2025-05-18",
+        "circuit": "feeder",
+    }
+    players = [{"player": {"id": "990082"}, "rounds": [{"score": "72"}]}]
+    first = collect_recordings(
+        tmp_path,
+        (source, {"data": {"tournamentPastResults": {"id": "R2025901", "players": players}}}),
+    )
+    good_hash = first.sources[0]["hash"]
+    out, snapshots = tmp_path / "out", tmp_path / "snapshots"
+    expected = {("pgatour:990082", "feeder", "R2025901", 1, None, "2025-05-18", 72, "observed")}
+    assert round_view(out) == expected
+
+    error_text = "synthetic upstream error detail"
+    valid_empty = {"data": {"tournamentPastResults": {"id": "R2025901", "players": []}}}
+    failed = collect_recordings(
+        tmp_path, (source, {**valid_empty, "errors": [{"message": error_text}]}), retrieved_at=T2
+    )
+    entry = failed.sources[0]
+    failure_record = next(r for r in load_records(snapshots) if r["hash"] == entry["hash"])
+    retained = round_view(out)
+
+    assert all(
+        error_text.encode() not in content
+        for root in (out, snapshots)
+        for content in output_files(root).values()
+    )
+    healthy = collect_recordings(tmp_path, (source, valid_empty), retrieved_at=T3)
+    assert (healthy.sources[0]["disposition"], round_view(out)) == ("acquired", set())
+
+    assert (entry["disposition"], entry["evidence_hash"], failure_record["response"], retained) == (
+        "unavailable",
+        good_hash,
+        None,
+        expected,
+    )
+
+
+def test_distinct_recorded_events_share_a_published_url(tmp_path):
+    published_url = f"{SITE}/college-results/two-events"
+    report = collect_recordings(
+        tmp_path,
+        synthetic_roster("syn-college", SYN_PGAT),
+        synthetic_event(
+            "syn-qualifier-file",
+            "syn-qualifier",
+            SYN_PGAT,
+            (1, "2024-05-20", 71),
+            url=published_url,
+        ),
+        synthetic_event(
+            "syn-final-file", "syn-final", SYN_PGAT, (1, "2024-05-22", 68), url=published_url
+        ),
+    )
+    out = tmp_path / "out"
+    event_sources = {s["id"]: s["hash"] for s in report.sources if s["kind"] == "rounds"}
+    written = {
+        (row["event_id"], row["score"], row["source_hash"])
+        for row in load_rows(out / "rounds.json")
+    }
+    replay = replay_transfer(out, tmp_path / "snapshots")
+    assert (written, sorted(zip(replay["event_id"], replay["score"], strict=True))) == (
+        {
+            ("syn-qualifier", 71, event_sources["syn-qualifier-file"]),
+            ("syn-final", 68, event_sources["syn-final-file"]),
+        },
+        [("syn-final", 68), ("syn-qualifier", 71)],
+    )
+
+
+def capture_legacy_recordings(snapshots, *recordings):
+    for source, payload in recordings:
+        url = source["url"]
+        capture(
+            snapshots,
+            {
+                "key": f"cohorts/{source['kind']}/{url}",
+                "source_url": url,
+                "request": {"method": "GET", "url": url},
+                "response": payload,
+                "value": {"disposition": "acquired", "raw_sha256": served_sha256(payload)},
+                "state": "observed",
+                "published_at": None,
+                "publication_verified": False,
+                "retrieved_at": T1,
+                "effective_from": None,
+                "effective_to": None,
+                "parser_version": "cohorts/2",
+            },
+        )
+
+
+def test_legacy_manifest_replay_survives_later_event_from_same_url(tmp_path):
+    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
+
+    published_url = f"{SITE}/college-results/two-events"
+    roster = synthetic_roster("syn-college", SYN_PGAT)
+    original_event = synthetic_event(
+        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2024-05-20", 71), url=published_url
+    )
+    original_manifest = tmp_path / "original-manifest.json"
+    original_manifest.write_text(
+        json.dumps({"as_of": "2025-06-30", "sources": [roster[0], original_event[0]]}),
+        encoding="utf-8",
+    )
+    snapshots = tmp_path / "snapshots"
+    capture_legacy_recordings(snapshots, roster, original_event)
+
+    def replay():
+        return transfer_view(
+            [],
+            [],
+            decision_at=T1,
+            records=load_records(snapshots),
+            source_manifest=original_manifest,
+        )
+
+    before = replay()
+    fields = ["cohort", "source_player_id", "player_id", "event_id", "round", "score"]
+    assert list(before[fields].itertuples(index=False, name=None)) == [
+        ("syn-college", SYN_PGAT, SYN_PGAT, "syn-qualifier", 1, 71)
+    ]
+
+    later_event = synthetic_event(
+        "syn-final-file", "syn-final", SYN_PGAT, (1, "2024-05-22", 68), url=published_url
+    )
+    collect_recordings(tmp_path, roster, later_event, retrieved_at=T2)
+    assert replay_transfer(tmp_path / "out", snapshots, T2)["event_id"].tolist() == ["syn-final"]
+
+    assert_frame_equal(replay(), before)
+
+
+def test_final_only_replay_cannot_claim_legacy_qualifier_from_same_url(tmp_path):
+    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
+
+    snapshots = tmp_path / "snapshots"
+    published_url = f"{SITE}/college-results/two-events"
+    roster = synthetic_roster("syn-college", SYN_PGAT)
+    qualifier = synthetic_event(
+        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2025-06-28", 71), url=published_url
+    )
+    original_manifest = tmp_path / "original-manifest.json"
+    original_manifest.write_text(
+        json.dumps({"as_of": "2025-06-30", "sources": [roster[0], qualifier[0]]}),
+        encoding="utf-8",
+    )
+    capture_legacy_recordings(snapshots, roster, qualifier)
+
+    corrected_qualifier = synthetic_event(
+        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2025-06-28", 70), url=published_url
+    )
+    collect_recordings(tmp_path, roster, corrected_qualifier, retrieved_at=T2)
+    final = synthetic_event(
+        "syn-final-file",
+        "syn-final",
+        SYN_PGAT,
+        (1, "2025-06-30", 68),
+        (2, "2025-07-01", 69),
+        url=published_url,
+    )
+    collect_recordings(tmp_path, roster, final, retrieved_at=T3)
+
+    fields = ["event_id", "round", "score"]
+    records = load_records(snapshots)
+    for cutoff, score in ((T1, 71), (T2, 70), (T3, 70)):
+        replay = transfer_view(
+            [], [], decision_at=cutoff, records=records, source_manifest=original_manifest
+        )
+        assert list(replay[fields].itertuples(index=False, name=None)) == [
+            ("syn-qualifier", 1, score)
+        ]
+
+    out = tmp_path / "out"
+    # Only the final's cutoff-day round enters the final export, starting at its own retrieval.
+    for cutoff, expected in ((T3, [("syn-final", 1, 68)]), (T2, []), (T1, [])):
+        replay = replay_transfer(out, snapshots, cutoff)
+        assert list(replay[fields].itertuples(index=False, name=None)) == expected, cutoff
+
+
+def test_alias_conflict_and_correction_update_member_coverage_and_gains(tmp_path):
+    invitational_alias = "college:syn-invitational-entrant"
+    link_source, link_payload = SYN_LINK
+    (college_link,) = link_payload["links"]
+    links = (
+        link_source,
+        {"links": [college_link, {**college_link, "source_player_id": invitational_alias}]},
+    )
+    college = synthetic_roster("syn-college", SYN_NCAA)
+    invitational = synthetic_roster("syn-invitational", invitational_alias)
+    regional = synthetic_event(
+        "syn-college-results",
+        "syn-regional",
+        SYN_NCAA,
+        (1, "2024-05-20", 71),
+        url=f"{SITE}/college-results",
+    )
+    fields = (
+        "members_with_rounds",
+        "observed_rounds",
+        "missing_rounds",
+        "conflicting_rounds",
+        "new_rounds",
+    )
+    coverage = {}
+    # The second collection reads the conflicting outputs when it computes gains.
+    for phase, score, retrieved_at in (("conflicting", 73, T1), ("corrected", 71, T2)):
+        invitational_results = synthetic_event(
+            "syn-invitational-results",
+            "syn-regional",
+            invitational_alias,
+            (1, "2024-05-20", score),
+            url=f"{SITE}/invitational-results",
+        )
+        report = collect_recordings(
+            tmp_path,
+            college,
+            invitational,
+            links,
+            regional,
+            invitational_results,
+            retrieved_at=retrieved_at,
+        )
+        for member in load_rows(tmp_path / "out" / "members.json"):
+            cohort = member["cohort"]
+            coverage[phase, cohort] = {
+                "member_rounds": (member["observed_rounds"], member["missing_rounds"]),
+                **{field: report.cohorts[cohort][field] for field in fields},
+            }
+
+    conflicting = {
+        "member_rounds": (0, 1),
+        "members_with_rounds": 0,
+        "observed_rounds": 0,
+        "missing_rounds": 1,
+        "conflicting_rounds": 1,
+        "new_rounds": 0,
+    }
+    corrected = {
+        "member_rounds": (1, 0),
+        "members_with_rounds": 1,
+        "observed_rounds": 1,
+        "missing_rounds": 0,
+        "conflicting_rounds": 0,
+        "new_rounds": 1,
+    }
+    assert coverage == {
+        ("conflicting", "syn-college"): conflicting,
+        ("conflicting", "syn-invitational"): conflicting,
+        ("corrected", "syn-college"): corrected,
+        ("corrected", "syn-invitational"): corrected,
+    }
+
+
+def test_cohort_replay_ignores_unrelated_unavailable_snapshot(tmp_path):
+    collect_recordings(
+        tmp_path,
+        synthetic_roster("syn-college", SYN_PGAT),
+        synthetic_event(
+            "syn-official", "syn-regional", SYN_PGAT, (1, "2024-05-20", 71), url=f"{SITE}/official"
+        ),
+    )
+    out, snapshots = tmp_path / "out", tmp_path / "snapshots"
+    before = replay_transfer(out, snapshots)
+    assert before["score"].tolist() == [71]
+
+    url = f"{SITE}/availability"
+    capture(
+        snapshots,
+        {
+            "key": f"availability/{SYN_PGAT}",
+            "source_url": url,
+            "request": {"method": "GET", "url": url},
+            "response": {"status": 404, "body": None},
+            "value": None,
+            "state": "unavailable",
+            "published_at": None,
+            "publication_verified": False,
+            "retrieved_at": T1,
+            "effective_from": None,
+            "effective_to": None,
+            "parser_version": "access/2",
+        },
+    )
+
+    assert_frame_equal(replay_transfer(out, snapshots), before)
