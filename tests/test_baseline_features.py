@@ -124,6 +124,7 @@ MASKED = [
     "lag2_share_bps",
     "rolling_share_bps",
     "prior_total",
+    "recent_rounds",
     "college_strength",
     "age_centered",
 ]
@@ -759,6 +760,35 @@ def test_keep_nonreturner_without_zero_filling_missing_coverage():
 # --- strict as of and evidence ------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("table_state", ["absent", "empty"])
+@pytest.mark.parametrize("mode", MODES)
+def test_build_features_without_strokes_gained_table(tmp_path, table_state, mode):
+    from fantasygolf.research_inputs import load_inputs
+    from test_research_inputs import BRYN, JON_NEW, build_root
+
+    table = ("main.season_stats",)
+    root = build_root(
+        tmp_path / "data",
+        drop=table if table_state == "absent" else (),
+        empty=table if table_state == "empty" else (),
+    )
+    result = build_features(load_inputs(root), decision_at="2026-12-02", mode=mode)
+
+    features = keyed(result, "features")
+    assert set(FEATURES) <= set(features.columns)
+    assert {(2027, BRYN), (2027, JON_NEW)} <= set(features.index)
+    check(
+        features.loc[(2027, JON_NEW)],
+        {"age_centered": age("1999-09-14", 2027) - 32},
+        "Jon Avery 2027",
+    )
+    if mode == "strict-as-of":
+        assert features["recent_rounds"].isna().all()
+    else:
+        assert features["recent_rounds"].eq(0).fillna(False).all()
+    assert keyed(result, "evidence")["recent_rounds"].eq(False).fillna(False).all()
+
+
 def test_strict_as_of_leaves_missing_evidence_unknown():
     incumbent, strict = (build(fixture(unavailable={2023}), mode=m) for m in MODES)
     # Without 2023 payouts the incumbent fills ava's 2023 lag with 0 and marks it imputed.
@@ -802,17 +832,23 @@ def test_strict_as_of_leaves_missing_evidence_unknown():
     check(row(strict, "features", 2024, "cal"), {"lag1_share_bps": 0}, "strict cal 2024")
     check(
         row(strict, "features", 2024, "ben"),
-        {"prior_total": 95 / 115, "rolling_share_bps": 6500 / 7},
+        {"prior_total": 95 / 115, "rolling_share_bps": 6500 / 7, "recent_rounds": math.log1p(90)},
         "strict ben 2024",
     )
     check(
         row(strict, "features", 2024, "fay"),
-        {"age_missing": 1, "age_centered": None, "age_after_36": None, "prior_total": None},
+        {
+            "age_missing": 1,
+            "age_centered": None,
+            "age_after_36": None,
+            "prior_total": None,
+            "recent_rounds": None,
+        },
         "strict fay 2024",
     )
     check(
         row(incumbent, "features", 2024, "fay"),
-        {"age_centered": 0, "prior_total": 0, "college_strength": 0},
+        {"age_centered": 0, "prior_total": 0, "college_strength": 0, "recent_rounds": 0},
         "incumbent fay 2024",
     )
 
