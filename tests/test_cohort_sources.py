@@ -1564,21 +1564,8 @@ def test_distinct_recorded_events_share_a_published_url(tmp_path):
     )
 
 
-def test_legacy_manifest_replay_survives_later_event_from_same_url(tmp_path):
-    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
-
-    published_url = f"{SITE}/college-results/two-events"
-    roster = synthetic_roster("syn-college", SYN_PGAT)
-    original_event = synthetic_event(
-        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2024-05-20", 71), url=published_url
-    )
-    original_manifest = tmp_path / "original-manifest.json"
-    original_manifest.write_text(
-        json.dumps({"as_of": "2025-06-30", "sources": [roster[0], original_event[0]]}),
-        encoding="utf-8",
-    )
-    snapshots = tmp_path / "snapshots"
-    for source, payload in (roster, original_event):
+def capture_legacy_recordings(snapshots, *recordings):
+    for source, payload in recordings:
         url = source["url"]
         capture(
             snapshots,
@@ -1597,6 +1584,23 @@ def test_legacy_manifest_replay_survives_later_event_from_same_url(tmp_path):
                 "parser_version": "cohorts/2",
             },
         )
+
+
+def test_legacy_manifest_replay_survives_later_event_from_same_url(tmp_path):
+    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
+
+    published_url = f"{SITE}/college-results/two-events"
+    roster = synthetic_roster("syn-college", SYN_PGAT)
+    original_event = synthetic_event(
+        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2024-05-20", 71), url=published_url
+    )
+    original_manifest = tmp_path / "original-manifest.json"
+    original_manifest.write_text(
+        json.dumps({"as_of": "2025-06-30", "sources": [roster[0], original_event[0]]}),
+        encoding="utf-8",
+    )
+    snapshots = tmp_path / "snapshots"
+    capture_legacy_recordings(snapshots, roster, original_event)
 
     def replay():
         return transfer_view(
@@ -1620,6 +1624,53 @@ def test_legacy_manifest_replay_survives_later_event_from_same_url(tmp_path):
     assert replay_transfer(tmp_path / "out", snapshots, T2)["event_id"].tolist() == ["syn-final"]
 
     assert_frame_equal(replay(), before)
+
+
+def test_final_only_replay_cannot_claim_legacy_qualifier_from_same_url(tmp_path):
+    from fantasygolf.sources.cohorts import cohort_rounds as transfer_view
+
+    snapshots = tmp_path / "snapshots"
+    published_url = f"{SITE}/college-results/two-events"
+    roster = synthetic_roster("syn-college", SYN_PGAT)
+    qualifier = synthetic_event(
+        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2025-06-28", 71), url=published_url
+    )
+    original_manifest = tmp_path / "original-manifest.json"
+    original_manifest.write_text(
+        json.dumps({"as_of": "2025-06-30", "sources": [roster[0], qualifier[0]]}),
+        encoding="utf-8",
+    )
+    capture_legacy_recordings(snapshots, roster, qualifier)
+
+    corrected_qualifier = synthetic_event(
+        "syn-qualifier-file", "syn-qualifier", SYN_PGAT, (1, "2025-06-28", 70), url=published_url
+    )
+    collect_recordings(tmp_path, roster, corrected_qualifier, retrieved_at=T2)
+    final = synthetic_event(
+        "syn-final-file",
+        "syn-final",
+        SYN_PGAT,
+        (1, "2025-06-30", 68),
+        (2, "2025-07-01", 69),
+        url=published_url,
+    )
+    collect_recordings(tmp_path, roster, final, retrieved_at=T3)
+
+    fields = ["event_id", "round", "score"]
+    records = load_records(snapshots)
+    for cutoff, score in ((T1, 71), (T2, 70), (T3, 70)):
+        replay = transfer_view(
+            [], [], decision_at=cutoff, records=records, source_manifest=original_manifest
+        )
+        assert list(replay[fields].itertuples(index=False, name=None)) == [
+            ("syn-qualifier", 1, score)
+        ]
+
+    out = tmp_path / "out"
+    # Only the final's cutoff-day round enters the final export, starting at its own retrieval.
+    for cutoff, expected in ((T3, [("syn-final", 1, 68)]), (T2, []), (T1, [])):
+        replay = replay_transfer(out, snapshots, cutoff)
+        assert list(replay[fields].itertuples(index=False, name=None)) == expected, cutoff
 
 
 def test_alias_conflict_and_correction_update_member_coverage_and_gains(tmp_path):
