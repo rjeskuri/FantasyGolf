@@ -11,14 +11,14 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from fantasygolf import research
-from fantasygolf.research_evaluation import TIES, EvaluationReport, _se, evaluate
+from fantasygolf.research_evaluation import TIES, EvaluationReport, _se, evaluate_registered_fold
 
 ANALYSIS = "model_comparison"
 STRATA = ["timing", "evidence", "population", "validation"]
 EVENT_KEY = ["event_id", "player_id"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ComparisonReport(EvaluationReport):
     adoption: dict
     event_coverage: pd.DataFrame
@@ -149,14 +149,16 @@ def _evaluate(item, loaded, outcomes, cohorts, protocol, variants):
         forecasts = forecasts.loc[forecasts["event_id"].notna()]
     missing = sorted(set(variants) - set(forecasts["method"]))
     if missing:
-        forecasts = pd.concat([forecasts, pd.DataFrame({"method": missing}).assign(**tags)])
+        # Unavailable variants need metric rows without declaring any season candidates.
+        unsupported = pd.DataFrame({"method": missing}).assign(**labels, comparison_key=key)
+        forecasts = pd.concat([forecasts, unsupported], ignore_index=True)
     for cohort, members in cohorts.items():
         players = (
             None if members is None else set(members.loc[members["season"].eq(season), "player_id"])
         )
         form = groups if players is None else groups.loc[groups["player_id"].isin(players)]
-        result = evaluate(
-            forecasts, outcomes, form, protocol=protocol, paired=True, players=players
+        result = evaluate_registered_fold(
+            forecasts, outcomes, form, protocol=protocol, players=players
         )
         for name in ("scores", "probabilities", "reliability", "common_set"):
             yield name, getattr(result, name).assign(**tags, cohort=cohort)

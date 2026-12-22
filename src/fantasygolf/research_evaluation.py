@@ -10,7 +10,9 @@ means and standard errors over season blocks. It reads only its arguments. docs/
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -38,6 +40,7 @@ class EvaluationReport:
     common_set: pd.DataFrame
     summary: pd.DataFrame
     pairs: pd.DataFrame
+    cohort_scores: pd.DataFrame | None = None
 
 
 def evaluate(
@@ -46,14 +49,35 @@ def evaluate(
     groups: pd.DataFrame,
     *,
     protocol: dict,
-    paired: bool = False,
-    players: set[str] | None = None,
+    cohorts: pd.DataFrame | None = None,
 ) -> EvaluationReport:
     """Score `forecasts` against `outcomes` and their picks among `groups` under `protocol`.
     ValueError on an unknown tie rule, kind or probability, a forecast targeting another tie
-    rule, or methods of one timing, evidence and season under different comparison keys.
-    For a registered fold, `paired` matches event targets across supporting methods.
-    `players` restricts its probability rows after matching and labeling them."""
+    rule, or methods of one timing, evidence and season under different comparison keys."""
+    return _evaluate(forecasts, outcomes, groups, protocol, cohorts, _probabilities)
+
+
+def evaluate_registered_fold(
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    groups: pd.DataFrame,
+    *,
+    protocol: dict,
+    players: set[str] | None = None,
+) -> EvaluationReport:
+    """Match event targets across supporting methods before restricting rows to `players`."""
+    matched_probabilities = partial(_event_probabilities, paired=True, players=players)
+    return _evaluate(forecasts, outcomes, groups, protocol, None, matched_probabilities)
+
+
+def _evaluate(
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    groups: pd.DataFrame,
+    protocol: dict,
+    cohorts: pd.DataFrame | None,
+    _probabilities: Callable[[pd.DataFrame, pd.DataFrame, str], pd.DataFrame],
+) -> EvaluationReport:
     rule = protocol.get("top_k_ties")
     if rule not in TIES:
         raise ValueError(f"protocol top_k_ties must be one of {TIES}, got {rule!r}")
@@ -74,14 +98,13 @@ def evaluate(
 
     known = set(outcomes["season"])
     realized = outcomes.groupby(["season", "player_id"], as_index=False)["points"].sum()
-    seasons = f.loc[f["event_id"].isna() & f["expected_points"].notna() & f["season"].isin(known)]
+    season_rows = f.loc[f["event_id"].isna() & f["season"].isin(known)]
+    seasons = season_rows.loc[np.isfinite(season_rows["expected_points"].astype(float))]
     seasons = seasons[[*METHOD, "season", "player_id", "expected_points", "points_lo", "points_hi"]]
     seasons = seasons.merge(realized.rename(columns={"points": "realized"}), how="left")
     seasons = seasons.astype({"realized": float}).fillna({"realized": 0.0})
-    probabilities = _probabilities(f.loc[f["event_id"].notna()], outcomes, rule, paired=paired)
-    if players is not None:
-        probabilities = probabilities.loc[probabilities["player_id"].isin(players)]
-    common_set, decisions = _decisions(seasons, groups)
+    probabilities = _probabilities(f.loc[f["event_id"].notna()], outcomes, rule)
+    common_set, decisions = _decisions(seasons, groups, season_rows[SCOPE].drop_duplicates())
     included = common_set.loc[common_set["included"], [*LABELS, "season", "player_id"]]
     paired = seasons.merge(included.drop_duplicates())  # payout errors on the common set only
     totals = decisions.groupby(SCOPE, as_index=False)[["points", "regret"]].sum()
@@ -94,10 +117,47 @@ def evaluate(
         common_set=common_set,
         summary=_summary(totals),
         pairs=_pairs(totals),
+        cohort_scores=_cohort_scores(paired, cohorts, season_rows) if cohorts is not None else None,
     )
 
 
-def _probabilities(events, outcomes, rule, *, paired=False) -> pd.DataFrame:
+def _cohort_scores(
+    paired: pd.DataFrame, cohorts: pd.DataFrame, season_rows: pd.DataFrame
+) -> pd.DataFrame:
+    """Season-point errors for declared cohorts, including those with no paired candidates."""
+    block = [*LABELS, "season"]
+    candidate = [*block, "player_id"]
+    keys = [*METHOD, "cohort"]
+    methods = season_rows[[*METHOD, "season"]].drop_duplicates()
+    declared = methods.merge(cohorts[[*block, "cohort"]].drop_duplicates(), on=block)
+    members = paired.merge(cohorts.dropna(subset=["player_id"]).drop_duplicates(), on=candidate)
+    members["error"] = members["expected_points"] - members["realized"]
+    by_cohort = dict(list(members.groupby(keys)["error"]))
+    rows = []
+    order = declared[keys].drop_duplicates().sort_values(keys)
+    for *key, cohort in order.itertuples(index=False, name=None):
+        error = by_cohort.get((*key, cohort), pd.Series(dtype=float))
+        rows.append(dict(cohort=cohort, **_metric(key, "points", "mae", error.abs())))
+        rows.append(dict(cohort=cohort, **_metric(key, "points", "rmse", error**2, np.sqrt)))
+        if cohort == "extreme input":
+            excess = error.clip(lower=0)
+            rows.append(dict(cohort=cohort, **_metric(key, "points", "overprediction", excess)))
+    columns = [*METHOD, "cohort", "target", "metric", "value", "n", "status"]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _probabilities(events: pd.DataFrame, outcomes: pd.DataFrame, rule: str) -> pd.DataFrame:
+    return _event_probabilities(events, outcomes, rule)
+
+
+def _event_probabilities(
+    events: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    rule: str,
+    *,
+    paired: bool = False,
+    players: set[str] | None = None,
+) -> pd.DataFrame:
     """Every supported probability of an event with outcomes, with its realized label."""
     events = events[[*METHOD, "season", "event_id", "player_id", *TARGETS]]
     uniform = events["kind"].eq("uniform_rank")
@@ -134,6 +194,8 @@ def _probabilities(events, outcomes, rule, *, paired=False) -> pd.DataFrame:
     probabilities = pd.concat(frames, ignore_index=True)
     if not probabilities["forecast"].between(0, 1).all():
         raise ValueError("probabilities must lie in [0, 1]")
+    if players is not None:
+        probabilities = probabilities.loc[probabilities["player_id"].isin(players)]
     return probabilities
 
 
@@ -196,11 +258,10 @@ def _metric(key: tuple, target: str, metric: str, values, finish=float) -> dict:
     }
 
 
-def _decisions(seasons: pd.DataFrame, groups: pd.DataFrame):
+def _decisions(seasons: pd.DataFrame, groups: pd.DataFrame, scopes: pd.DataFrame):
     """The common candidate set of every timing, evidence and season, and every method's pick
     among each group's kept candidates."""
     form = groups.dropna(subset=["player_id"])[["season", "evidence", "group", "player_id"]]
-    scopes = seasons[SCOPE].drop_duplicates()
     candidates = scopes.merge(form.drop_duplicates(), on=["season", "evidence"]).merge(
         seasons[[*SCOPE, "player_id", "expected_points", "realized"]], how="left"
     )
@@ -247,16 +308,20 @@ def _summary(totals: pd.DataFrame) -> pd.DataFrame:
 
 def _pairs(totals: pd.DataFrame) -> pd.DataFrame:
     """Per ordered pair of methods, the season-total differences over their common seasons."""
-    points = totals[SCOPE + ["points"]]
-    pairs = points.merge(points, on=[*LABELS, "season"], suffixes=("", "_versus"))
+    pairs = totals.merge(totals, on=[*LABELS, "season"], suffixes=("", "_versus"))
     pairs = pairs.loc[pairs["method"].ne(pairs["method_versus"])]
-    pairs = pairs.assign(diff=pairs["points"] - pairs["points_versus"])
+    pairs = pairs.assign(
+        points_diff=pairs["points"] - pairs["points_versus"],
+        regret_diff=pairs["regret"] - pairs["regret_versus"],
+    )
     return (
         pairs.rename(columns={"method_versus": "versus"})
         .groupby(["method", "versus", *LABELS], as_index=False)
         .agg(
             seasons=("season", "size"),
-            points_diff_mean=("diff", "mean"),
-            points_diff_se=("diff", _se),
+            points_diff_mean=("points_diff", "mean"),
+            points_diff_se=("points_diff", _se),
+            regret_diff_mean=("regret_diff", "mean"),
+            regret_diff_se=("regret_diff", _se),
         )
     )
