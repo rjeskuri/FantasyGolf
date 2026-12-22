@@ -52,6 +52,15 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def replace_registered_csv(directory: Path, name: str, frame: pd.DataFrame) -> None:
+    path = directory / name
+    frame.to_csv(path, index=False)
+    manifest = directory / "manifest.json"
+    registered = read_json(manifest)
+    registered["outputs"][name] = sha256(path.read_bytes())
+    write_json(manifest, registered)
+
+
 def snapshot(directory: Path) -> dict[Path, bytes]:
     return {p.relative_to(directory): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
 
@@ -303,6 +312,98 @@ def test_backtest_runs_registered_methods_on_identical_keys(trial):
     offline_only = output.with_name("without-offline")
     assert main(args[:-1] + [str(offline_only)]) == 1
     assert not offline_only.exists()
+
+
+def test_registered_entry_calibration_accepts_native_start_probabilities(trial):
+    manifest, spec, output = trial
+    add_set(manifest, spec, PORTABLE, population="portable")
+    write_json(manifest, spec)
+    ledger = outcomes(SEASON)
+    veteran = ledger["player_id"].eq(VETERAN)
+    ledger = ledger.assign(
+        entered=~veteran, made_cut=~veteran, finish=ledger["finish"].mask(veteran)
+    )
+    ledger.to_csv(manifest.parent / spec["outcomes"], index=False)
+
+    native = (0.9, 0.3, 0.6, 0.2)
+    explicit = (0.8, 0.4, 0.7, 0.0)
+    events = pd.DataFrame({"player_id": PLAYERS, "event_id": "open"}).assign(
+        purse=100,
+        weight=1,
+        p_start=native,
+        conditional_share=0.25,
+        points_if_started=25,
+        expected_points=[probability * 25 for probability in native],
+        reason="",
+    )
+    runs = spec["comparison_sets"][0]["runs"]
+    for method, forecasts in ((INCUMBENT, events.assign(p_entry=explicit)), (CHALLENGER, events)):
+        replace_registered_csv(manifest.parent / runs[method], "event_forecasts.csv", forecasts)
+
+    report = compare(manifest, output)
+    # Ace, Rookie and Extra entered, and Veteran stayed out.
+    for method, expected, brier in ((INCUMBENT, explicit, 0.1225), (CHALLENGER, native, 0.175)):
+        score = row(report.scores, method=method, cohort="all", target="p_entry", metric="brier")
+        assert (score["n"], score["status"]) == (4, "scored"), method
+        assert score["value"] == pytest.approx(brier)
+        matched = report.probabilities.query(
+            "method == @method and event_id == 'open' and cohort == 'all' and target == 'p_entry'"
+        )
+        actual = matched.set_index("player_id").reindex(PLAYERS)["forecast"]
+        assert actual.tolist() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "challenger_has_form_bounds", [True, False], ids=["shared-bounds", "outsider-only-challenger"]
+)
+def test_registered_intervals_match_only_resolved_form_candidates(
+    trial, challenger_has_form_bounds
+):
+    manifest, spec, output = trial
+    spec["protocol"]["interval_level"] = 0.8
+    add_set(manifest, spec, PORTABLE, population="portable")
+    write_json(manifest, spec)
+
+    outsider = "syn-off-form"
+    ledger = outcomes(SEASON)
+    ledger.loc[len(ledger)] = dict(
+        ledger.iloc[0], player_id=outsider, finish=12, points=80, official_usd=45, bonus_usd=35
+    )
+    ledger.to_csv(manifest.parent / spec["outcomes"], index=False)
+
+    for method in (INCUMBENT, CHALLENGER):
+        directory = manifest.parent / spec["comparison_sets"][0]["runs"][method]
+        players = pd.read_csv(directory / "forecasts.csv")
+        if method == CHALLENGER and not challenger_has_form_bounds:
+            players = players.assign(points_lo=float("nan"), points_hi=float("nan"))
+        players.loc[len(players)] = dict(
+            player_id=outsider, expected_points=300, points_lo=290, points_hi=310
+        )
+        replace_registered_csv(directory, "forecasts.csv", players)
+
+        events = pd.read_csv(directory / "event_forecasts.csv")
+        events.loc[len(events)] = dict(
+            event_id="open", player_id=outsider, p_top5=0.3, p_top10=0.4, expected_official_usd=55
+        )
+        replace_registered_csv(directory, "event_forecasts.csv", events)
+
+    report = compare(manifest, output)
+    # The fifth event row contributes a $10 payout error. Only Ace and Veteran's form bounds hit.
+    payout = row(report.payout_errors, method=INCUMBENT, cohort="all", metric="mae")
+    assert (payout["support_n"], payout["n"], payout["status"]) == (5, 5, "scored")
+    assert payout["value"] == pytest.approx((10 + 10 + 30 + 0 + 10) / 5)
+    for method, n in (
+        (INCUMBENT, 4),
+        (CHALLENGER, 4 if challenger_has_form_bounds else 0),
+        (UNAVAILABLE, 0),
+    ):
+        interval = row(report.interval_coverage, method=method, cohort="all")
+        assert (interval["support_n"], interval["n"]) == (n, n), method
+        assert interval["status"] == ("scored" if n else "unsupported"), method
+        if n:
+            assert interval["value"] == pytest.approx(2 / 4)
+        else:
+            assert pd.isna(interval["value"])
 
 
 @pytest.mark.parametrize("level", [0.8, None], ids=["declared-level", "legacy-bounds"])
