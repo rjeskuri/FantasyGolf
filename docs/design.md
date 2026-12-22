@@ -347,6 +347,10 @@ or empty outputs, where the arrays lack a reference to the saved source list.
    the membership an earlier snapshot showed, and never adds to it either (the latest roster
    known by `as_of` is read, not a union). The view re-parses the chosen snapshot's response.
    Legacy keys without a source ID supply evidence only when a single source can claim them.
+   For round snapshots without saved ownership, an observed capture under a stable source ID can
+   identify the same event even after the cutoff. If no stable capture matches the event ID, the
+   URL fallback considers only sources with no observed event at that URL. Scores, roster dates
+   and links still come from snapshots available at the cutoff.
 3. **View** as of the manifest's `as_of`, inclusive, dates compared as dates:
    - Members: every player the evidence of an `entries` source lists; one row per cohort and
      source player ID, the earliest `known_on` across the cohort's sources kept. Earnings, links

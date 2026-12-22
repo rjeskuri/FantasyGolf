@@ -337,6 +337,18 @@ def _snapshot_view(record: dict) -> dict:
     return {}
 
 
+def _observed_event_id(record: dict) -> str | None:
+    """Read only the event identity from a rounds snapshot for legacy ownership."""
+    if record["state"] != "observed":
+        return None
+    try:
+        payload = _mapping(record["response"], "payload")
+        event = _mapping(payload.get("event"), "event")
+        return _id(event.get("id"), "event.id")
+    except _Malformed:
+        return None
+
+
 def _evidence(
     sources: list[dict], records: list[dict], retrieved_at: str, as_of: str
 ) -> tuple[dict[str, tuple[str, dict]], set[str]]:
@@ -348,26 +360,34 @@ def _evidence(
     after the cutoff never erases the membership an earlier snapshot showed.
     """
     by_key = defaultdict(list)
-    owners = defaultdict(set)
-    legacy_owners = defaultdict(set)
+    locator_owners = defaultdict(set)
+    legacy_view_owners = defaultdict(set)
+    round_events = defaultdict(lambda: defaultdict(set))
     for source in sources:
         if source["kind"] in SHAPES:
-            owners[_key(source, legacy=True)].add(source["id"])
+            locator_owners[_key(source, legacy=True)].add(source["id"])
     cutoff = datetime.fromisoformat(retrieved_at)
     for record in records:
         key = record["key"]
-        # A stream discovered later cannot change who could claim a legacy snapshot at the cutoff.
-        if not key.startswith("cohorts/") or _availability(record, cutoff) is None:
+        if not key.startswith("cohorts/"):
+            continue
+        available = _availability(record, cutoff) is not None
+        if key.startswith(SOURCE_KEY_PREFIX):
+            encoded_id, locator = key.removeprefix(SOURCE_KEY_PREFIX).split("/", 1)
+            source_id, legacy_key = unquote(encoded_id), f"cohorts/{locator}"
+            # Stable captures can identify a legacy event even after the evidence cutoff.
+            if locator.startswith("rounds/") and (event_id := _observed_event_id(record)):
+                round_events[legacy_key][source_id].add(event_id)
+            if available:
+                locator_owners[legacy_key].add(source_id)
+        if not available:
             continue
         by_key[key].append(record)
-        if key.startswith(SOURCE_KEY_PREFIX):
-            source_id, locator = key.removeprefix(SOURCE_KEY_PREFIX).split("/", 1)
-            owners[f"cohorts/{locator}"].add(unquote(source_id))
         for source in _snapshot_view(record).get("sources", ()):
             legacy_key = _key(source, legacy=True)
-            owners[legacy_key].add(source["id"])
+            locator_owners[legacy_key].add(source["id"])
             if not key.startswith(SOURCE_KEY_PREFIX):
-                legacy_owners[legacy_key, record["retrieved_at"]].add(source["id"])
+                legacy_view_owners[legacy_key, record["retrieved_at"]].add(source["id"])
     evidence, observed = {}, set()
     for source in sources:
         if source["kind"] not in SHAPES:
@@ -375,12 +395,19 @@ def _evidence(
         key, legacy_key = _key(source), _key(source, legacy=True)
         # Only borrow an old URL-keyed snapshot if one source can claim it. Rekey it in
         # memory so the same availability comparison applies across both formats.
-        legacy = [
-            {**record, "key": key}
-            for record in by_key[legacy_key]
-            if legacy_owners.get((legacy_key, record["retrieved_at"]), owners[legacy_key])
-            == {source["id"]}
-        ]
+        legacy = []
+        events_by_source = round_events.get(legacy_key, {})
+        for record in by_key[legacy_key]:
+            owners = legacy_view_owners.get((legacy_key, record["retrieved_at"]))
+            if owners is None:
+                owners = locator_owners[legacy_key]
+                if events_by_source and (event_id := _observed_event_id(record)):
+                    matching = {
+                        sid for sid, events in events_by_source.items() if event_id in events
+                    }
+                    owners = matching or (owners - events_by_source.keys())
+            if owners == {source["id"]}:
+                legacy.append({**record, "key": key})
         parsed, candidates = {}, []
         for record in (*by_key[key], *legacy):
             if record["state"] != "observed":
