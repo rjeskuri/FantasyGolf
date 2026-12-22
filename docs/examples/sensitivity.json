@@ -1,0 +1,38 @@
+{
+  "sensitivity": {
+    "comparison_set": "fictional",
+    "simulator": "plackett-luce-v1",
+    "seed": 29,
+    "draws": 24,
+    "choice_weights": "choice-weights.csv",
+    "no_start_weight": 0,
+    "strengths": "strengths.csv",
+    "events": [
+      {
+        "event_id": "open",
+        "week": "2030-02-04",
+        "capacity": 2,
+        "purse_usd": 100,
+        "rules": {"version": "fictional-v1", "event_class": "regular", "weights": {"regular": 1}},
+        "paid_schedule": [
+          {"kind": "position", "position": 1, "amount_usd": 100, "evidence": "fictional"}
+        ]
+      },
+      {
+        "event_id": "rival",
+        "week": "2030-02-04",
+        "capacity": 2,
+        "purse_usd": 100,
+        "rules": {"version": "fictional-v1", "event_class": "regular", "weights": {"regular": 1.5}},
+        "paid_schedule": [
+          {"kind": "position", "position": 1, "amount_usd": 100, "evidence": "fictional"}
+        ]
+      }
+    ],
+    "scenarios": {
+      "base": {},
+      "larger_open_purse": {"open": {"purse_usd": 300}},
+      "moved_rival": {"rival": {"week": "2030-02-11"}}
+    }
+  }
+}
