@@ -19,6 +19,7 @@ fold with dated outcomes on first execution is refused.
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -122,13 +123,14 @@ def add_set(
         )
         top5 = [0.8, 0.9, 0.7, 0.1] if incumbent else [0.6, 0.95, 0.7, 0.2]
         top10 = [0.9, 0.95, 0.9, 0.3] if incumbent else [0.8, 0.98, 0.9, 0.4]
+        payout = (50, 10, 70, 0) if incumbent else (65, 5, 50, 0)
         event_rows = pd.DataFrame(
             [
-                (event, pid, p_top5, p_top10)
-                for event in events
-                for pid, p_top5, p_top10 in zip(PLAYERS, top5, top10, strict=True)
+                (event, pid, p_top5, p_top10, dollars * day)
+                for day, event in enumerate(events, 1)
+                for pid, p_top5, p_top10, dollars in zip(PLAYERS, top5, top10, payout, strict=True)
             ],
-            columns=["event_id", "player_id", "p_top5", "p_top10"],
+            columns=["event_id", "player_id", "p_top5", "p_top10", "expected_official_usd"],
         )
         if not incumbent and population == "archived":
             players = players.loc[players["player_id"].ne(EXTRA)]
@@ -183,6 +185,8 @@ def add_set(
 
 def outcomes(season, event_id="open", *, day=1, dated=True):
     # Scope points are weighted 1: ace 80, rookie 20, and the omitted winner 100.
+    points = [80, 20, 100, 0]
+    official = [60, 0, 40, 0] if day == 1 else [75, 0, 25, 0]
     return pd.DataFrame(
         {
             "season": season,
@@ -191,7 +195,9 @@ def outcomes(season, event_id="open", *, day=1, dated=True):
             "entered": True,
             "made_cut": True,
             "finish": [5, 8, 1, 11],
-            "points": [80, 20, 100, 0],
+            "points": points,
+            "official_usd": official,
+            "bonus_usd": [total - paid for total, paid in zip(points, official, strict=True)],
             "outcome_date": f"{season}-02-{day:02}" if dated else None,
         }
     )
@@ -297,6 +303,100 @@ def test_backtest_runs_registered_methods_on_identical_keys(trial):
     offline_only = output.with_name("without-offline")
     assert main(args[:-1] + [str(offline_only)]) == 1
     assert not offline_only.exists()
+
+
+@pytest.mark.parametrize("level", [0.8, None], ids=["declared-level", "legacy-bounds"])
+def test_registered_metrics_report_matched_payouts_and_interval_coverage(trial, level):
+    manifest, spec, output = trial
+    if level is not None:
+        spec["protocol"]["interval_level"] = level
+    add_set(manifest, spec, ARCHIVED, events=("open", "finale"))
+    held_out = "reserved-proxy"
+    add_set(
+        manifest,
+        spec,
+        held_out,
+        season=RESERVED,
+        population="portable",
+        evidence="proxy",
+        validation="reserved",
+    )
+    write_json(manifest, spec)
+
+    first = compare(manifest, output)
+    trial_path = output / "trial.json"
+    frozen = trial_path.read_bytes()
+    assert read_json(trial_path)["definition"]["protocol"] == spec["protocol"]
+    assert first.protocol == spec["protocol"]
+    assert {"payout_errors.csv", "interval_coverage.csv"} <= {
+        path.name for path in output.iterdir()
+    }
+
+    def assert_metric(score, n, value=None):
+        assert (score["n"], score["status"]) == (n, "scored" if n else "unsupported")
+        if n:
+            assert score["value"] == pytest.approx(value)
+        else:
+            assert pd.isna(score["value"])
+
+    key = dict(cohort="all", method=INCUMBENT, metric="mae")
+    # Only the opener has landed. The incumbent's dollar errors are 10, 10 and 0.
+    assert_metric(row(first.payout_errors, comparison_set=ARCHIVED, **key), 3, 20 / 3)
+    assert_metric(row(first.payout_errors, comparison_set=held_out, **key), 0)
+    assert_metric(
+        row(first.interval_coverage, comparison_set=ARCHIVED, cohort="all", method=INCUMBENT), 0
+    )
+
+    ledger = manifest.parent / spec["outcomes"]
+    pd.concat([outcomes(SEASON, "finale", day=2), outcomes(RESERVED)]).to_csv(
+        ledger, mode="a", header=False, index=False
+    )
+    report = compare(manifest, output)
+    assert trial_path.read_bytes() == frozen
+    payout, coverage = report.payout_errors, report.interval_coverage
+    for name, frame, length in (("payout_errors", payout, 24), ("interval_coverage", coverage, 12)):
+        assert len(frame) == length
+        pd.testing.assert_frame_equal(pd.read_csv(output / f"{name}.csv"), frame, check_dtype=False)
+    if level is None:
+        assert coverage["interval_level"].isna().all()
+    else:
+        assert coverage["interval_level"].eq(level).all()
+
+    # The archived challenger omits Extra in both events. The portable runs both include Extra.
+    # The archived season totals for Ace, Rookie, Veteran are 160, 40, 0. The bounds cover 40 and 0.
+    # In the one-event reserved season, only Ace and Veteran are covered, out of four players.
+    sets = {item["id"]: item for item in spec["comparison_sets"]}
+    for name, cohort, incumbent_errors, challenger_errors, covered, players in (
+        (ARCHIVED, "all", (10, 10, 0, 25, 20, 0), (5, 5, 0, 55, 10, 0), 2, 3),
+        (ARCHIVED, "extreme_rookie", (10, 20), (5, 10), 1, 1),
+        (held_out, "all", (10, 10, 30, 0), (5, 5, 10, 0), 2, 4),
+        (held_out, "extreme_rookie", (10,), (5,), 0, 1),
+    ):
+        item = sets[name]
+        registered = read_json(manifest.parent / item["runs"][INCUMBENT] / "manifest.json")
+        labels = {
+            label: item[label]
+            for label in ("season", "timing", "evidence", "population", "validation")
+        }
+        for method, errors in (
+            (INCUMBENT, incumbent_errors),
+            (CHALLENGER, challenger_errors),
+            (UNAVAILABLE, ()),
+        ):
+            tags = dict(
+                comparison_set=name,
+                cohort=cohort,
+                method=method,
+                comparison_key=registered["comparison_key"],
+                **labels,
+            )
+            n = len(errors)
+            mae = sum(errors) / n if n else None
+            rmse = math.sqrt(sum(error**2 for error in errors) / n) if n else None
+            assert_metric(row(payout, metric="mae", **tags), n, mae)
+            assert_metric(row(payout, metric="rmse", **tags), n, rmse)
+            interval_n = players if level is not None and n else 0
+            assert_metric(row(coverage, **tags), interval_n, covered / players)
 
 
 def test_append_outcomes_does_not_refit_frozen_trial(trial):
@@ -521,8 +621,10 @@ def test_schedule_and_purse_sensitivity_use_aligned_draws(trial):
     assert (base.loc[~open_rows, "points"] > 0).any()
     assert base.loc[base["position"].eq(1), "points"].eq(120).all()
     factor = pd.Series(1.0, index=base.index).mask(open_rows, 1.5)
-    pd.testing.assert_series_equal(larger["points"], base["points"] * factor)
-    pd.testing.assert_series_equal(larger["eligible_usd"], base["eligible_usd"] * factor)
+    pd.testing.assert_series_equal(larger["points"], (base["points"] * factor).rename("points"))
+    pd.testing.assert_series_equal(
+        larger["eligible_usd"], (base["eligible_usd"] * factor).rename("eligible_usd")
+    )
 
     # No rest, no capacity binds. Each draw has one start per player in the overlapping calendar
     # and one at each event when they are a week apart, regardless of the RNG's choices.
