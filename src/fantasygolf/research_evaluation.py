@@ -10,7 +10,9 @@ means and standard errors over season blocks. It reads only its arguments. docs/
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -52,6 +54,30 @@ def evaluate(
     """Score `forecasts` against `outcomes` and their picks among `groups` under `protocol`.
     ValueError on an unknown tie rule, kind or probability, a forecast targeting another tie
     rule, or methods of one timing, evidence and season under different comparison keys."""
+    return _evaluate(forecasts, outcomes, groups, protocol, cohorts, _probabilities)
+
+
+def evaluate_registered_fold(
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    groups: pd.DataFrame,
+    *,
+    protocol: dict,
+    players: set[str] | None = None,
+) -> EvaluationReport:
+    """Match event targets across supporting methods before restricting rows to `players`."""
+    matched_probabilities = partial(_event_probabilities, paired=True, players=players)
+    return _evaluate(forecasts, outcomes, groups, protocol, None, matched_probabilities)
+
+
+def _evaluate(
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    groups: pd.DataFrame,
+    protocol: dict,
+    cohorts: pd.DataFrame | None,
+    _probabilities: Callable[[pd.DataFrame, pd.DataFrame, str], pd.DataFrame],
+) -> EvaluationReport:
     rule = protocol.get("top_k_ties")
     if rule not in TIES:
         raise ValueError(f"protocol top_k_ties must be one of {TIES}, got {rule!r}")
@@ -121,6 +147,17 @@ def _cohort_scores(
 
 
 def _probabilities(events: pd.DataFrame, outcomes: pd.DataFrame, rule: str) -> pd.DataFrame:
+    return _event_probabilities(events, outcomes, rule)
+
+
+def _event_probabilities(
+    events: pd.DataFrame,
+    outcomes: pd.DataFrame,
+    rule: str,
+    *,
+    paired: bool = False,
+    players: set[str] | None = None,
+) -> pd.DataFrame:
     """Every supported probability of an event with outcomes, with its realized label."""
     events = events[[*METHOD, "season", "event_id", "player_id", *TARGETS]]
     uniform = events["kind"].eq("uniform_rank")
@@ -145,11 +182,20 @@ def _probabilities(events: pd.DataFrame, outcomes: pd.DataFrame, rule: str) -> p
     frames = []
     for t in TARGETS:
         given = rows[t].notna()  # a missing value is unsupported, never a zero
+        if paired:
+            if not events[t].dropna().astype(float).between(0, 1).all():
+                raise ValueError("probabilities must lie in [0, 1]")
+            n = events.loc[events[t].notna(), "method"].nunique()
+            hit = rows.loc[given]
+            counts = hit.groupby([*LABELS, "season", "event_id", "player_id"])["method"]
+            given = counts.transform("nunique").eq(n).reindex(rows.index, fill_value=False)
         forecast, label = rows.loc[given, t].astype(float), labels[t][given].astype(float)
         frames.append(rows.loc[given, head].assign(target=t, forecast=forecast, label=label))
     probabilities = pd.concat(frames, ignore_index=True)
     if not probabilities["forecast"].between(0, 1).all():
         raise ValueError("probabilities must lie in [0, 1]")
+    if players is not None:
+        probabilities = probabilities.loc[probabilities["player_id"].isin(players)]
     return probabilities
 
 

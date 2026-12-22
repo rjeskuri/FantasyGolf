@@ -171,6 +171,18 @@ change it), byte for byte the same on every replay:
   `unexplained_payment`, `actions_missing`, `outside_envelope`); a PGA-only subtotal is never
   compared with a weighted league total. `docs/design.md` (Fixed-team replay) has the schemas.
 
+### Registered model comparison
+
+`backtest --offline` accepts a version 1 `model_comparison` manifest to score existing
+hashed forecasts against a separate outcome CSV. Use `--report` for a directory outside the
+registry. A reserved-only trial can start with a header-only outcome CSV. Append dated outcomes
+and rerun against the frozen `trial.json`. Reports include matched official-dollar payout errors,
+top-five and top-ten calibration, season interval coverage at a declared level, and paired legal
+pick points and regret. `adoption.json` records eligibility against the preregistered criteria.
+Optional `source_ablations` audit added round evidence and circuit overlap. An optional
+`sensitivity` spec writes aligned draws and modeled legal picks for schedule or purse changes.
+[Example manifest and evidence rules](docs/design.md#registered-model-comparison)
+
 ### Trade check and policy replay
 
 `trade-check` reads a run spec, the season's roster rules (the entry form's groups are the

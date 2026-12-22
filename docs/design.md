@@ -1592,6 +1592,91 @@ Report portable-profile comparisons in a separate registry and ledger.
   claiming the season's actual entry form must be explicit. They are kept out of the spec when
   absent, so specs and runs registered before the labels existed replay unchanged.
 
+## Registered model comparison
+
+This synthetic manifest names fictional registrations. Paths resolve relative to the manifest.
+
+```json
+{
+  "analysis": "model_comparison", "version": 1, "trial_id": "fictional-trial",
+  "protocol": {"top_k_ties": "inclusive_position", "interval_level": 0.8},
+  "variants": ["baseline", "challenger"],
+  "cohorts": {"extreme_rookie": "rookies.csv"}, "outcomes": "outcomes.csv",
+  "inspected_seasons": [2030],
+  "comparison_sets": [{
+    "id": "fictional-fold", "season": 2031, "timing": "preseason", "evidence": "real",
+    "population": "archived", "validation": "reserved", "groups": "groups.csv",
+    "runs": {"baseline": "registry/fold-base", "challenger": "registry/fold-challenger"}
+  }],
+  "source_ablations": {
+    "fictional-fold": {"base_rounds": "base-rounds.csv", "added_rounds": "added-rounds.csv"}
+  },
+  "adoption": {"incumbent": "baseline", "challenger": "challenger", "timing": "preseason",
+    "evidence": "real", "population": "archived", "min_reserved_seasons": 1, "min_points_gain": 10}
+}
+```
+
+Run `fantasygolf backtest --manifest demo/comparison.json --output-dir demo/registry --report demo/report --offline`.
+Each registration supplies `manifest.json` and hashed outputs, including `forecasts.csv` for
+season forecasts and optional `event_forecasts.csv` for event forecasts. Use null for an
+unavailable run. Groups contain `group,player_id`. Cohorts contain `season,player_id`, with
+`all` implicit. The outcome ledger requires `season`, `event_id`, `player_id`, `outcome_date`
+(ISO `YYYY-MM-DD`), `entered`, `made_cut`, `finish` and `points`, with one row per season,
+event and player. Include optional `official_usd` where known for matched payout errors.
+
+Runs in a comparison set share a comparison key, scope and decision cutoff. For explicit
+`target_season` runs, the cutoff must carry a UTC offset and is compared as an instant. Legacy
+runs use date-only cutoffs. For a reserved set, the cutoff's calendar date in its stated offset
+must be strictly before the first scoped event date.
+
+Coverage treats an event as complete as soon as it has a dated row. Supply all results for
+the full field together, and include rows for forecast non-starters with `entered=false`,
+`made_cut=false`, a blank `finish` and zero `points`. Withhold incomplete events by omitting
+their rows or leaving every `outcome_date` blank. Event targets match event/player keys across
+methods that forecast that target. Season points use the supplied KFGL-weighted event points
+and wait for every scoped event. Picks within each cohort use the common legal candidates in
+each group. `event_coverage.csv` lists pending events, and `common_set.csv` explains unavailable
+candidates. Season summaries and paired standard errors use complete group totals, one block
+per season. Timing, form evidence, population and validation define separate strata.
+
+`payout_errors.csv` scores event MAE and RMSE from explicit `expected_official_usd` forecasts
+against dated `official_usd` results. `interval_coverage.csv` measures how often realized season
+points fall within forecast bounds at the optional `protocol.interval_level` (a fraction between
+zero and one). Season bounds become eligible once every scoped event has dated results.
+Each metric matches keys across methods that support it before applying the cohort filter.
+`support_n` counts usable forecast rows before matching, and `n` counts scored rows. Both files
+give reasons for unsupported rows, including unavailable variants. Legacy bounds without a
+registered level still contribute to the empirical `points` coverage metric in `scores.csv`.
+
+Register a reserved-only trial with a header-only ledger. Its events start pending and contribute
+no scored picks or adoption evidence. `trial.json` pins the definition and registered inputs.
+Later dated outcomes can be appended without fitting. The registration documents what the local
+ledger contained and relies on the declared inspection history.
+`adoption.json` records the criteria, complete paired inspected and reserved seasons, reserved
+points gain and eligibility. A losing or inconclusive challenger still yields a decision record.
+Changing the production default requires a documented ruling based on those criteria.
+
+Optional `source_ablations` map comparison set IDs to a base history and a file of added rounds.
+Both CSVs are hashed in `trial.json` and use `player_id`, `resolved`, `circuit`, `round_date`,
+`score` and `state`. Usable scores require verified links and the `observed` state. Provide
+`event_id` and `round` to deduplicate verified rounds. Restrict both CSVs to the same training
+window as the registered round models. The loader only enforces the end cutoff, keeping rounds
+strictly before the registered cutoff's local calendar date. Trim earlier rounds to match the
+training start so the audit describes the fitted population. `source_players.csv` and
+`source_cohorts.csv` count rounds and players gaining usable evidence. `source_circuits.csv`
+records shared-player counts and transfer uncertainty, including weak overlap. For a
+preregistered extreme-rookie cohort, read its calibration in `reliability.csv`. The source
+tables describe input evidence, while historical metrics and adoption score the frozen forecasts.
+
+An optional `sensitivity` object names an existing `comparison_set`, `simulator` (`plackett-luce-v1`),
+`seed`, `draws`, `no_start_weight`, `choice_weights` (`player_id,event_id,weight`) and `strengths`
+(`player_id,strength`). Each base `events` entry supplies `event_id`, `week`, `capacity`,
+`purse_usd`, `rules` and `paid_schedule`.
+Its `scenarios` include `"base": {}` and can override an event's `week` or `purse_usd` by event ID.
+Both CSV inputs are hashed in `trial.json`. `sensitivity_draws.csv` records simulated starts and
+payouts on aligned draw IDs. `sensitivity_picks.csv` compares each scenario's legal picks with
+holding the base picks. Historical scores and adoption use realized outcomes only.
+
 ## Backtest evaluation (`fantasygolf.research_evaluation`)
 
 A backtest scores frozen forecasts against what happened, on matched comparison sets, with the

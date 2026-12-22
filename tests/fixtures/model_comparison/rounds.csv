@@ -1,0 +1,9 @@
+source,player_id,resolved,circuit,event_id,round,round_date,score,state,cohort
+base,syn-ace,True,PGAT,home,1,2025-10-01,69,observed,veteran
+base,syn-ace,True,PGAT,home,2,2025-10-02,72,observed,veteran
+base,syn-veteran,True,PGAT,home,1,2025-10-01,73,observed,veteran
+added,syn-ace,True,SYN,away,1,2025-10-08,73,observed,veteran
+added,syn-ace,True,SYN,away,2,2025-10-09,74,observed,veteran
+added,syn-rookie,True,SYN,away,1,2025-10-08,66,observed,extreme_rookie
+added,syn-rookie,True,SYN,away,2,2025-10-09,68,observed,extreme_rookie
+added,syn-rookie,True,SYN,away,3,2025-10-10,,unavailable,extreme_rookie
