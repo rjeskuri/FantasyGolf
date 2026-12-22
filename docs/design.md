@@ -1803,7 +1803,8 @@ This synthetic manifest names fictional registrations. Paths resolve relative to
 ```json
 {
   "analysis": "model_comparison", "version": 1, "trial_id": "fictional-trial",
-  "protocol": {"top_k_ties": "inclusive_position"}, "variants": ["baseline", "challenger"],
+  "protocol": {"top_k_ties": "inclusive_position", "interval_level": 0.8},
+  "variants": ["baseline", "challenger"],
   "cohorts": {"extreme_rookie": "rookies.csv"}, "outcomes": "outcomes.csv",
   "inspected_seasons": [2030],
   "comparison_sets": [{
@@ -1811,6 +1812,9 @@ This synthetic manifest names fictional registrations. Paths resolve relative to
     "population": "archived", "validation": "reserved", "groups": "groups.csv",
     "runs": {"baseline": "registry/fold-base", "challenger": "registry/fold-challenger"}
   }],
+  "source_ablations": {
+    "fictional-fold": {"base_rounds": "base-rounds.csv", "added_rounds": "added-rounds.csv"}
+  },
   "adoption": {"incumbent": "baseline", "challenger": "challenger", "timing": "preseason",
     "evidence": "real", "population": "archived", "min_reserved_seasons": 1, "min_points_gain": 10}
 }
@@ -1834,12 +1838,32 @@ group. `event_coverage.csv` lists pending events, and `common_set.csv` explains 
 candidates. Season summaries and paired standard errors use complete group totals, one block
 per season. Timing, form evidence, population and validation define separate strata.
 
+`payout_errors.csv` scores event MAE and RMSE from explicit `expected_official_usd` forecasts
+against dated `official_usd` results. `interval_coverage.csv` measures how often realized season
+points fall within forecast bounds at the optional `protocol.interval_level` (a fraction between
+zero and one). Season bounds become eligible once every scoped event has dated results.
+Each metric matches keys across methods that support it before applying the cohort filter.
+`support_n` counts usable forecast rows before matching, and `n` counts scored rows. Both files
+give reasons for unsupported rows, including unavailable variants. Legacy bounds without a
+registered level still contribute to the empirical `points` coverage metric in `scores.csv`.
+
 Register a reserved-only trial with a header-only ledger. Its events start pending and contribute
 no scored picks or adoption evidence. `trial.json` pins the definition and registered inputs.
 Later dated outcomes can be appended without fitting. The registration documents what the local
 ledger contained and relies on the declared inspection history.
 `adoption.json` records the criteria, complete paired inspected and reserved seasons, reserved
-points gain and eligibility. The incumbent remains the production default pending a decision.
+points gain and eligibility. A losing or inconclusive challenger still yields a decision record.
+Changing the production default requires a documented ruling based on those criteria.
+
+Optional `source_ablations` map comparison set IDs to a base history and a file of added rounds.
+Both CSVs are hashed in `trial.json` and use `player_id`, `resolved`, `circuit`, `round_date`,
+`score` and `state`. Usable scores require verified links and the `observed` state. Provide
+`event_id` and `round` to deduplicate verified rounds. The audit uses history strictly before
+the registered cutoff's local calendar date. `source_players.csv` and `source_cohorts.csv` count
+rounds and players gaining usable evidence. `source_circuits.csv` records shared-player counts
+and transfer uncertainty, including weak overlap. For a preregistered extreme-rookie cohort,
+read its calibration in `reliability.csv`. The source tables describe input evidence, while
+historical metrics and adoption score the frozen forecasts.
 
 An optional `sensitivity` object names an existing `comparison_set`, `simulator` (`plackett-luce-v1`),
 `seed`, `draws`, `no_start_weight`, `choice_weights` (`player_id,event_id,weight`) and `strengths`
