@@ -63,6 +63,7 @@ import math
 import re
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import pytest
 
@@ -76,7 +77,18 @@ from fantasygolf.league_replay import (
     reconcile_envelope,
     replay_fixed_team,
 )
-from test_research_cli import FORM, MONEY, SCOPE_2026, build_inputs, pid, spec_of
+from test_research_cli import (
+    FORM,
+    MONEY,
+    NAME,
+    OK,
+    SCOPE_2026,
+    build_inputs,
+    pid,
+    schedule_entry,
+    spec_of,
+    write_json,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SLOTS = {slot: f"p{slot:02d}" for slot in range(1, 21)}
@@ -353,6 +365,10 @@ def test_missing_payouts_give_bounds_not_exact_totals(case, rows, rules, event, 
     # The playoff contest has every payout: it stays exact.
     playoff = phase(result, "playoff")
     assert bool(playoff["complete"]) and playoff["points"] == pytest.approx(PLAYOFF_A), case
+    pairs = compare_replays([result, replay(team("run-b", slots=OTHER), rows=rows, rules=rules)])
+    known_pairs = pairs.dropna(subset=["diff"])
+    assert known_pairs["phase"].tolist() == ["playoff", "playoff"]
+    assert known_pairs["diff"].tolist() == [0.0, 0.0]
 
 
 # ---------------------------------------------------------------- reconciliation
@@ -463,6 +479,12 @@ def backtest(manifest: Path, out: Path, report: Path) -> int:
 
 
 def test_backtest_manifest_selects_fixed_team_replay(work, tmp_path):
+    with duckdb.connect(str(work / "inputs" / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            'UPDATE pga_archive.tournament_results SET "Position" = ? '
+            "WHERE event_id = 'R2026001' AND player_id = ?",
+            [("MISSED CUT", pid(6, 1)), ("DNS", pid(8, 1))],
+        )
     spec = spec_of(
         run_id="replay-2026", cutoff="2025-12-01", scope={"events": SCOPE_2026}, evidence="real"
     )
@@ -478,14 +500,13 @@ def test_backtest_manifest_selects_fixed_team_replay(work, tmp_path):
 
     picks = pd.read_csv(out / "replay-2026" / "picks.csv", dtype={"player_id": str})
     picked = picks.dropna(subset=["player_id"]).set_index("group")["player_id"]
-    # Only the 2025 starters (groups 1, 2, 3, 4, 6, 9, 14, 20) have a season-2026 forecast.
-    assert len(picked) >= 5, "the registered run picks the groups it forecasts"
+    assert set(picked.index) == set(FORM), "the registered run picks every required slot"
     rows = pd.read_csv(report / "fixed_team.csv", dtype={"player_id": str})
-    money = MONEY[2026]
-    for version, basis, weight in (
-        ("harmonized-1", "harmonized", 0.5),
-        ("kfgl-2026", "historical", 1.0),
+    for version, basis, weight, cut_pay in (
+        ("harmonized-1", "harmonized", 0.5, 0.0),
+        ("kfgl-2026", "historical", 1.0, 120_000.0),
     ):
+        money = {**MONEY[2026], pid(6, 1): cut_pay}
         regular = rows[rows["rule_version"].eq(version) & rows["phase"].eq("regular")].set_index(
             "group"
         )
@@ -518,6 +539,88 @@ def test_backtest_manifest_selects_fixed_team_replay(work, tmp_path):
         encoding="utf-8",
     )
     assert backtest(refused, out, tmp_path / "refused-report") != 0
+
+
+def test_incomplete_board_propagates_to_phase_bounds(work, tmp_path):
+    inputs = work / "inputs"
+    with duckdb.connect(str(inputs / "fantasygolf.duckdb")) as con:
+        con.executemany(
+            "INSERT INTO pga_archive.tournament_results VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                # The board matches the purse but the winner's $300k has no resolved owner.
+                (2026, "R2026002", "Unknown Fixture Winner", "1", None, 300_000.0, OK),
+                (2026, "R2026002", NAME[pid(1, 2)], "2", pid(1, 2), 100_000.0, OK),
+                (2026, "R2026027", NAME[pid(1, 1)], "1", pid(1, 1), 200_000.0, OK),
+                (2026, "R2026027", NAME[pid(2, 2)], "2", pid(2, 2), 100_000.0, OK),
+            ],
+        )
+    path = inputs / "raw" / "analytics-schedules" / "2026.json"
+    schedule = json.loads(path.read_text(encoding="utf-8"))
+    schedule["data"][1]["purse"] = "$300,000"
+    schedule["data"].append(
+        schedule_entry("R2026002", "Synthetic Invitational", 2026, "Feb 5 - 8", 400_000, "500 pts")
+    )
+    write_json(path, schedule)
+    base = RULES_JSON[0]
+    rules = {**base, "calendar": {**base["calendar"], "R2026002": ["regular", "regular"]}}
+    spec = spec_of(run_id="partial-board", cutoff="2025-12-01", scope={"events": SCOPE_2026})
+    manifest, out, report = work / "replay.json", tmp_path / "out", tmp_path / "report"
+    write_json(manifest, {"analysis": "fixed_team_replay", "rules": [rules], "runs": [spec]})
+
+    assert backtest(manifest, out, report) == 0
+    picks = pd.read_csv(out / "partial-board" / "picks.csv")
+    assert picks["player_id"].notna().sum() == 20, "control: every group has a frozen pick"
+    totals = pd.read_csv(report / "totals.csv").set_index("phase")
+    regular, playoff = totals.loc["regular"], totals.loc["playoff"]
+    assert pd.isna(regular["points"]), "a board with an unresolved payment gave an exact total"
+    assert not bool(regular["complete"])
+    # Lag-one picks the 2025 starter in each represented group, then the lowest ID in the
+    # other groups. Count only their earnings at the complete regular event, at half weight.
+    expected_roster = [
+        min((pid(g, k) for k, _ in candidates), key=lambda p: (-MONEY[2025].get(p, 0), p))
+        for g, candidates in FORM.items()
+    ]
+    lower_bound = 0.5 * sum(MONEY[2026].get(p, 0) for p in expected_roster)
+    assert regular["points_lo"] == pytest.approx(lower_bound)
+    assert not math.isfinite(regular["points_hi"])
+    assert bool(playoff["complete"])
+    assert playoff["points"] == pytest.approx(600_000.0)
+
+    rows = pd.read_csv(report / "fixed_team.csv")
+    regular_slots = rows[rows["phase"].eq("regular")]
+    assert set(regular_slots["group"]) == set(FORM)
+    assert regular_slots[["points", "regret"]].isna().all().all()
+    playoff_slots = rows[rows["phase"].eq("playoff")].set_index("group")
+    assert playoff_slots.loc[1, "points"] == pytest.approx(400_000.0)
+    assert playoff_slots.loc[3, "points"] == 0.0
+    coverage = pd.read_csv(report / "coverage.csv").set_index("event_id")
+    assert not bool(coverage.loc["R2026002", "available"])
+    assert "identity" in coverage.loc["R2026002", "reason"].lower()
+    assert coverage.loc[["R2026001", "R2026027"], "available"].all()
+
+
+def test_fixed_team_reports_an_unfilled_required_slot(work, tmp_path):
+    # Neither candidate in group 12 played in the fixture. Their names remain on the form,
+    # but losing both directory links leaves no eligible pick and preserves the event audit.
+    with duckdb.connect(str(work / "inputs" / "fantasygolf.duckdb")) as con:
+        con.execute("DELETE FROM players WHERE player_id IN (?, ?)", [pid(12, 1), pid(12, 2)])
+    spec = spec_of(run_id="missing-slot", cutoff="2025-12-01", scope={"events": SCOPE_2026})
+    manifest, out, report = work / "replay.json", tmp_path / "out", tmp_path / "report"
+    rules = [RULES_JSON[1]]
+    write_json(manifest, {"analysis": "fixed_team_replay", "rules": rules, "runs": [spec]})
+
+    assert backtest(manifest, out, report) == 0
+    picks = pd.read_csv(out / "missing-slot" / "picks.csv").set_index("group")
+    assert picks.index[picks["player_id"].isna()].tolist() == [12]
+    assert pd.read_csv(report / "coverage.csv")["available"].tolist() == [True]
+    totals = pd.read_csv(report / "totals.csv").set_index("phase")
+    assert pd.isna(totals.loc["regular", "points"]), "the team has only 19 of 20 required slots"
+    assert not bool(totals.loc["regular", "complete"])
+    assert totals.loc["regular", "points_lo"] == pytest.approx(3_486_000.0)
+    slots = pd.read_csv(report / "fixed_team.csv").set_index("group")
+    assert set(slots.index) == set(FORM), "the report must show which required slot is vacant"
+    assert slots.loc[12, ["player_id", "points", "regret"]].isna().all()
+    assert slots.loc[1, "points"] == pytest.approx(300_000.0)
 
 
 def test_replay_docs_name_commands_and_limits():

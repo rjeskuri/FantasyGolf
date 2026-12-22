@@ -30,6 +30,9 @@ def _configure_collect_international(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--out", type=Path, help="report directory (default: reports/international)"
     )
+    parser.add_argument(
+        "--decision-at", help="write usable rounds at this ISO 8601 cutoff with offset"
+    )
 
 
 def _collect_international(args: argparse.Namespace) -> int:
@@ -38,6 +41,7 @@ def _collect_international(args: argparse.Namespace) -> int:
         args.manifest,
         args.snapshots or paths.cache / "snapshots",
         args.out or paths.reports / "international",
+        decision_at=args.decision_at,
     )
     print(
         f"acquired {len(report.acquired_sources)} sources, "
@@ -94,9 +98,18 @@ def _configure_backtest(parser: argparse.ArgumentParser) -> None:
         '{"analysis": "fixed_team_replay", "rules": [...], "runs": [...]} replays the runs\' '
         'frozen picks under explicit league rules; {"analysis": "policy_replay", "seasons": '
         "[...]}, each season a trade-check manifest, replays the hold, immediate and wait roster "
-        "policies against the season's audited payouts (no foresight; recorded playoff actions "
-        "apply when the playoffs begin; wait equals hold, as the backtest has no injury "
-        "evidence). docs/design.md: Research runs, Fixed-team replay, Policy replay."
+        "policies against audited payouts. Optional availability notices carry player_id, kind "
+        "(injury, withdrawal or return), revealed_at and effective_from with UTC offsets. "
+        "An applicable return ends the absence. Independent draws use registered event forecasts "
+        "or a season-allocation approximation. Forecast gaps leave affected gains blank. "
+        "The later of the decision and effective times sets an action's phase and when it "
+        "changes holders. Announced commitments reserve that phase's allowance. Predeclared "
+        "playoff actions apply under fresh playoff allowances before the first playoff "
+        "decision in scope. A missing timestamp uses the supplied time or the first event "
+        "start when both are missing. "
+        "Phases with incomplete payouts are unscored. "
+        "Harmonized rules produce sensitivity rows; missing rules give points-only rows. "
+        "See Policy replay in docs/design.md."
     )
     _configure_run(
         parser,
@@ -197,13 +210,13 @@ def _configure_trade_check(parser: argparse.ArgumentParser) -> None:
         "left and the coverage limits. An illegal trade exits 1 and writes nothing."
     )
     parser.epilog = (
-        "Limits: no foresight, a decision sees only evidence revealed by its time; the draws are "
-        "independent per player and event, centred on the run's forecasts, not a joint "
-        "full-field simulation; the trade is checked from the regular-phase roster only, so a "
-        "trade or prior action taking effect in the playoffs (a playoff wildcard among them) is "
-        "refused; an undated prior action or trade is assumed at the first decision point "
-        "(label sensitivity), and a manifest without rules evaluates no swap (label "
-        "points-only). docs/design.md, Policy replay."
+        "The decision includes announced regular commitments and their spent allowances. "
+        "Forecasts carry the regular roster through remaining playoff events and exclude "
+        "recorded playoff actions, including those already announced. Draws are independent "
+        "per player and event. The proposed trade must be decided and take effect before the "
+        "playoffs. Sensitivity runs fill a missing action timestamp from the one supplied, or "
+        "use the first event start for both when neither is supplied. A manifest without rules "
+        "gives a points-only report. See Policy replay in docs/design.md."
     )
     parser.add_argument(
         "--manifest",
